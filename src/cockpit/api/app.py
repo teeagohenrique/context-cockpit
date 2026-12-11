@@ -57,7 +57,7 @@ class ContextItemCreateRequest(BaseModel):
     title: str = Field(min_length=1)
     payload: dict[str, Any]
     scope: list[str] = Field(default_factory=list)
-    lifecycle_state: LifecycleState = LifecycleState.APPROVED
+    lifecycle_state: LifecycleState = LifecycleState.CAPTURED
     verification_state: VerificationState = VerificationState.UNVERIFIED
     mandatory: bool = False
     author: str = "human"
@@ -234,6 +234,13 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     @app.post("/api/projects/{project_id}/verify-sources")
     def verify_sources(project_id: str) -> dict[str, Any]:
         return gov.verify_local_sources(project_id).model_dump()
+
+    @app.get("/api/projects/{project_id}/metrics")
+    def get_project_metrics(project_id: str) -> dict[str, Any]:
+        res = gov.get_project_metrics(project_id)
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        return res.model_dump()
 
     @app.get("/api/projects/{project_id}/skills")
     def list_project_skills(project_id: str) -> list[dict[str, Any]]:

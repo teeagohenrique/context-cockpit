@@ -450,14 +450,29 @@ class ContextCompiler:
             rules = ", ".join(sorted({f"{f.rule_name}@{f.field_path}" for f in secret_findings}))
             blocking_reasons.append(f"Possível segredo detectado no conteúdo selecionado ({rules}).")
 
-        # --- Snapshot e Markdown ---
-        estimated_total = budget_limit - remaining if available_tokens >= 0 else fixed_tokens + required_tokens
+        # --- Snapshot e Markdown (contagem final medida sobre o artefato Markdown renderizado) ---
+        preliminary_total = budget_limit - remaining if available_tokens >= 0 else fixed_tokens + required_tokens
+        preliminary_snapshot, _ = build_canonical_snapshot(
+            project=project,
+            stage=stage,
+            route=route,
+            budget_limit=budget_limit,
+            estimated_tokens=preliminary_total,
+            estimator=self.estimator,
+            included_items=included_items,
+            included_decisions=included_decisions,
+            included_skills=included_skills,
+            candidates=candidates,
+        )
+        preliminary_markdown = render_package_markdown(preliminary_snapshot)
+        rendered_tokens = self.estimator.count(preliminary_markdown)
+
         snapshot, content_hash = build_canonical_snapshot(
             project=project,
             stage=stage,
             route=route,
             budget_limit=budget_limit,
-            estimated_tokens=estimated_total,
+            estimated_tokens=rendered_tokens,
             estimator=self.estimator,
             included_items=included_items,
             included_decisions=included_decisions,
@@ -465,6 +480,8 @@ class ContextCompiler:
             candidates=candidates,
         )
         markdown_render = render_package_markdown(snapshot)
+        estimated_total = self.estimator.count(markdown_render)
+        snapshot["budget"]["estimated_tokens"] = estimated_total
 
         # Determina status final do compilador
         status = ServiceStatus.OK

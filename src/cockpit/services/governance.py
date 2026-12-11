@@ -230,21 +230,17 @@ class GovernanceService:
             )
             for c in compiled.candidates
         ]
-        saved_pkg = self.repo.save_package(package, pkg_items)
-
-        # Registra mini-ADR automático em decisions vinculado ao pacote aprovado
-        self.repo.create_decision(
-            Decision(
-                project_id=project.id,
-                stage_id=stage.id,
-                statement=f"Aprovado pacote v{version} ({route.value}) para etapa '{stage.title}'.",
-                rationale=rationale,
-                scope=stage.scope,
-                author=actor,
-                lifecycle_state=LifecycleState.APPROVED,
-                package_id=saved_pkg.id,
-            )
+        mini_adr = Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement=f"Aprovado pacote v{version} ({route.value}) para etapa '{stage.title}'.",
+            rationale=rationale,
+            scope=stage.scope,
+            author=actor,
+            lifecycle_state=LifecycleState.APPROVED,
+            package_id=package.id,
         )
+        saved_pkg, _ = self.repo.save_approved_package_with_decision(package, pkg_items, mini_adr)
 
         return ServiceResult(
             status=ServiceStatus.OK,
@@ -308,6 +304,74 @@ class GovernanceService:
             )
         saved = self.repo.create_outcome(outcome)
         return ServiceResult(status=ServiceStatus.OK, message="Resultado registrado.", data=saved)
+
+    def get_project_metrics(self, project_id: str) -> ServiceResult[dict]:
+        """Consolida métricas reais da Seção 17 (Eficiência, Suficiência e Governança) sem score inventado."""
+        project = self.repo.get_project(project_id)
+        if not project:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Projeto não encontrado: {project_id}",
+            )
+
+        stages = self.repo.list_stages(project_id)
+        items = self.repo.list_context_items(project_id)
+        decisions = self.repo.list_decisions(project_id)
+        evidences = self.repo.list_evidence(project_id)
+
+        all_packages: list[Package] = []
+        all_outcomes: list[Outcome] = []
+        for stg in stages:
+            pkgs = self.repo.list_packages_for_stage(stg.id)
+            all_packages.extend(pkgs)
+            for pkg in pkgs:
+                all_outcomes.extend(self.repo.list_outcomes(pkg.id))
+
+        avg_estimated = (
+            round(sum(p.estimated_tokens for p in all_packages) / len(all_packages), 1)
+            if all_packages
+            else 0.0
+        )
+        measured_outcomes = [o for o in all_outcomes if o.actual_tokens is not None]
+        avg_actual = (
+            round(
+                sum(o.actual_tokens or 0 for o in measured_outcomes) / len(measured_outcomes), 1
+            )
+            if measured_outcomes
+            else None
+        )
+        success_count = sum(1 for o in all_outcomes if o.result.value == "success")
+        partial_count = sum(1 for o in all_outcomes if o.result.value == "partial")
+        missing_count = sum(1 for o in all_outcomes if o.missing_context.strip())
+        unnecessary_count = sum(1 for o in all_outcomes if o.unnecessary_context.strip())
+        review_required_items = sum(
+            1 for i in items if i.lifecycle_state == LifecycleState.REVIEW_REQUIRED
+        )
+        overrides_total = sum(len(p.overrides) for p in all_packages)
+
+        metrics = {
+            "efficiency": {
+                "packages_approved": len(all_packages),
+                "avg_package_estimated_tokens": avg_estimated,
+                "measured_outcomes_count": len(measured_outcomes),
+                "avg_harness_actual_tokens": avg_actual,
+                "total_human_overrides": overrides_total,
+            },
+            "sufficiency": {
+                "outcomes_recorded": len(all_outcomes),
+                "success_count": success_count,
+                "partial_count": partial_count,
+                "missing_context_reports": missing_count,
+                "unnecessary_context_reports": unnecessary_count,
+            },
+            "governance": {
+                "total_context_items": len(items),
+                "review_required_items": review_required_items,
+                "total_decisions": len(decisions),
+                "total_evidence": len(evidences),
+            },
+        }
+        return ServiceResult(status=ServiceStatus.OK, message="Métricas consolidadas.", data=metrics)
 
     @staticmethod
     def _extract_snapshot_hashes(snapshot: dict) -> dict[str, str]:

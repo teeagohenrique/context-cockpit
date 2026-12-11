@@ -79,3 +79,23 @@ def test_api_end_to_end_with_demo_seed(tmp_path: Path) -> None:
         },
     ).json()
     assert out["status"] == "ok"
+
+    # Default de item recém-criado via API deve ser CAPTURED (nunca aprovado silenciosamente)
+    created_item = client.post(
+        f"/api/projects/{project_id}/items",
+        json={
+            "stage_id": stage_id,
+            "item_type": "hard_fact",
+            "title": "Novo fato capturado",
+            "payload": {"timeout_ms": 3000},
+        },
+    ).json()
+    assert created_item["status"] == "ok"
+    assert created_item["data"]["lifecycle_state"] == "captured"
+
+    # Métricas consolidadas da Seção 17
+    metrics_res = client.get(f"/api/projects/{project_id}/metrics").json()
+    assert metrics_res["status"] == "ok"
+    assert metrics_res["data"]["efficiency"]["packages_approved"] == 1
+    assert metrics_res["data"]["efficiency"]["avg_harness_actual_tokens"] == 5100.0
+    assert metrics_res["data"]["sufficiency"]["success_count"] == 1

@@ -500,3 +500,62 @@ def test_18_package_diff_between_versions(env) -> None:
     assert diff_res.status == ServiceStatus.OK
     assert diff_res.data is not None
     assert new_item.id in diff_res.data.added
+
+
+def test_19_budget_reflects_rendered_markdown_artifact(env) -> None:
+    repo, compiler, _, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="Contrato exato",
+            payload={"route": "/v1/reset", "ttl": 900},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    expected = compiler.estimator.count(compiled.markdown_render)
+    assert compiled.estimated_tokens == expected
+    assert compiled.snapshot["budget"]["estimated_tokens"] == expected
+
+
+def test_20_atomic_approval_rolls_back_package_if_decision_fails(env) -> None:
+    import sqlite3
+
+    from cockpit.domain.enums import PackageStatus, PrecisionType
+    from cockpit.domain.models import Package
+
+    repo, _, _, _ = env
+    _, stage = _seed_project_and_stage(repo)
+    pkg = Package(
+        stage_id=stage.id,
+        version=1,
+        route=RouteType.FOCUS,
+        budget_limit=1000,
+        fixed_tokens=50,
+        required_tokens=50,
+        estimated_tokens=100,
+        estimator="chars-div-4-v1",
+        precision=PrecisionType.ESTIMATED,
+        status=PackageStatus.APPROVED,
+        snapshot={"ok": True},
+        markdown_render="# Test",
+        content_hash="sha256:test",
+    )
+    # Decisão com project_id inexistente força violação de FK dentro da transação única
+    bad_decision = Decision(
+        project_id="prj_inexistente",
+        stage_id=stage.id,
+        statement="Decisão inválida",
+        rationale="Força rollback",
+        package_id=pkg.id,
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        repo.save_approved_package_with_decision(pkg, [], bad_decision)
+
+    # Garante que o pacote NÃO ficou gravado parcialmente
+    assert repo.get_package(pkg.id) is None
+    assert repo.list_packages_for_stage(stage.id) == []

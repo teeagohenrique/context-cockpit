@@ -500,6 +500,97 @@ class CockpitRepository:
                 )
         return package
 
+    def save_approved_package_with_decision(
+        self,
+        package: Package,
+        items: list[PackageItem],
+        decision: Decision,
+    ) -> tuple[Package, Decision]:
+        """Persiste pacote, itens selecionados e mini-ADR atomicamente na mesma transação SQLite."""
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO packages (
+                    id, stage_id, version, route, schema_version, compiler_version,
+                    budget_limit, fixed_tokens, required_tokens, estimated_tokens,
+                    estimator, precision, status, snapshot_json, markdown_render,
+                    content_hash, approved_by, approved_at, approval_rationale,
+                    overrides_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    package.id,
+                    package.stage_id,
+                    package.version,
+                    package.route.value,
+                    package.schema_version,
+                    package.compiler_version,
+                    package.budget_limit,
+                    package.fixed_tokens,
+                    package.required_tokens,
+                    package.estimated_tokens,
+                    package.estimator,
+                    package.precision.value,
+                    package.status.value,
+                    json.dumps(package.snapshot, sort_keys=True, ensure_ascii=False),
+                    package.markdown_render,
+                    package.content_hash,
+                    package.approved_by,
+                    package.approved_at,
+                    package.approval_rationale,
+                    json.dumps(package.overrides, ensure_ascii=False),
+                    package.created_at,
+                ),
+            )
+            for item in items:
+                conn.execute(
+                    """
+                    INSERT INTO package_items (
+                        id, package_id, entity_type, entity_id, decision,
+                        included_level, reason_code, reason_text, estimated_tokens
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item.id,
+                        package.id,
+                        item.entity_type,
+                        item.entity_id,
+                        item.decision.value,
+                        item.included_level.value if item.included_level else None,
+                        item.reason_code.value,
+                        item.reason_text,
+                        item.estimated_tokens,
+                    ),
+                )
+            conn.execute(
+                """
+                INSERT INTO decisions (
+                    id, project_id, stage_id, statement, rationale, scope_json,
+                    author, lifecycle_state, verification_state, mandatory,
+                    approved_at, supersedes_id, package_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    decision.id,
+                    decision.project_id,
+                    decision.stage_id,
+                    decision.statement,
+                    decision.rationale,
+                    json.dumps(decision.scope, ensure_ascii=False),
+                    decision.author,
+                    decision.lifecycle_state.value,
+                    decision.verification_state.value,
+                    int(decision.mandatory),
+                    decision.approved_at,
+                    decision.supersedes_id,
+                    decision.package_id,
+                ),
+            )
+        return package, decision
+
     def get_package(self, package_id: str) -> Package | None:
         with self.db.transaction() as conn:
             row = conn.execute("SELECT * FROM packages WHERE id = ?", (package_id,)).fetchone()
