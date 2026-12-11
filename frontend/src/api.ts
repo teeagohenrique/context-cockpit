@@ -1,0 +1,107 @@
+import type {
+  CompiledRouteResult,
+  OutcomeRecord,
+  PackageDiff,
+  PackageRecord,
+  Project,
+  ProjectSkillRecord,
+  Stage,
+  StageGraphResponse,
+} from "./types";
+
+const BASE = "/api";
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`HTTP ${res.status}: ${text}`);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  listProjects: () => request<Project[]>("/projects"),
+  listStages: (projectId: string) => request<Stage[]>(`/projects/${projectId}/stages`),
+  listProjectSkills: (projectId: string) =>
+    request<ProjectSkillRecord[]>(`/projects/${projectId}/skills`),
+  toggleProjectSkill: (projectId: string, skillId: string, enabled: boolean) =>
+    request(`/projects/${projectId}/skills/${skillId}/toggle`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  verifySources: (projectId: string) =>
+    request<{ status: string; message: string; data: string[] }>(
+      `/projects/${projectId}/verify-sources`,
+      { method: "POST" }
+    ),
+  updateItemState: (itemId: string, lifecycle_state: string) =>
+    request(`/items/${itemId}/state`, {
+      method: "PATCH",
+      body: JSON.stringify({ lifecycle_state }),
+    }),
+  getStageGraph: (stageId: string, budgetLimit: number, route: "focus" | "coverage") =>
+    request<StageGraphResponse>(
+      `/stages/${stageId}/graph?budget_limit=${budgetLimit}&route=${route}`
+    ),
+  compileStage: (
+    stageId: string,
+    budgetLimit: number,
+    optionalOverrides: Record<string, "included" | "excluded">
+  ) =>
+    request<{ focus: CompiledRouteResult; coverage: CompiledRouteResult }>(
+      `/stages/${stageId}/compile`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          budget_limit: budgetLimit,
+          optional_overrides: optionalOverrides,
+        }),
+      }
+    ),
+  approveStage: (
+    stageId: string,
+    route: "focus" | "coverage",
+    budgetLimit: number,
+    rationale: string,
+    optionalOverrides: Record<string, "included" | "excluded">
+  ) =>
+    request<{ status: string; message: string; data: PackageRecord | null; details?: Record<string, unknown> }>(
+      `/stages/${stageId}/approve`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          route,
+          budget_limit: budgetLimit,
+          rationale,
+          optional_overrides: optionalOverrides,
+        }),
+      }
+    ),
+  listPackages: (stageId: string) => request<PackageRecord[]>(`/stages/${stageId}/packages`),
+  diffPackages: (previousId: string, currentId: string) =>
+    request<{ status: string; message: string; data: PackageDiff | null }>(
+      `/packages/diff?previous_id=${previousId}&current_id=${currentId}`
+    ),
+  listOutcomes: (packageId: string) => request<OutcomeRecord[]>(`/packages/${packageId}/outcomes`),
+  createOutcome: (
+    packageId: string,
+    body: {
+      harness: string;
+      result: "success" | "partial" | "failed" | "aborted";
+      tests_summary: string;
+      actual_tokens: number | null;
+      measurement_source: string | null;
+      missing_context: string;
+      unnecessary_context: string;
+      rework_notes: string;
+    }
+  ) =>
+    request<{ status: string; message: string; data: OutcomeRecord | null }>(
+      `/packages/${packageId}/outcomes`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+};

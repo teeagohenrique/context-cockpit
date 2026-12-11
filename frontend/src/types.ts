@@ -1,0 +1,147 @@
+export interface Project {
+  id: string;
+  name: string;
+  north_star: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Stage {
+  id: string;
+  project_id: string;
+  parent_stage_id: string | null;
+  title: string;
+  objective: string;
+  scope: string[];
+  done_criteria: string[];
+  status: string;
+}
+
+export interface GraphNode {
+  id: string;
+  label: string;
+  nodeType:
+    | "stage"
+    | "hard_fact"
+    | "narrative_summary"
+    | "constraint"
+    | "acceptance_criterion"
+    | "decision"
+    | "skill"
+    | "evidence";
+  lifecycleState: string;
+  verificationState: string;
+  mandatory: boolean;
+  selected: boolean;
+  includedLevel?: string | null;
+  reasonCode: string;
+  reasonText: string;
+  estimatedTokens: number;
+  details: Record<string, unknown>;
+}
+
+export interface GraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  relationType: string;
+  dashed: boolean;
+}
+
+export interface StageGraphResponse {
+  stage: Stage;
+  route: "focus" | "coverage";
+  budgetLimit: number;
+  estimatedTokens: number;
+  status: string;
+  warnings: string[];
+  blockingReasons: string[];
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  stats: { nodes: number; edges: number };
+}
+
+export interface CompilationCandidate {
+  entity_type: "context_item" | "decision" | "skill";
+  entity_id: string;
+  title: string;
+  decision: "included" | "excluded";
+  included_level: string | null;
+  reason_code: string;
+  reason_text: string;
+  estimated_tokens: number;
+  origin: string;
+}
+
+export interface CompiledRouteResult {
+  route: "focus" | "coverage";
+  status: string;
+  budget_limit: number;
+  fixed_tokens: number;
+  required_tokens: number;
+  available_tokens: number;
+  estimated_tokens: number;
+  estimator: string;
+  precision: string;
+  candidates: CompilationCandidate[];
+  warnings: string[];
+  blocking_reasons: string[];
+  snapshot: Record<string, unknown>;
+  markdown_render: string;
+  content_hash: string;
+}
+
+export interface PackageRecord {
+  id: string;
+  stage_id: string;
+  version: number;
+  route: "focus" | "coverage";
+  budget_limit: number;
+  estimated_tokens: number;
+  estimator: string;
+  precision: string;
+  status: string;
+  snapshot: Record<string, unknown>;
+  markdown_render: string;
+  content_hash: string;
+  approved_by: string | null;
+  approved_at: string | null;
+  approval_rationale: string | null;
+  overrides: Array<{ entity_id: string; decision: string }>;
+  created_at: string;
+}
+
+export interface PackageDiff {
+  previous_package_id: string;
+  current_package_id: string;
+  added: string[];
+  removed: string[];
+  changed_hash: string[];
+  level_changed: Array<{ entity_id: string; from_level: string; to_level: string }>;
+}
+
+export interface OutcomeRecord {
+  id: string;
+  package_id: string;
+  harness: string;
+  result: "success" | "partial" | "failed" | "aborted";
+  tests_summary: string;
+  actual_tokens: number | null;
+  measurement_source: string | null;
+  missing_context: string;
+  unnecessary_context: string;
+  rework_notes: string;
+  recorded_at: string;
+}
+
+export interface ProjectSkillRecord {
+  id: string;
+  name: string;
+  description: string;
+  tags: string[];
+  license: string;
+  commit_sha: string;
+  review_state: string;
+  enabled: boolean;
+}
