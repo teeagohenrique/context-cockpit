@@ -80,6 +80,8 @@ Para cada tarefa, registrar na tela **Resultado** do Cockpit (endpoint `POST /ap
 
 Conforme Seção 17 do `PRODUCT_SPEC.md`.
 
+> **Nota metodológica:** a amostra de 10 a 15 tarefas é **descritiva** (não estatística). Os valores alvo abaixo foram registrados após a Tarefa #1 piloto e **antes** da execução das tarefas 2 a 15. **Definição operacional de "fato obrigatório perdido":** qualquer item com `mandatory = True` que tenha ficado fora do pacote entregue ou tenha sido truncado/resumido.
+
 ### 5.1 Eficiência (metas pré-registradas antes das tarefas 2–15)
 
 | Métrica | Como coletar | Valor alvo (pré-registrado) | Real |

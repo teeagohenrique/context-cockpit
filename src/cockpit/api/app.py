@@ -133,7 +133,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             "http://localhost:8000",
         ],
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PATCH"],
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
         allow_headers=["Content-Type", "Idempotency-Key"],
     )
 

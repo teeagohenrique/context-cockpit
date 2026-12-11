@@ -269,7 +269,9 @@ def render_package_markdown(snapshot: dict[str, Any]) -> str:
             else:
                 lines.append("")
                 lines.append(f"<untrusted_skill name=\"{skl['name']}\">")
-                lines.append(skl["body_markdown"])
+                # Neutraliza tentativa da skill fechar o próprio bloco delimitador
+                safe_body = skl["body_markdown"].replace("</untrusted_skill>", "&lt;/untrusted_skill&gt;")
+                lines.append(safe_body)
                 lines.append("</untrusted_skill>")
             lines.append("")
 

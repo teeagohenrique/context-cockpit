@@ -6,6 +6,7 @@ O Cockpit de Contexto é uma aplicação **local-first**:
 - Não envia telemetria nem dados de projeto para serviços externos no MVP.
 - Skills externas são tratadas como conteúdo não confiável até revisão humana e registro de URL, `commit_sha`, `content_hash` e licença.
 - O Cockpit **nunca executa scripts importados de skills automaticamente**.
+- No Markdown exportado, o corpo de skills externas é delimitado em `<untrusted_skill>` (neutralizando tentativas de fechar o próprio bloco). Isso é uma **mitigação estrutural**, não uma garantia absoluta de que o modelo de IA obedecerá ao aviso.
 - O filtro preventivo (`cockpit.domain.security.detect_secrets`) bloqueia cadastro e exportação quando detecta padrões de credenciais/chaves, sem jamais gravar o valor secreto em mensagens ou logs.
 
 ## Reporte de Vulnerabilidades
