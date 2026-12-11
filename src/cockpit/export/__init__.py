@@ -5,6 +5,7 @@ from cockpit.export.renderer import (
     TokenEstimator,
     build_canonical_snapshot,
     render_package_markdown,
+    verify_snapshot_hash,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "TokenEstimator",
     "build_canonical_snapshot",
     "render_package_markdown",
+    "verify_snapshot_hash",
 ]

@@ -193,9 +193,30 @@ def build_canonical_snapshot(
         },
     }
 
-    content_hash = compute_content_hash(core_snapshot)
+    content_hash = _hash_snapshot_core(core_snapshot)
     full_snapshot = {**core_snapshot, "approval": approval, "content_hash": content_hash}
     return full_snapshot, content_hash
+
+
+def _hash_snapshot_core(snapshot: dict[str, Any]) -> str:
+    """Calcula SHA-256 sobre o conteúdo canônico estável, excluindo campos voláteis (approval, content_hash, estimated_tokens)."""
+    stable = {
+        k: v for k, v in snapshot.items() if k not in ("approval", "content_hash", "budget")
+    }
+    budget = snapshot.get("budget")
+    if isinstance(budget, dict):
+        stable["budget"] = {
+            k: v for k, v in budget.items() if k != "estimated_tokens"
+        }
+    return compute_content_hash(stable)
+
+
+def verify_snapshot_hash(snapshot: dict[str, Any]) -> bool:
+    """Reverifica se o content_hash armazenado bate com o conteúdo canônico do snapshot."""
+    stored = snapshot.get("content_hash")
+    if not isinstance(stored, str) or not stored:
+        return False
+    return _hash_snapshot_core(snapshot) == stored
 
 
 def render_package_markdown(snapshot: dict[str, Any]) -> str:
