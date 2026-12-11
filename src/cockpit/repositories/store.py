@@ -1,0 +1,746 @@
+"""Repositório SQLite para todas as 12 entidades do Cockpit de Contexto."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Literal
+
+from cockpit.domain.enums import (
+    ContextItemType,
+    ContextRelationType,
+    EvidenceRelationType,
+    EvidenceSourceType,
+    IncludedLevel,
+    LifecycleState,
+    OutcomeResult,
+    PackageStatus,
+    PrecisionType,
+    ReasonCode,
+    RouteType,
+    SelectionDecision,
+    StageStatus,
+    VerificationState,
+)
+from cockpit.domain.models import (
+    ContextItem,
+    ContextItemEvidence,
+    ContextRelation,
+    Decision,
+    Evidence,
+    Outcome,
+    Package,
+    PackageItem,
+    Project,
+    ProjectSkill,
+    Skill,
+    Stage,
+    utc_now_iso,
+)
+from cockpit.repositories.database import Database
+
+
+class CockpitRepository:
+    """Operações CRUD determinísticas sobre SQLite (sem regras de negócio do compilador)."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    # --- Projects ---
+
+    def create_project(self, project: Project) -> Project:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO projects (id, name, north_star, description, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    project.id,
+                    project.name,
+                    project.north_star,
+                    project.description,
+                    project.created_at,
+                    project.updated_at,
+                ),
+            )
+        return project
+
+    def get_project(self, project_id: str) -> Project | None:
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        return self._row_to_project(row) if row else None
+
+    def list_projects(self) -> list[Project]:
+        with self.db.transaction() as conn:
+            rows = conn.execute("SELECT * FROM projects ORDER BY created_at ASC, id ASC").fetchall()
+        return [self._row_to_project(r) for r in rows]
+
+    # --- Stages ---
+
+    def create_stage(self, stage: Stage) -> Stage:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO stages (
+                    id, project_id, parent_stage_id, title, objective,
+                    scope_json, done_criteria_json, status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    stage.id,
+                    stage.project_id,
+                    stage.parent_stage_id,
+                    stage.title,
+                    stage.objective,
+                    json.dumps(stage.scope, ensure_ascii=False),
+                    json.dumps(stage.done_criteria, ensure_ascii=False),
+                    stage.status.value,
+                    stage.created_at,
+                    stage.updated_at,
+                ),
+            )
+        return stage
+
+    def get_stage(self, stage_id: str) -> Stage | None:
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM stages WHERE id = ?", (stage_id,)).fetchone()
+        return self._row_to_stage(row) if row else None
+
+    def list_stages(self, project_id: str) -> list[Stage]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM stages WHERE project_id = ? ORDER BY created_at ASC, id ASC",
+                (project_id,),
+            ).fetchall()
+        return [self._row_to_stage(r) for r in rows]
+
+    # --- Context Items ---
+
+    def create_context_item(self, item: ContextItem) -> ContextItem:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO context_items (
+                    id, project_id, stage_id, item_type, title, payload_json, scope_json,
+                    lifecycle_state, verification_state, mandatory, author, version,
+                    supersedes_id, content_hash, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item.id,
+                    item.project_id,
+                    item.stage_id,
+                    item.item_type.value,
+                    item.title,
+                    json.dumps(item.payload, sort_keys=True, ensure_ascii=False),
+                    json.dumps(item.scope, ensure_ascii=False),
+                    item.lifecycle_state.value,
+                    item.verification_state.value,
+                    int(item.mandatory),
+                    item.author,
+                    item.version,
+                    item.supersedes_id,
+                    item.content_hash,
+                    item.created_at,
+                    item.updated_at,
+                ),
+            )
+        return item
+
+    def get_context_item(self, item_id: str) -> ContextItem | None:
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM context_items WHERE id = ?", (item_id,)).fetchone()
+        return self._row_to_context_item(row) if row else None
+
+    def find_context_items_by_title(self, project_id: str, title: str) -> list[ContextItem]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM context_items WHERE project_id = ? AND lower(title) = lower(?) ORDER BY id ASC",
+                (project_id, title),
+            ).fetchall()
+        return [self._row_to_context_item(r) for r in rows]
+
+    def list_context_items(self, project_id: str) -> list[ContextItem]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM context_items WHERE project_id = ? ORDER BY created_at ASC, id ASC",
+                (project_id,),
+            ).fetchall()
+        return [self._row_to_context_item(r) for r in rows]
+
+    def update_context_item_state(
+        self,
+        item_id: str,
+        lifecycle_state: LifecycleState | None = None,
+        verification_state: VerificationState | None = None,
+    ) -> ContextItem | None:
+        current = self.get_context_item(item_id)
+        if not current:
+            return None
+        new_lifecycle = lifecycle_state or current.lifecycle_state
+        new_verif = verification_state or current.verification_state
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE context_items
+                SET lifecycle_state = ?, verification_state = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_lifecycle.value, new_verif.value, now, item_id),
+            )
+        return self.get_context_item(item_id)
+
+    # --- Decisions ---
+
+    def create_decision(self, decision: Decision) -> Decision:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO decisions (
+                    id, project_id, stage_id, statement, rationale, scope_json,
+                    author, lifecycle_state, verification_state, mandatory,
+                    approved_at, supersedes_id, package_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    decision.id,
+                    decision.project_id,
+                    decision.stage_id,
+                    decision.statement,
+                    decision.rationale,
+                    json.dumps(decision.scope, ensure_ascii=False),
+                    decision.author,
+                    decision.lifecycle_state.value,
+                    decision.verification_state.value,
+                    int(decision.mandatory),
+                    decision.approved_at,
+                    decision.supersedes_id,
+                    decision.package_id,
+                ),
+            )
+        return decision
+
+    def get_decision(self, decision_id: str) -> Decision | None:
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+        return self._row_to_decision(row) if row else None
+
+    def list_decisions(self, project_id: str) -> list[Decision]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM decisions WHERE project_id = ? ORDER BY approved_at ASC, id ASC",
+                (project_id,),
+            ).fetchall()
+        return [self._row_to_decision(r) for r in rows]
+
+    def update_decision_state(self, decision_id: str, lifecycle_state: LifecycleState) -> Decision | None:
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE decisions SET lifecycle_state = ? WHERE id = ?",
+                (lifecycle_state.value, decision_id),
+            )
+        return self.get_decision(decision_id)
+
+    # --- Evidence & Links ---
+
+    def create_evidence(self, evidence: Evidence) -> Evidence:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO evidence (
+                    id, project_id, source_type, locator, commit_sha,
+                    content_hash, observed_at, verification_method, notes
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    evidence.id,
+                    evidence.project_id,
+                    evidence.source_type.value,
+                    evidence.locator,
+                    evidence.commit_sha,
+                    evidence.content_hash,
+                    evidence.observed_at,
+                    evidence.verification_method,
+                    evidence.notes,
+                ),
+            )
+        return evidence
+
+    def list_evidence(self, project_id: str) -> list[Evidence]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM evidence WHERE project_id = ? ORDER BY observed_at ASC, id ASC",
+                (project_id,),
+            ).fetchall()
+        return [self._row_to_evidence(r) for r in rows]
+
+    def find_evidence_by_locator(self, project_id: str, locator: str) -> list[Evidence]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM evidence WHERE project_id = ? AND locator = ? ORDER BY id ASC",
+                (project_id, locator),
+            ).fetchall()
+        return [self._row_to_evidence(r) for r in rows]
+
+    def link_evidence(self, link: ContextItemEvidence) -> ContextItemEvidence:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO context_item_evidence (
+                    id, evidence_id, context_item_id, decision_id, relation_type, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    link.id,
+                    link.evidence_id,
+                    link.context_item_id,
+                    link.decision_id,
+                    link.relation_type.value,
+                    link.created_at,
+                ),
+            )
+        return link
+
+    def list_evidence_links_for_evidence(self, evidence_id: str) -> list[ContextItemEvidence]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM context_item_evidence WHERE evidence_id = ? ORDER BY id ASC",
+                (evidence_id,),
+            ).fetchall()
+        return [self._row_to_evidence_link(r) for r in rows]
+
+    # --- Relations ---
+
+    def create_relation(self, relation: ContextRelation) -> ContextRelation:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO context_relations (
+                    id, project_id, from_entity_type, from_entity_id,
+                    to_entity_type, to_entity_id, relation_type, created_by, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    relation.id,
+                    relation.project_id,
+                    relation.from_entity_type,
+                    relation.from_entity_id,
+                    relation.to_entity_type,
+                    relation.to_entity_id,
+                    relation.relation_type.value,
+                    relation.created_by,
+                    relation.created_at,
+                ),
+            )
+        return relation
+
+    def list_relations(self, project_id: str) -> list[ContextRelation]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM context_relations WHERE project_id = ? ORDER BY created_at ASC, id ASC",
+                (project_id,),
+            ).fetchall()
+        return [self._row_to_relation(r) for r in rows]
+
+    # --- Skills & Project Skills ---
+
+    def create_skill(self, skill: Skill) -> Skill:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO skills (
+                    id, name, description, body_markdown, resources_json, tags_json,
+                    compatible_harnesses_json, repo_url, skill_path, commit_sha, license,
+                    content_hash, permissions_declared_json, review_state, risk_notes,
+                    reviewed_by, reviewed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    skill.id,
+                    skill.name,
+                    skill.description,
+                    skill.body_markdown,
+                    json.dumps(skill.resources, ensure_ascii=False),
+                    json.dumps(skill.tags, ensure_ascii=False),
+                    json.dumps(skill.compatible_harnesses, ensure_ascii=False),
+                    skill.repo_url,
+                    skill.skill_path,
+                    skill.commit_sha,
+                    skill.license,
+                    skill.content_hash,
+                    json.dumps(skill.permissions_declared, ensure_ascii=False),
+                    skill.review_state.value,
+                    skill.risk_notes,
+                    skill.reviewed_by,
+                    skill.reviewed_at,
+                ),
+            )
+        return skill
+
+    def get_skill(self, skill_id: str) -> Skill | None:
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
+        return self._row_to_skill(row) if row else None
+
+    def list_skills(self) -> list[Skill]:
+        with self.db.transaction() as conn:
+            rows = conn.execute("SELECT * FROM skills ORDER BY name ASC").fetchall()
+        return [self._row_to_skill(r) for r in rows]
+
+    def set_project_skill(self, project_skill: ProjectSkill) -> ProjectSkill:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO project_skills (project_id, skill_id, enabled, approved_by, approved_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, skill_id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    approved_by = excluded.approved_by,
+                    approved_at = excluded.approved_at
+                """,
+                (
+                    project_skill.project_id,
+                    project_skill.skill_id,
+                    int(project_skill.enabled),
+                    project_skill.approved_by,
+                    project_skill.approved_at,
+                ),
+            )
+        return project_skill
+
+    def list_enabled_skills_for_project(self, project_id: str) -> list[Skill]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.* FROM skills s
+                INNER JOIN project_skills ps ON ps.skill_id = s.id
+                WHERE ps.project_id = ? AND ps.enabled = 1
+                ORDER BY s.name ASC
+                """,
+                (project_id,),
+            ).fetchall()
+        return [self._row_to_skill(r) for r in rows]
+
+    # --- Packages & Package Items ---
+
+    def next_package_version(self, stage_id: str) -> int:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_ver FROM packages WHERE stage_id = ?",
+                (stage_id,),
+            ).fetchone()
+        return int(row["max_ver"]) + 1 if row else 1
+
+    def save_package(self, package: Package, items: list[PackageItem]) -> Package:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO packages (
+                    id, stage_id, version, route, schema_version, compiler_version,
+                    budget_limit, fixed_tokens, required_tokens, estimated_tokens,
+                    estimator, precision, status, snapshot_json, markdown_render,
+                    content_hash, approved_by, approved_at, approval_rationale,
+                    overrides_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    package.id,
+                    package.stage_id,
+                    package.version,
+                    package.route.value,
+                    package.schema_version,
+                    package.compiler_version,
+                    package.budget_limit,
+                    package.fixed_tokens,
+                    package.required_tokens,
+                    package.estimated_tokens,
+                    package.estimator,
+                    package.precision.value,
+                    package.status.value,
+                    json.dumps(package.snapshot, sort_keys=True, ensure_ascii=False),
+                    package.markdown_render,
+                    package.content_hash,
+                    package.approved_by,
+                    package.approved_at,
+                    package.approval_rationale,
+                    json.dumps(package.overrides, ensure_ascii=False),
+                    package.created_at,
+                ),
+            )
+            for item in items:
+                conn.execute(
+                    """
+                    INSERT INTO package_items (
+                        id, package_id, entity_type, entity_id, decision,
+                        included_level, reason_code, reason_text, estimated_tokens
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item.id,
+                        package.id,
+                        item.entity_type,
+                        item.entity_id,
+                        item.decision.value,
+                        item.included_level.value if item.included_level else None,
+                        item.reason_code.value,
+                        item.reason_text,
+                        item.estimated_tokens,
+                    ),
+                )
+        return package
+
+    def get_package(self, package_id: str) -> Package | None:
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT * FROM packages WHERE id = ?", (package_id,)).fetchone()
+        return self._row_to_package(row) if row else None
+
+    def list_packages_for_stage(self, stage_id: str) -> list[Package]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM packages WHERE stage_id = ? ORDER BY version ASC",
+                (stage_id,),
+            ).fetchall()
+        return [self._row_to_package(r) for r in rows]
+
+    def list_package_items(self, package_id: str) -> list[PackageItem]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM package_items WHERE package_id = ? ORDER BY id ASC",
+                (package_id,),
+            ).fetchall()
+        return [self._row_to_package_item(r) for r in rows]
+
+    # --- Outcomes ---
+
+    def create_outcome(self, outcome: Outcome) -> Outcome:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO outcomes (
+                    id, package_id, harness, result, tests_summary, actual_tokens,
+                    measurement_source, missing_context, unnecessary_context,
+                    rework_notes, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    outcome.id,
+                    outcome.package_id,
+                    outcome.harness,
+                    outcome.result.value,
+                    outcome.tests_summary,
+                    outcome.actual_tokens,
+                    outcome.measurement_source,
+                    outcome.missing_context,
+                    outcome.unnecessary_context,
+                    outcome.rework_notes,
+                    outcome.recorded_at,
+                ),
+            )
+        return outcome
+
+    def list_outcomes(self, package_id: str) -> list[Outcome]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM outcomes WHERE package_id = ? ORDER BY recorded_at ASC",
+                (package_id,),
+            ).fetchall()
+        return [self._row_to_outcome(r) for r in rows]
+
+    # --- Row Mappers ---
+
+    @staticmethod
+    def _row_to_project(row: sqlite3.Row) -> Project:
+        return Project(
+            id=row["id"],
+            name=row["name"],
+            north_star=row["north_star"],
+            description=row["description"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_stage(row: sqlite3.Row) -> Stage:
+        return Stage(
+            id=row["id"],
+            project_id=row["project_id"],
+            parent_stage_id=row["parent_stage_id"],
+            title=row["title"],
+            objective=row["objective"],
+            scope=json.loads(row["scope_json"]),
+            done_criteria=json.loads(row["done_criteria_json"]),
+            status=StageStatus(row["status"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_context_item(row: sqlite3.Row) -> ContextItem:
+        return ContextItem(
+            id=row["id"],
+            project_id=row["project_id"],
+            stage_id=row["stage_id"],
+            item_type=ContextItemType(row["item_type"]),
+            title=row["title"],
+            payload=json.loads(row["payload_json"]),
+            scope=json.loads(row["scope_json"]),
+            lifecycle_state=LifecycleState(row["lifecycle_state"]),
+            verification_state=VerificationState(row["verification_state"]),
+            mandatory=bool(row["mandatory"]),
+            author=row["author"],
+            version=row["version"],
+            supersedes_id=row["supersedes_id"],
+            content_hash=row["content_hash"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_decision(row: sqlite3.Row) -> Decision:
+        return Decision(
+            id=row["id"],
+            project_id=row["project_id"],
+            stage_id=row["stage_id"],
+            statement=row["statement"],
+            rationale=row["rationale"],
+            scope=json.loads(row["scope_json"]),
+            author=row["author"],
+            lifecycle_state=LifecycleState(row["lifecycle_state"]),
+            verification_state=VerificationState(row["verification_state"]),
+            mandatory=bool(row["mandatory"]),
+            approved_at=row["approved_at"],
+            supersedes_id=row["supersedes_id"],
+            package_id=row["package_id"],
+        )
+
+    @staticmethod
+    def _row_to_evidence(row: sqlite3.Row) -> Evidence:
+        return Evidence(
+            id=row["id"],
+            project_id=row["project_id"],
+            source_type=EvidenceSourceType(row["source_type"]),
+            locator=row["locator"],
+            commit_sha=row["commit_sha"],
+            content_hash=row["content_hash"],
+            observed_at=row["observed_at"],
+            verification_method=row["verification_method"],
+            notes=row["notes"],
+        )
+
+    @staticmethod
+    def _row_to_evidence_link(row: sqlite3.Row) -> ContextItemEvidence:
+        return ContextItemEvidence(
+            id=row["id"],
+            evidence_id=row["evidence_id"],
+            context_item_id=row["context_item_id"],
+            decision_id=row["decision_id"],
+            relation_type=EvidenceRelationType(row["relation_type"]),
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_relation(row: sqlite3.Row) -> ContextRelation:
+        from_type: Literal["context_item", "decision"] = row["from_entity_type"]
+        to_type: Literal["context_item", "decision"] = row["to_entity_type"]
+        return ContextRelation(
+            id=row["id"],
+            project_id=row["project_id"],
+            from_entity_type=from_type,
+            from_entity_id=row["from_entity_id"],
+            to_entity_type=to_type,
+            to_entity_id=row["to_entity_id"],
+            relation_type=ContextRelationType(row["relation_type"]),
+            created_by=row["created_by"],
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_skill(row: sqlite3.Row) -> Skill:
+        return Skill(
+            id=row["id"],
+            name=row["name"],
+            description=row["description"],
+            body_markdown=row["body_markdown"],
+            resources=json.loads(row["resources_json"]),
+            tags=json.loads(row["tags_json"]),
+            compatible_harnesses=json.loads(row["compatible_harnesses_json"]),
+            repo_url=row["repo_url"],
+            skill_path=row["skill_path"],
+            commit_sha=row["commit_sha"],
+            license=row["license"],
+            content_hash=row["content_hash"],
+            permissions_declared=json.loads(row["permissions_declared_json"]),
+            review_state=LifecycleState(row["review_state"]),
+            risk_notes=row["risk_notes"],
+            reviewed_by=row["reviewed_by"],
+            reviewed_at=row["reviewed_at"],
+        )
+
+    @staticmethod
+    def _row_to_package(row: sqlite3.Row) -> Package:
+        return Package(
+            id=row["id"],
+            stage_id=row["stage_id"],
+            version=row["version"],
+            route=RouteType(row["route"]),
+            schema_version=row["schema_version"],
+            compiler_version=row["compiler_version"],
+            budget_limit=row["budget_limit"],
+            fixed_tokens=row["fixed_tokens"],
+            required_tokens=row["required_tokens"],
+            estimated_tokens=row["estimated_tokens"],
+            estimator=row["estimator"],
+            precision=PrecisionType(row["precision"]),
+            status=PackageStatus(row["status"]),
+            snapshot=json.loads(row["snapshot_json"]),
+            markdown_render=row["markdown_render"],
+            content_hash=row["content_hash"],
+            approved_by=row["approved_by"],
+            approved_at=row["approved_at"],
+            approval_rationale=row["approval_rationale"],
+            overrides=json.loads(row["overrides_json"]),
+            created_at=row["created_at"],
+        )
+
+    @staticmethod
+    def _row_to_package_item(row: sqlite3.Row) -> PackageItem:
+        entity_type: Literal["context_item", "decision", "skill"] = row["entity_type"]
+        return PackageItem(
+            id=row["id"],
+            package_id=row["package_id"],
+            entity_type=entity_type,
+            entity_id=row["entity_id"],
+            decision=SelectionDecision(row["decision"]),
+            included_level=IncludedLevel(row["included_level"]) if row["included_level"] else None,
+            reason_code=ReasonCode(row["reason_code"]),
+            reason_text=row["reason_text"],
+            estimated_tokens=row["estimated_tokens"],
+        )
+
+    @staticmethod
+    def _row_to_outcome(row: sqlite3.Row) -> Outcome:
+        return Outcome(
+            id=row["id"],
+            package_id=row["package_id"],
+            harness=row["harness"],
+            result=OutcomeResult(row["result"]),
+            tests_summary=row["tests_summary"],
+            actual_tokens=row["actual_tokens"],
+            measurement_source=row["measurement_source"],
+            missing_context=row["missing_context"],
+            unnecessary_context=row["unnecessary_context"],
+            rework_notes=row["rework_notes"],
+            recorded_at=row["recorded_at"],
+        )

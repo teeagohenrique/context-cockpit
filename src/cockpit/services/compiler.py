@@ -1,0 +1,882 @@
+"""Compilador determinístico de contexto em 6 passagens (Foco vs Cobertura)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Literal
+
+from cockpit.domain.enums import (
+    ContextItemType,
+    ContextRelationType,
+    IncludedLevel,
+    LifecycleState,
+    ReasonCode,
+    RouteType,
+    SelectionDecision,
+    ServiceStatus,
+    VerificationState,
+)
+from cockpit.domain.models import (
+    CompilationCandidate,
+    CompiledRouteResult,
+    ContextItem,
+    ContextRelation,
+    Decision,
+    Project,
+    Skill,
+    Stage,
+)
+from cockpit.domain.security import detect_secrets
+from cockpit.export.renderer import (
+    CharDiv4Estimator,
+    TokenEstimator,
+    build_canonical_snapshot,
+    format_skill_payload,
+    render_package_markdown,
+)
+from cockpit.repositories.store import CockpitRepository
+
+_VERIFICATION_RANK: dict[VerificationState, int] = {
+    VerificationState.VERIFIED: 0,
+    VerificationState.SUPPORTED: 1,
+    VerificationState.NOT_APPLICABLE: 2,
+    VerificationState.UNVERIFIED: 3,
+    VerificationState.CONTRADICTED: 4,
+}
+
+
+@dataclass
+class _OptionalEntry:
+    entity_type: Literal["context_item", "decision", "skill"]
+    entity_id: str
+    title: str
+    tier: int
+    verification_rank: int
+    tokens_full: int
+    tokens_compact: int | None
+    updated_at: str
+    origin: str
+    item: ContextItem | None = None
+    decision_obj: Decision | None = None
+    skill: Skill | None = None
+
+
+class ContextCompiler:
+    """Executa o pipeline determinístico de 6 passagens sob o mesmo teto de orçamento."""
+
+    def __init__(
+        self,
+        repo: CockpitRepository,
+        estimator: TokenEstimator | None = None,
+    ) -> None:
+        self.repo = repo
+        self.estimator: TokenEstimator = estimator or CharDiv4Estimator()
+
+    def compile_both_routes(
+        self,
+        stage_id: str,
+        budget_limit: int,
+        *,
+        target_harness: str | None = None,
+        optional_overrides: dict[str, SelectionDecision] | None = None,
+    ) -> dict[RouteType, CompiledRouteResult]:
+        return {
+            RouteType.FOCUS: self.compile_route(
+                stage_id,
+                RouteType.FOCUS,
+                budget_limit,
+                target_harness=target_harness,
+                optional_overrides=optional_overrides,
+            ),
+            RouteType.COVERAGE: self.compile_route(
+                stage_id,
+                RouteType.COVERAGE,
+                budget_limit,
+                target_harness=target_harness,
+                optional_overrides=optional_overrides,
+            ),
+        }
+
+    def compile_route(
+        self,
+        stage_id: str,
+        route: RouteType,
+        budget_limit: int,
+        *,
+        target_harness: str | None = None,
+        optional_overrides: dict[str, SelectionDecision] | None = None,
+    ) -> CompiledRouteResult:
+        overrides = optional_overrides or {}
+        stage = self.repo.get_stage(stage_id)
+        if not stage:
+            return CompiledRouteResult(
+                route=route,
+                status=ServiceStatus.NOT_FOUND,
+                budget_limit=budget_limit,
+                fixed_tokens=0,
+                required_tokens=0,
+                available_tokens=0,
+                estimated_tokens=0,
+                estimator=self.estimator.name,
+                precision=self.estimator.precision,
+                blocking_reasons=[f"Etapa não encontrada: {stage_id}"],
+            )
+
+        project = self.repo.get_project(stage.project_id)
+        assert project is not None
+
+        all_items = self.repo.list_context_items(project.id)
+        all_decisions = self.repo.list_decisions(project.id)
+        all_relations = self.repo.list_relations(project.id)
+        enabled_skills = self.repo.list_enabled_skills_for_project(project.id)
+
+        candidates: list[CompilationCandidate] = []
+        warnings: list[str] = []
+        blocking_reasons: list[str] = []
+
+        # --- Passagem 1: Elegibilidade ---
+        eligible_items: dict[str, ContextItem] = {}
+        eligible_decisions: dict[str, Decision] = {}
+        eligible_skills: dict[str, Skill] = {}
+
+        for item in all_items:
+            if item.stage_id is not None and item.stage_id != stage.id:
+                continue
+            if item.lifecycle_state == LifecycleState.APPROVED:
+                eligible_items[item.id] = item
+                continue
+            reason_code, reason_text = self._ineligible_reason(item.lifecycle_state)
+            if item.lifecycle_state == LifecycleState.REVIEW_REQUIRED:
+                warnings.append(f"Item '{item.title}' ({item.id}) exige revisão humana.")
+                if item.mandatory:
+                    blocking_reasons.append(
+                        f"Item obrigatório '{item.title}' ({item.id}) está em review_required."
+                    )
+            elif item.mandatory and item.lifecycle_state == LifecycleState.REVOKED:
+                blocking_reasons.append(f"Item obrigatório '{item.title}' ({item.id}) foi revogado.")
+            candidates.append(
+                CompilationCandidate(
+                    entity_type="context_item",
+                    entity_id=item.id,
+                    title=item.title,
+                    decision=SelectionDecision.EXCLUDED,
+                    reason_code=reason_code,
+                    reason_text=reason_text,
+                    estimated_tokens=self._estimate_context_item(item),
+                    origin=item.author,
+                )
+            )
+
+        for dec in all_decisions:
+            if dec.stage_id is not None and dec.stage_id != stage.id:
+                continue
+            if dec.lifecycle_state == LifecycleState.APPROVED:
+                eligible_decisions[dec.id] = dec
+                continue
+            reason_code, reason_text = self._ineligible_reason(dec.lifecycle_state)
+            if dec.lifecycle_state == LifecycleState.REVIEW_REQUIRED:
+                warnings.append(f"Decisão '{dec.statement}' ({dec.id}) exige revisão humana.")
+                if dec.mandatory:
+                    blocking_reasons.append(f"Decisão obrigatória '{dec.id}' está em review_required.")
+            candidates.append(
+                CompilationCandidate(
+                    entity_type="decision",
+                    entity_id=dec.id,
+                    title=dec.statement,
+                    decision=SelectionDecision.EXCLUDED,
+                    reason_code=reason_code,
+                    reason_text=reason_text,
+                    estimated_tokens=self._estimate_decision(dec),
+                    origin=dec.author,
+                )
+            )
+
+        for skl in enabled_skills:
+            if skl.review_state != LifecycleState.APPROVED:
+                reason_code, reason_text = self._ineligible_reason(skl.review_state)
+                candidates.append(
+                    CompilationCandidate(
+                        entity_type="skill",
+                        entity_id=skl.id,
+                        title=skl.name,
+                        decision=SelectionDecision.EXCLUDED,
+                        reason_code=reason_code,
+                        reason_text=reason_text,
+                        estimated_tokens=self._estimate_skill(skl, IncludedLevel.N2),
+                        origin=skl.repo_url,
+                    )
+                )
+                continue
+            if target_harness and skl.compatible_harnesses and target_harness not in skl.compatible_harnesses:
+                candidates.append(
+                    CompilationCandidate(
+                        entity_type="skill",
+                        entity_id=skl.id,
+                        title=skl.name,
+                        decision=SelectionDecision.EXCLUDED,
+                        reason_code=ReasonCode.INCOMPATIBLE_SKILL,
+                        reason_text=f"Skill incompatível com o harness '{target_harness}'.",
+                        estimated_tokens=self._estimate_skill(skl, IncludedLevel.N2),
+                        origin=skl.repo_url,
+                    )
+                )
+                continue
+            eligible_skills[skl.id] = skl
+
+        # --- Passagem 2: Base obrigatória e detecção de conflitos ---
+        mandatory_item_ids: set[str] = {
+            item.id
+            for item in eligible_items.values()
+            if item.mandatory
+            or item.item_type in (ContextItemType.CONSTRAINT, ContextItemType.ACCEPTANCE_CRITERION)
+        }
+        mandatory_decision_ids: set[str] = {
+            dec.id for dec in eligible_decisions.values() if dec.mandatory
+        }
+
+        # Expansão de dependências diretas (`depends_on`) de itens obrigatórios
+        dep_added = True
+        while dep_added:
+            dep_added = False
+            for rel in all_relations:
+                if rel.relation_type != ContextRelationType.DEPENDS_ON:
+                    continue
+                if rel.from_entity_type == "context_item" and rel.from_entity_id in mandatory_item_ids:
+                    if rel.to_entity_type == "context_item":
+                        if rel.to_entity_id in eligible_items and rel.to_entity_id not in mandatory_item_ids:
+                            mandatory_item_ids.add(rel.to_entity_id)
+                            dep_added = True
+                        elif rel.to_entity_id not in eligible_items:
+                            blocking_reasons.append(
+                                f"Dependência obrigatória ausente ou inelegível: {rel.to_entity_id}."
+                            )
+                    elif rel.to_entity_type == "decision":
+                        if rel.to_entity_id in eligible_decisions and rel.to_entity_id not in mandatory_decision_ids:
+                            mandatory_decision_ids.add(rel.to_entity_id)
+                            dep_added = True
+                        elif rel.to_entity_id not in eligible_decisions:
+                            blocking_reasons.append(
+                                f"Decisão dependente obrigatória ausente ou inelegível: {rel.to_entity_id}."
+                            )
+
+        # Verificação de conflitos explícitos (`contradicts`) entre itens elegíveis
+        conflict_ids: set[str] = set()
+        for rel in all_relations:
+            if rel.relation_type != ContextRelationType.CONTRADICTS:
+                continue
+            left_ok = (
+                rel.from_entity_id in eligible_items
+                if rel.from_entity_type == "context_item"
+                else rel.from_entity_id in eligible_decisions
+            )
+            right_ok = (
+                rel.to_entity_id in eligible_items
+                if rel.to_entity_type == "context_item"
+                else rel.to_entity_id in eligible_decisions
+            )
+            if left_ok and right_ok:
+                conflict_ids.add(rel.from_entity_id)
+                conflict_ids.add(rel.to_entity_id)
+                blocking_reasons.append(
+                    f"Conflito explícito não resolvido entre {rel.from_entity_id} e {rel.to_entity_id}."
+                )
+
+        # Cálculo de B_fixed e B_required
+        fixed_tokens = self._estimate_fixed_header(project, stage)
+        included_items: list[ContextItem] = []
+        included_decisions: list[Decision] = []
+        included_skills: list[tuple[Skill, IncludedLevel]] = []
+        required_tokens = 0
+
+        for item_id in sorted(mandatory_item_ids):
+            item = eligible_items[item_id]
+            tokens = self._estimate_context_item(item)
+            required_tokens += tokens
+            included_items.append(item)
+            reason = (
+                ReasonCode.CONFLICT_UNRESOLVED
+                if item.id in conflict_ids
+                else ReasonCode.REQUIRED_BY_STAGE
+            )
+            candidates.append(
+                CompilationCandidate(
+                    entity_type="context_item",
+                    entity_id=item.id,
+                    title=item.title,
+                    decision=SelectionDecision.INCLUDED,
+                    included_level=IncludedLevel.FULL,
+                    reason_code=reason,
+                    reason_text=(
+                        "Item obrigatório envolvido em conflito explícito."
+                        if item.id in conflict_ids
+                        else "Item obrigatório da etapa ou dependência mandatória."
+                    ),
+                    estimated_tokens=tokens,
+                    origin=item.author,
+                )
+            )
+
+        for dec_id in sorted(mandatory_decision_ids):
+            dec = eligible_decisions[dec_id]
+            tokens = self._estimate_decision(dec)
+            required_tokens += tokens
+            included_decisions.append(dec)
+            candidates.append(
+                CompilationCandidate(
+                    entity_type="decision",
+                    entity_id=dec.id,
+                    title=dec.statement,
+                    decision=SelectionDecision.INCLUDED,
+                    included_level=IncludedLevel.FULL,
+                    reason_code=ReasonCode.REQUIRED_BY_STAGE,
+                    reason_text="Decisão obrigatória da etapa.",
+                    estimated_tokens=tokens,
+                    origin=dec.author,
+                )
+            )
+
+        available_tokens = budget_limit - fixed_tokens - required_tokens
+        if available_tokens < 0:
+            blocking_reasons.append(
+                f"Orçamento insuficiente: base fixa ({fixed_tokens}) + obrigatória ({required_tokens}) excedem o teto ({budget_limit})."
+            )
+
+        # --- Passagem 3: Classificação determinística em Tiers 1, 2 e 3 ---
+        stage_scope = {s.lower() for s in stage.scope}
+        tier1_ids = set(mandatory_item_ids) | set(mandatory_decision_ids)
+        optional_entries: list[_OptionalEntry] = []
+
+        for item in eligible_items.values():
+            if item.id in mandatory_item_ids:
+                continue
+            tier = self._classify_item_tier(item, stage, stage_scope, all_relations, tier1_ids)
+            optional_entries.append(
+                _OptionalEntry(
+                    entity_type="context_item",
+                    entity_id=item.id,
+                    title=item.title,
+                    tier=tier,
+                    verification_rank=_VERIFICATION_RANK[item.verification_state],
+                    tokens_full=self._estimate_context_item(item),
+                    tokens_compact=None,
+                    updated_at=item.updated_at,
+                    origin=item.author,
+                    item=item,
+                )
+            )
+
+        for dec in eligible_decisions.values():
+            if dec.id in mandatory_decision_ids:
+                continue
+            tier = self._classify_decision_tier(dec, stage, stage_scope, all_relations, tier1_ids)
+            optional_entries.append(
+                _OptionalEntry(
+                    entity_type="decision",
+                    entity_id=dec.id,
+                    title=dec.statement,
+                    tier=tier,
+                    verification_rank=_VERIFICATION_RANK[dec.verification_state],
+                    tokens_full=self._estimate_decision(dec),
+                    tokens_compact=None,
+                    updated_at=dec.approved_at,
+                    origin=dec.author,
+                    decision_obj=dec,
+                )
+            )
+
+        for skl in eligible_skills.values():
+            skill_tags = {t.lower() for t in skl.tags}
+            tier = 1 if (stage_scope and bool(stage_scope & skill_tags)) else 2
+            optional_entries.append(
+                _OptionalEntry(
+                    entity_type="skill",
+                    entity_id=skl.id,
+                    title=skl.name,
+                    tier=tier,
+                    verification_rank=0,
+                    tokens_full=self._estimate_skill(skl, IncludedLevel.N2),
+                    tokens_compact=self._estimate_skill(skl, IncludedLevel.N1),
+                    updated_at=skl.reviewed_at or "",
+                    origin=skl.repo_url,
+                    skill=skl,
+                )
+            )
+
+        # Ordenação determinística (Tier -> verificação -> menor custo -> mais recente -> ID)
+        optional_entries.sort(
+            key=lambda e: (e.tier, e.verification_rank, e.tokens_full, e.entity_id)
+        )
+
+        # --- Passagens 4 e 5: Seleção por orçamento segundo Rota (Foco vs Cobertura) ---
+        remaining = max(0, available_tokens)
+        if available_tokens >= 0:
+            remaining = self._select_optional_entries(
+                route=route,
+                entries=optional_entries,
+                available_tokens=available_tokens,
+                overrides=overrides,
+                included_items=included_items,
+                included_decisions=included_decisions,
+                included_skills=included_skills,
+                candidates=candidates,
+            )
+        else:
+            for entry in optional_entries:
+                candidates.append(
+                    CompilationCandidate(
+                        entity_type=entry.entity_type,
+                        entity_id=entry.entity_id,
+                        title=entry.title,
+                        decision=SelectionDecision.EXCLUDED,
+                        reason_code=ReasonCode.EXCLUDED_BUDGET,
+                        reason_text="Excluído porque a base obrigatória excedeu o teto de orçamento.",
+                        estimated_tokens=entry.tokens_full,
+                        origin=entry.origin,
+                    )
+                )
+
+        # --- Verificação preventiva de segredos sobre conteúdo selecionado ---
+        secret_findings = []
+        for item in included_items:
+            secret_findings.extend(detect_secrets(item.payload, f"context_item.{item.id}"))
+        for dec in included_decisions:
+            secret_findings.extend(detect_secrets(dec.statement, f"decision.{dec.id}.statement"))
+            secret_findings.extend(detect_secrets(dec.rationale, f"decision.{dec.id}.rationale"))
+        for skl, _ in included_skills:
+            secret_findings.extend(detect_secrets(skl.body_markdown, f"skill.{skl.id}.body"))
+
+        if secret_findings:
+            rules = ", ".join(sorted({f"{f.rule_name}@{f.field_path}" for f in secret_findings}))
+            blocking_reasons.append(f"Possível segredo detectado no conteúdo selecionado ({rules}).")
+
+        # --- Snapshot e Markdown ---
+        estimated_total = budget_limit - remaining if available_tokens >= 0 else fixed_tokens + required_tokens
+        snapshot, content_hash = build_canonical_snapshot(
+            project=project,
+            stage=stage,
+            route=route,
+            budget_limit=budget_limit,
+            estimated_tokens=estimated_total,
+            estimator=self.estimator,
+            included_items=included_items,
+            included_decisions=included_decisions,
+            included_skills=included_skills,
+            candidates=candidates,
+        )
+        markdown_render = render_package_markdown(snapshot)
+
+        # Determina status final do compilador
+        status = ServiceStatus.OK
+        if secret_findings:
+            status = ServiceStatus.INVALID_INPUT
+        elif available_tokens < 0:
+            status = ServiceStatus.OVER_BUDGET
+        elif conflict_ids:
+            status = ServiceStatus.CONFLICT
+        elif any("review_required" in b for b in blocking_reasons):
+            status = ServiceStatus.STALE_SOURCE
+        elif warnings:
+            status = ServiceStatus.NEEDS_REVIEW
+
+        return CompiledRouteResult(
+            route=route,
+            status=status,
+            budget_limit=budget_limit,
+            fixed_tokens=fixed_tokens,
+            required_tokens=required_tokens,
+            available_tokens=available_tokens,
+            estimated_tokens=estimated_total,
+            estimator=self.estimator.name,
+            precision=self.estimator.precision,
+            candidates=candidates,
+            warnings=warnings,
+            blocking_reasons=blocking_reasons,
+            snapshot=snapshot,
+            markdown_render=markdown_render,
+            content_hash=content_hash,
+        )
+
+    def _select_optional_entries(
+        self,
+        *,
+        route: RouteType,
+        entries: list[_OptionalEntry],
+        available_tokens: int,
+        overrides: dict[str, SelectionDecision],
+        included_items: list[ContextItem],
+        included_decisions: list[Decision],
+        included_skills: list[tuple[Skill, IncludedLevel]],
+        candidates: list[CompilationCandidate],
+    ) -> int:
+        remaining = available_tokens
+        tier1 = [e for e in entries if e.tier == 1]
+        tier2 = [e for e in entries if e.tier == 2]
+        tier3 = [e for e in entries if e.tier >= 3]
+
+        # Primeiro aplica overrides explícitos humanos em itens opcionais
+        handled: set[str] = set()
+        for entry in entries:
+            override = overrides.get(entry.entity_id)
+            if override == SelectionDecision.EXCLUDED:
+                handled.add(entry.entity_id)
+                candidates.append(
+                    CompilationCandidate(
+                        entity_type=entry.entity_type,
+                        entity_id=entry.entity_id,
+                        title=entry.title,
+                        decision=SelectionDecision.EXCLUDED,
+                        reason_code=ReasonCode.EXCLUDED_LOW_RELEVANCE,
+                        reason_text="Excluído manualmente por override humano.",
+                        estimated_tokens=entry.tokens_full,
+                        origin=entry.origin,
+                    )
+                )
+            elif override == SelectionDecision.INCLUDED:
+                cost = entry.tokens_full
+                if cost <= remaining:
+                    handled.add(entry.entity_id)
+                    remaining -= cost
+                    level = IncludedLevel.N2 if entry.entity_type == "skill" else IncludedLevel.FULL
+                    self._append_included(
+                        entry,
+                        level,
+                        ReasonCode.DIRECTLY_RELEVANT,
+                        "Incluído manualmente por override humano.",
+                        cost,
+                        included_items,
+                        included_decisions,
+                        included_skills,
+                        candidates,
+                    )
+
+        if route == RouteType.FOCUS:
+            # Foco: esgota Tier 1 em profundidade máxima antes de considerar Tier 2
+            all_tier1_fit = True
+            for entry in tier1:
+                if entry.entity_id in handled:
+                    continue
+                if entry.tokens_full <= remaining:
+                    remaining -= entry.tokens_full
+                    level = IncludedLevel.N2 if entry.entity_type == "skill" else IncludedLevel.FULL
+                    self._append_included(
+                        entry,
+                        level,
+                        ReasonCode.DIRECTLY_RELEVANT,
+                        "Selecionado na Rota de Foco por ligação direta com a etapa.",
+                        entry.tokens_full,
+                        included_items,
+                        included_decisions,
+                        included_skills,
+                        candidates,
+                    )
+                elif entry.entity_type == "skill" and entry.tokens_compact is not None and entry.tokens_compact <= remaining:
+                    remaining -= entry.tokens_compact
+                    self._append_included(
+                        entry,
+                        IncludedLevel.N1,
+                        ReasonCode.DOWNGRADED_FOR_COVERAGE,
+                        "Skill rebaixada para N1 (corpo N2 não enviado) para caber no orçamento.",
+                        entry.tokens_compact,
+                        included_items,
+                        included_decisions,
+                        included_skills,
+                        candidates,
+                    )
+                else:
+                    all_tier1_fit = False
+                    candidates.append(
+                        CompilationCandidate(
+                            entity_type=entry.entity_type,
+                            entity_id=entry.entity_id,
+                            title=entry.title,
+                            decision=SelectionDecision.EXCLUDED,
+                            reason_code=ReasonCode.EXCLUDED_BUDGET,
+                            reason_text="Excluído na Rota de Foco por falta de orçamento disponível.",
+                            estimated_tokens=entry.tokens_full,
+                            origin=entry.origin,
+                        )
+                    )
+
+            for entry in tier2:
+                if entry.entity_id in handled:
+                    continue
+                if all_tier1_fit and entry.tokens_full <= remaining:
+                    remaining -= entry.tokens_full
+                    level = IncludedLevel.N2 if entry.entity_type == "skill" else IncludedLevel.FULL
+                    self._append_included(
+                        entry,
+                        level,
+                        ReasonCode.INCLUDED_FOR_COVERAGE,
+                        "Item adjacente incluído após atender todo o Tier 1 com saldo disponível.",
+                        entry.tokens_full,
+                        included_items,
+                        included_decisions,
+                        included_skills,
+                        candidates,
+                    )
+                else:
+                    candidates.append(
+                        CompilationCandidate(
+                            entity_type=entry.entity_type,
+                            entity_id=entry.entity_id,
+                            title=entry.title,
+                            decision=SelectionDecision.EXCLUDED,
+                            reason_code=ReasonCode.EXCLUDED_LOW_RELEVANCE
+                            if not all_tier1_fit
+                            else ReasonCode.EXCLUDED_BUDGET,
+                            reason_text="Rota de Foco priorizou itens diretos da etapa sobre relações adjacentes.",
+                            estimated_tokens=entry.tokens_full,
+                            origin=entry.origin,
+                        )
+                    )
+        else:
+            # Cobertura: reserva até 40% do orçamento disponível para Tier 2 (quando houver Tier 2)
+            # e prefere skills opcionais em N1 inicialmente para maximizar amplitude.
+            active_tier2 = [e for e in tier2 if e.entity_id not in handled]
+            tier2_reserve = int(remaining * 0.4) if active_tier2 else 0
+            tier1_budget = remaining - tier2_reserve
+            selected_skills_n1: list[tuple[int, _OptionalEntry]] = []
+
+            for entry in tier1:
+                if entry.entity_id in handled:
+                    continue
+                if entry.entity_type == "skill" and entry.tokens_compact is not None:
+                    cost = entry.tokens_compact
+                    if cost <= tier1_budget:
+                        tier1_budget -= cost
+                        remaining -= cost
+                        idx = len(included_skills)
+                        self._append_included(
+                            entry,
+                            IncludedLevel.N1,
+                            ReasonCode.DOWNGRADED_FOR_COVERAGE,
+                            "Skill incluída em N1 na Rota de Cobertura (corpo N2 não enviado) para preservar amplitude.",
+                            cost,
+                            included_items,
+                            included_decisions,
+                            included_skills,
+                            candidates,
+                        )
+                        selected_skills_n1.append((idx, entry))
+                    else:
+                        candidates.append(
+                            CompilationCandidate(
+                                entity_type=entry.entity_type,
+                                entity_id=entry.entity_id,
+                                title=entry.title,
+                                decision=SelectionDecision.EXCLUDED,
+                                reason_code=ReasonCode.EXCLUDED_BUDGET,
+                                reason_text="Sem orçamento disponível na Rota de Cobertura.",
+                                estimated_tokens=cost,
+                                origin=entry.origin,
+                            )
+                        )
+                else:
+                    if entry.tokens_full <= tier1_budget:
+                        tier1_budget -= entry.tokens_full
+                        remaining -= entry.tokens_full
+                        self._append_included(
+                            entry,
+                            IncludedLevel.FULL,
+                            ReasonCode.DIRECTLY_RELEVANT,
+                            "Item direto incluído na Rota de Cobertura.",
+                            entry.tokens_full,
+                            included_items,
+                            included_decisions,
+                            included_skills,
+                            candidates,
+                        )
+                    else:
+                        candidates.append(
+                            CompilationCandidate(
+                                entity_type=entry.entity_type,
+                                entity_id=entry.entity_id,
+                                title=entry.title,
+                                decision=SelectionDecision.EXCLUDED,
+                                reason_code=ReasonCode.EXCLUDED_BUDGET,
+                                reason_text="Sem orçamento na faixa primária da Rota de Cobertura.",
+                                estimated_tokens=entry.tokens_full,
+                                origin=entry.origin,
+                            )
+                        )
+
+            for entry in active_tier2:
+                cost = (
+                    entry.tokens_compact
+                    if entry.entity_type == "skill" and entry.tokens_compact is not None
+                    else entry.tokens_full
+                )
+                if cost <= remaining:
+                    remaining -= cost
+                    if entry.entity_type == "skill" and entry.tokens_compact is not None:
+                        self._append_included(
+                            entry,
+                            IncludedLevel.N1,
+                            ReasonCode.DOWNGRADED_FOR_COVERAGE,
+                            "Skill adjacente incluída em N1 na Rota de Cobertura (corpo N2 não enviado).",
+                            cost,
+                            included_items,
+                            included_decisions,
+                            included_skills,
+                            candidates,
+                        )
+                    else:
+                        self._append_included(
+                            entry,
+                            IncludedLevel.FULL,
+                            ReasonCode.INCLUDED_FOR_COVERAGE,
+                            "Item adjacente/decisão antecedente incluído para ampliar cobertura.",
+                            cost,
+                            included_items,
+                            included_decisions,
+                            included_skills,
+                            candidates,
+                        )
+                else:
+                    candidates.append(
+                        CompilationCandidate(
+                            entity_type=entry.entity_type,
+                            entity_id=entry.entity_id,
+                            title=entry.title,
+                            decision=SelectionDecision.EXCLUDED,
+                            reason_code=ReasonCode.EXCLUDED_BUDGET,
+                            reason_text="Excluído na Rota de Cobertura por limite de orçamento.",
+                            estimated_tokens=cost,
+                            origin=entry.origin,
+                        )
+                    )
+
+            # Se sobrou saldo após incluir Tier 1 e Tier 2, promove skills N1 -> N2
+            for skill_idx, entry in selected_skills_n1:
+                assert entry.skill is not None and entry.tokens_compact is not None
+                delta = entry.tokens_full - entry.tokens_compact
+                if delta <= remaining:
+                    remaining -= delta
+                    included_skills[skill_idx] = (entry.skill, IncludedLevel.N2)
+                    for c in candidates:
+                        if c.entity_id == entry.entity_id and c.decision == SelectionDecision.INCLUDED:
+                            c.included_level = IncludedLevel.N2
+                            c.reason_code = ReasonCode.DIRECTLY_RELEVANT
+                            c.reason_text = "Skill promovida para N2 com saldo restante na Rota de Cobertura."
+                            c.estimated_tokens = entry.tokens_full
+                            break
+
+        for entry in tier3:
+            if entry.entity_id in handled:
+                continue
+            candidates.append(
+                CompilationCandidate(
+                    entity_type=entry.entity_type,
+                    entity_id=entry.entity_id,
+                    title=entry.title,
+                    decision=SelectionDecision.EXCLUDED,
+                    reason_code=ReasonCode.EXCLUDED_LOW_RELEVANCE,
+                    reason_text="Item periférico sem ligação direta ou adjacente com a etapa ativa.",
+                    estimated_tokens=entry.tokens_full,
+                    origin=entry.origin,
+                )
+            )
+
+        return remaining
+
+    @staticmethod
+    def _append_included(
+        entry: _OptionalEntry,
+        level: IncludedLevel,
+        reason_code: ReasonCode,
+        reason_text: str,
+        tokens: int,
+        included_items: list[ContextItem],
+        included_decisions: list[Decision],
+        included_skills: list[tuple[Skill, IncludedLevel]],
+        candidates: list[CompilationCandidate],
+    ) -> None:
+        if entry.item is not None:
+            included_items.append(entry.item)
+        elif entry.decision_obj is not None:
+            included_decisions.append(entry.decision_obj)
+        elif entry.skill is not None:
+            included_skills.append((entry.skill, level))
+        candidates.append(
+            CompilationCandidate(
+                entity_type=entry.entity_type,
+                entity_id=entry.entity_id,
+                title=entry.title,
+                decision=SelectionDecision.INCLUDED,
+                included_level=level,
+                reason_code=reason_code,
+                reason_text=reason_text,
+                estimated_tokens=tokens,
+                origin=entry.origin,
+            )
+        )
+
+    @staticmethod
+    def _classify_item_tier(
+        item: ContextItem,
+        stage: Stage,
+        stage_scope: set[str],
+        relations: list[ContextRelation],
+        tier1_ids: set[str],
+    ) -> int:
+        if item.stage_id == stage.id:
+            return 1
+        item_scope = {s.lower() for s in item.scope}
+        if stage_scope and (stage_scope & item_scope):
+            return 1
+        for rel in relations:
+            if (rel.from_entity_id in tier1_ids and rel.to_entity_id == item.id) or (
+                rel.to_entity_id in tier1_ids and rel.from_entity_id == item.id
+            ):
+                return 2
+        if item.stage_id is None:
+            return 2
+        return 3
+
+    @staticmethod
+    def _classify_decision_tier(
+        dec: Decision,
+        stage: Stage,
+        stage_scope: set[str],
+        relations: list[ContextRelation],
+        tier1_ids: set[str],
+    ) -> int:
+        if dec.stage_id == stage.id:
+            return 1
+        dec_scope = {s.lower() for s in dec.scope}
+        if stage_scope and (stage_scope & dec_scope):
+            return 2
+        for rel in relations:
+            if (rel.from_entity_id in tier1_ids and rel.to_entity_id == dec.id) or (
+                rel.to_entity_id in tier1_ids and rel.from_entity_id == dec.id
+            ):
+                return 2
+        return 2 if dec.stage_id is None else 3
+
+    @staticmethod
+    def _ineligible_reason(state: LifecycleState) -> tuple[ReasonCode, str]:
+        if state == LifecycleState.REVIEW_REQUIRED:
+            return ReasonCode.REVIEW_REQUIRED, "Excluído automaticamente: item marcado como review_required."
+        if state in (LifecycleState.SUPERSEDED, LifecycleState.REVOKED):
+            return ReasonCode.DUPLICATE_OR_SUPERSEDED, f"Excluído: item em estado '{state.value}'."
+        return ReasonCode.NOT_APPROVED, f"Excluído: item ainda não aprovado (estado '{state.value}')."
+
+    def _estimate_fixed_header(self, project: Project, stage: Stage) -> int:
+        header = (
+            f"# {project.name}\n{project.north_star}\n"
+            f"## {stage.title}\n{stage.objective}\n"
+            + "\n".join(stage.done_criteria)
+        )
+        return self.estimator.count(header)
+
+    def _estimate_context_item(self, item: ContextItem) -> int:
+        serialized = f"{item.title}\n{json.dumps(item.payload, sort_keys=True, ensure_ascii=False)}"
+        return self.estimator.count(serialized)
+
+    def _estimate_decision(self, dec: Decision) -> int:
+        return self.estimator.count(f"{dec.statement}\n{dec.rationale}")
+
+    def _estimate_skill(self, skill: Skill, level: IncludedLevel) -> int:
+        payload = format_skill_payload(skill, level)
+        return self.estimator.count(json.dumps(payload, sort_keys=True, ensure_ascii=False))

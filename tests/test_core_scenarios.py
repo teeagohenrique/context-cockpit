@@ -1,0 +1,502 @@
+"""Suíte dos 17 cenários mínimos da Seção 16.1 de docs/PRODUCT_SPEC.md (+ diff)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from cockpit.domain.enums import (
+    ContextItemType,
+    ContextRelationType,
+    EvidenceRelationType,
+    EvidenceSourceType,
+    IncludedLevel,
+    LifecycleState,
+    OutcomeResult,
+    ReasonCode,
+    RouteType,
+    SelectionDecision,
+    ServiceStatus,
+    VerificationState,
+)
+from cockpit.domain.models import (
+    ContextItem,
+    ContextItemEvidence,
+    ContextRelation,
+    Decision,
+    Evidence,
+    Outcome,
+    Project,
+    ProjectSkill,
+    Skill,
+    Stage,
+)
+from cockpit.domain.security import compute_file_sha256
+from cockpit.repositories.database import Database
+from cockpit.repositories.store import CockpitRepository
+from cockpit.services.compiler import ContextCompiler
+from cockpit.services.governance import GovernanceService
+
+
+@pytest.fixture()
+def env(tmp_path: Path):
+    db = Database(tmp_path / "cockpit_test.db")
+    repo = CockpitRepository(db)
+    compiler = ContextCompiler(repo)
+    gov = GovernanceService(repo, compiler)
+    return repo, compiler, gov, tmp_path
+
+
+def _seed_project_and_stage(repo: CockpitRepository) -> tuple[Project, Stage]:
+    project = repo.create_project(
+        Project(
+            name="User Management API",
+            north_star="Construir uma API de gerenciamento de usuários estável, segura e sustentável.",
+        )
+    )
+    stage = repo.create_stage(
+        Stage(
+            project_id=project.id,
+            title="Corrigir validação de recuperação de senha",
+            objective="Corrigir a validação de recuperação de senha sem modificar o contrato público.",
+            scope=["auth", "password-recovery"],
+            done_criteria=["Testes de recuperação de senha passam sem regressão."],
+        )
+    )
+    return project, stage
+
+
+def test_01_create_project_north_star_and_stage(env) -> None:
+    repo, _, _, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    loaded_project = repo.get_project(project.id)
+    loaded_stage = repo.get_stage(stage.id)
+    assert loaded_project is not None
+    assert loaded_project.north_star.startswith("Construir uma API")
+    assert loaded_stage is not None
+    assert loaded_stage.project_id == project.id
+
+
+def test_02_and_03_hard_fact_exact_preservation_and_separation_from_narrative(env) -> None:
+    repo, compiler, _, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    exact_payload = {
+        "endpoint": "POST /v1/auth/password-reset",
+        "status_codes": [200, 400, 422],
+        "token_ttl_minutes": 15,
+    }
+    repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="Contrato do endpoint de reset",
+            payload=exact_payload,
+            lifecycle_state=LifecycleState.APPROVED,
+            verification_state=VerificationState.VERIFIED,
+            mandatory=True,
+        )
+    )
+    repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.NARRATIVE_SUMMARY,
+            title="Contexto histórico do módulo auth",
+            payload={"text": "O fluxo de reset foi refatorado na sprint passada."},
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    assert compiled.status == ServiceStatus.OK
+    assert len(compiled.snapshot["hard_facts"]) == 1
+    assert compiled.snapshot["hard_facts"][0]["payload"] == exact_payload
+    assert len(compiled.snapshot["narrative_summary"]) == 1
+    assert '"token_ttl_minutes": 15' in compiled.markdown_render
+    assert "## Resumo Narrativo" in compiled.markdown_render
+
+
+def test_04_and_05_exclude_unapproved_and_revoked_items(env) -> None:
+    repo, compiler, _, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    draft_item = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.NARRATIVE_SUMMARY,
+            title="Rascunho não aprovado",
+            payload={"text": "Ainda em revisão."},
+            lifecycle_state=LifecycleState.CAPTURED,
+        )
+    )
+    revoked_item = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.NARRATIVE_SUMMARY,
+            title="Nota revogada",
+            payload={"text": "Não usar mais."},
+            lifecycle_state=LifecycleState.REVOKED,
+        )
+    )
+
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    by_id = {c.entity_id: c for c in compiled.candidates}
+    assert by_id[draft_item.id].decision == SelectionDecision.EXCLUDED
+    assert by_id[draft_item.id].reason_code == ReasonCode.NOT_APPROVED
+    assert by_id[revoked_item.id].decision == SelectionDecision.EXCLUDED
+    assert by_id[revoked_item.id].reason_code == ReasonCode.DUPLICATE_OR_SUPERSEDED
+
+
+def test_06_changed_local_source_marks_review_required(env) -> None:
+    repo, compiler, gov, tmp_path = env
+    project, stage = _seed_project_and_stage(repo)
+    spec_file = tmp_path / "openapi.json"
+    spec_file.write_text('{"version": "1.0"}', encoding="utf-8")
+    initial_hash = compute_file_sha256(str(spec_file))
+
+    item = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="OpenAPI v1",
+            payload={"version": "1.0"},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    ev = repo.create_evidence(
+        Evidence(
+            project_id=project.id,
+            source_type=EvidenceSourceType.LOCAL_FILE,
+            locator=str(spec_file),
+            content_hash=initial_hash,
+        )
+    )
+    repo.link_evidence(
+        ContextItemEvidence(
+            evidence_id=ev.id,
+            context_item_id=item.id,
+            relation_type=EvidenceRelationType.DERIVED_FROM,
+        )
+    )
+
+    # Altera o arquivo local após o registro
+    spec_file.write_text('{"version": "2.0"}', encoding="utf-8")
+    result = gov.verify_local_sources(project.id)
+    assert result.status == ServiceStatus.STALE_SOURCE
+    assert result.data == [item.id]
+
+    updated = repo.get_context_item(item.id)
+    assert updated is not None
+    assert updated.lifecycle_state == LifecycleState.REVIEW_REQUIRED
+
+    # Compilação detecta item obrigatório em review_required e bloqueia
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    assert compiled.status == ServiceStatus.STALE_SOURCE
+
+
+def test_07_explicit_conflict_blocks_approval(env) -> None:
+    repo, _, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    a = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.CONSTRAINT,
+            title="Regra A",
+            payload={"text": "Expirar token em 15 minutos."},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    b = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.CONSTRAINT,
+            title="Regra B",
+            payload={"text": "Expirar token em 24 horas."},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    repo.create_relation(
+        ContextRelation(
+            project_id=project.id,
+            from_entity_type="context_item",
+            from_entity_id=a.id,
+            to_entity_type="context_item",
+            to_entity_id=b.id,
+            relation_type=ContextRelationType.CONTRADICTS,
+        )
+    )
+
+    approval = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Tentativa com conflito ativo",
+    )
+    assert approval.status == ServiceStatus.CONFLICT
+
+
+def test_08_over_budget_blocks_approval(env) -> None:
+    repo, _, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="Schema grande obrigatório",
+            payload={"fields": [f"campo_{i}" for i in range(60)]},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+
+    approval = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=50,
+        rationale="Teto pequeno demais",
+    )
+    assert approval.status == ServiceStatus.OVER_BUDGET
+
+
+def test_09_10_11_two_distinct_routes_reason_codes_and_skill_downgrade_n2_to_n1(env) -> None:
+    repo, compiler, _, _ = env
+    project, stage = _seed_project_and_stage(repo)
+
+    # Skill pesada em N2 (Tier 1 porque compartilha tag 'auth')
+    skill = repo.create_skill(
+        Skill(
+            name="auth-security-audit",
+            description="Audita validação de autenticação e recuperação de senha.",
+            body_markdown="Instruções detalhadas de auditoria. " * 60,
+            tags=["auth"],
+            repo_url="https://example.com/skills",
+            skill_path="skills/auth-security-audit/SKILL.md",
+            commit_sha="abc1234",
+            license="MIT",
+            review_state=LifecycleState.APPROVED,
+        )
+    )
+    repo.set_project_skill(
+        ProjectSkill(project_id=project.id, skill_id=skill.id, enabled=True, approved_by="human")
+    )
+
+    # Decisão antecedente de projeto (Tier 2)
+    adj_dec = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=None,
+            statement="Manter compatibilidade com clientes v1 em todas as rotas de auth.",
+            rationale="Clientes mobile antigos ainda consomem a resposta atual.",
+            scope=["legacy-clients"],
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+
+    # Orçamento de disputa real: cabe header + skill N2 (~700 tokens), mas não cabe skill N2 + decisão adjacente
+    adj_dec_extra = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=None,
+            statement="Padronizar logs estruturados de auditoria em falhas de autenticação.",
+            rationale="Facilita investigação de abuso e rastreabilidade sem registrar senhas ou tokens.",
+            scope=["observability"],
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    routes = compiler.compile_both_routes(stage.id, budget_limit=740)
+    focus = routes[RouteType.FOCUS]
+    coverage = routes[RouteType.COVERAGE]
+
+    assert focus.status == ServiceStatus.OK
+    assert coverage.status == ServiceStatus.OK
+    assert focus.content_hash != coverage.content_hash
+
+    focus_by_id = {c.entity_id: c for c in focus.candidates}
+    cov_by_id = {c.entity_id: c for c in coverage.candidates}
+
+    # Cenário 10: todos têm reason_code e reason_text
+    assert all(c.reason_code and c.reason_text for c in focus.candidates)
+    assert all(c.reason_code and c.reason_text for c in coverage.candidates)
+
+    # Cenário 9 & 11: Foco mantém skill em N2 (exclui adjacente por orçamento); Cobertura rebaixa para N1 e inclui adjacentes
+    assert focus_by_id[skill.id].included_level == IncludedLevel.N2
+    assert focus_by_id[adj_dec_extra.id].decision == SelectionDecision.EXCLUDED
+    assert cov_by_id[skill.id].included_level == IncludedLevel.N1
+    assert cov_by_id[adj_dec.id].decision == SelectionDecision.INCLUDED
+    assert cov_by_id[adj_dec_extra.id].decision == SelectionDecision.INCLUDED
+    assert cov_by_id[adj_dec.id].reason_code == ReasonCode.INCLUDED_FOR_COVERAGE
+    assert coverage.snapshot["skills"][0]["body_included"] is False
+    assert "não enviado" in coverage.markdown_render.lower()
+
+
+def test_12_human_override_on_optional_item(env) -> None:
+    repo, _, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    opt = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.NARRATIVE_SUMMARY,
+            title="Resumo opcional",
+            payload={"text": "Resumo que o humano decidiu excluir."},
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+
+    approved = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Removido resumo opcional redundante.",
+        optional_overrides={opt.id: SelectionDecision.EXCLUDED},
+    )
+    assert approved.status == ServiceStatus.OK
+    assert approved.data is not None
+    assert approved.data.overrides == [{"entity_id": opt.id, "decision": "excluded"}]
+    assert approved.data.snapshot["narrative_summary"] == []
+
+
+def test_13_and_14_immutable_snapshot_recovery_and_determinism(env) -> None:
+    repo, compiler, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    item = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="Regra de expiração",
+            payload={"ttl_seconds": 900},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+
+    # Cenário 14: duas compilações idênticas produzem o mesmo content_hash
+    run1 = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    run2 = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    assert run1.content_hash == run2.content_hash
+    assert run1.markdown_render == run2.markdown_render
+
+    # Cenário 13: aprova pacote, revoga item depois, pacote antigo permanece intacto
+    approved = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Snapshot congelado v1",
+    )
+    assert approved.data is not None
+    pkg_id = approved.data.id
+    repo.update_context_item_state(item.id, lifecycle_state=LifecycleState.REVOKED)
+
+    recovered = repo.get_package(pkg_id)
+    assert recovered is not None
+    assert recovered.content_hash == run1.content_hash
+    assert recovered.snapshot["hard_facts"][0]["payload"] == {"ttl_seconds": 900}
+
+
+def test_15_record_outcome_separates_estimated_and_actual_tokens(env) -> None:
+    repo, _, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    approved = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Execução piloto",
+    )
+    assert approved.data is not None
+
+    out_res = gov.record_outcome(
+        Outcome(
+            package_id=approved.data.id,
+            harness="claude-code",
+            result=OutcomeResult.SUCCESS,
+            tests_summary="14 passed",
+            actual_tokens=4820,
+            measurement_source="claude_code_status",
+        )
+    )
+    assert out_res.status == ServiceStatus.OK
+    assert out_res.data is not None
+    assert out_res.data.actual_tokens == 4820
+    assert approved.data.estimated_tokens != out_res.data.actual_tokens
+
+
+def test_16_block_secret_detection_without_leaking_value(env) -> None:
+    repo, _, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    fake_secret = "sk-proj-1234567890abcdefghijklmnop"
+    res = gov.register_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="Config vazada",
+            payload={"openai_key": fake_secret},
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    assert res.status == ServiceStatus.INVALID_INPUT
+    assert fake_secret not in res.message
+    assert fake_secret not in str(res.details)
+
+
+def test_17_ambiguous_title_returns_ambiguous_without_mutation(env) -> None:
+    repo, _, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    for idx in range(2):
+        repo.create_context_item(
+            ContextItem(
+                project_id=project.id,
+                stage_id=stage.id,
+                item_type=ContextItemType.NARRATIVE_SUMMARY,
+                title="Resumo duplicado",
+                payload={"text": f"Versão {idx}"},
+                lifecycle_state=LifecycleState.APPROVED,
+            )
+        )
+    res = gov.resolve_item_by_title(project.id, "Resumo duplicado")
+    assert res.status == ServiceStatus.AMBIGUOUS
+    assert len(res.details["candidate_ids"]) == 2
+
+
+def test_18_package_diff_between_versions(env) -> None:
+    repo, _, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    pkg1 = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="v1 inicial",
+    )
+    new_item = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="Novo fato v2",
+            payload={"max_attempts": 5},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    pkg2 = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="v2 com novo fato",
+    )
+    assert pkg1.data is not None and pkg2.data is not None
+    diff_res = gov.diff_packages(pkg1.data.id, pkg2.data.id)
+    assert diff_res.status == ServiceStatus.OK
+    assert diff_res.data is not None
+    assert new_item.id in diff_res.data.added

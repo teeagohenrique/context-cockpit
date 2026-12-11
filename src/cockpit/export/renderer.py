@@ -1,0 +1,270 @@
+"""Estimador determinístico de tokens, snapshot JSON canônico e projeção Markdown."""
+
+from __future__ import annotations
+
+import json
+import math
+from typing import Any, Protocol
+
+from cockpit import COMPILER_VERSION, SCHEMA_VERSION
+from cockpit.domain.enums import (
+    ContextItemType,
+    IncludedLevel,
+    PrecisionType,
+    RouteType,
+    SelectionDecision,
+)
+from cockpit.domain.models import (
+    CompilationCandidate,
+    ContextItem,
+    Decision,
+    Project,
+    Skill,
+    Stage,
+)
+from cockpit.domain.security import compute_content_hash
+
+
+class TokenEstimator(Protocol):
+    name: str
+    precision: PrecisionType
+
+    def count(self, text: str) -> int: ...
+
+
+class CharDiv4Estimator:
+    """Estimador offline determinístico (ceil(len(text) / 4)), claramente marcado como estimado."""
+
+    name: str = "chars-div-4-v1"
+    precision: PrecisionType = PrecisionType.ESTIMATED
+
+    def count(self, text: str) -> int:
+        if not text:
+            return 0
+        return max(1, math.ceil(len(text) / 4))
+
+
+def format_skill_payload(skill: Skill, level: IncludedLevel) -> dict[str, Any]:
+    """Serializa uma skill conforme o nível progressivo N1/N2/N3."""
+    base: dict[str, Any] = {
+        "id": skill.id,
+        "name": skill.name,
+        "description": skill.description,
+        "included_level": level.value,
+        "body_included": level in (IncludedLevel.N2, IncludedLevel.N3),
+        "repo_url": skill.repo_url,
+        "commit_sha": skill.commit_sha,
+        "content_hash": skill.content_hash,
+    }
+    if level == IncludedLevel.N1:
+        base["notice"] = "Somente metadados N1 incluídos; corpo integral SKILL.md (N2) não enviado."
+    if level in (IncludedLevel.N2, IncludedLevel.N3):
+        base["body_markdown"] = skill.body_markdown
+    if level == IncludedLevel.N3:
+        base["resources"] = skill.resources
+    return base
+
+
+def build_canonical_snapshot(
+    *,
+    project: Project,
+    stage: Stage,
+    route: RouteType,
+    budget_limit: int,
+    estimated_tokens: int,
+    estimator: TokenEstimator,
+    included_items: list[ContextItem],
+    included_decisions: list[Decision],
+    included_skills: list[tuple[Skill, IncludedLevel]],
+    candidates: list[CompilationCandidate],
+    approval: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Constrói o snapshot canônico e calcula seu SHA-256 excluindo campos voláteis."""
+    hard_facts = [
+        {
+            "id": item.id,
+            "title": item.title,
+            "payload": item.payload,
+            "mandatory": item.mandatory,
+            "version": item.version,
+            "content_hash": item.content_hash,
+            "verification_state": item.verification_state.value,
+        }
+        for item in included_items
+        if item.item_type == ContextItemType.HARD_FACT
+    ]
+    constraints = [
+        {
+            "id": item.id,
+            "title": item.title,
+            "payload": item.payload,
+            "mandatory": item.mandatory,
+            "content_hash": item.content_hash,
+        }
+        for item in included_items
+        if item.item_type == ContextItemType.CONSTRAINT
+    ]
+    acceptance_criteria = [
+        {
+            "id": item.id,
+            "title": item.title,
+            "payload": item.payload,
+            "mandatory": item.mandatory,
+            "content_hash": item.content_hash,
+        }
+        for item in included_items
+        if item.item_type == ContextItemType.ACCEPTANCE_CRITERION
+    ]
+    narrative_summary = [
+        {
+            "id": item.id,
+            "title": item.title,
+            "payload": item.payload,
+            "version": item.version,
+            "content_hash": item.content_hash,
+        }
+        for item in included_items
+        if item.item_type == ContextItemType.NARRATIVE_SUMMARY
+    ]
+    decisions_payload = [
+        {
+            "id": dec.id,
+            "statement": dec.statement,
+            "rationale": dec.rationale,
+            "author": dec.author,
+            "approved_at": dec.approved_at,
+        }
+        for dec in included_decisions
+    ]
+    skills_payload = [format_skill_payload(skill, level) for skill, level in included_skills]
+
+    core_snapshot: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "compiler_version": COMPILER_VERSION,
+        "project": {
+            "id": project.id,
+            "name": project.name,
+            "north_star": project.north_star,
+        },
+        "stage": {
+            "id": stage.id,
+            "title": stage.title,
+            "objective": stage.objective,
+            "scope": stage.scope,
+            "done_criteria": stage.done_criteria,
+        },
+        "constraints": constraints,
+        "acceptance_criteria": acceptance_criteria,
+        "hard_facts": hard_facts,
+        "narrative_summary": narrative_summary,
+        "decisions": decisions_payload,
+        "skills": skills_payload,
+        "selection": {
+            "route": route.value,
+            "included": [
+                {
+                    "entity_type": c.entity_type,
+                    "entity_id": c.entity_id,
+                    "level": c.included_level.value if c.included_level else None,
+                    "reason_code": c.reason_code.value,
+                    "reason_text": c.reason_text,
+                    "estimated_tokens": c.estimated_tokens,
+                }
+                for c in candidates
+                if c.decision == SelectionDecision.INCLUDED
+            ],
+            "excluded": [
+                {
+                    "entity_type": c.entity_type,
+                    "entity_id": c.entity_id,
+                    "reason_code": c.reason_code.value,
+                    "reason_text": c.reason_text,
+                    "estimated_tokens": c.estimated_tokens,
+                }
+                for c in candidates
+                if c.decision == SelectionDecision.EXCLUDED
+            ],
+        },
+        "budget": {
+            "limit": budget_limit,
+            "estimated_tokens": estimated_tokens,
+            "estimator": estimator.name,
+            "precision": estimator.precision.value,
+        },
+    }
+
+    content_hash = compute_content_hash(core_snapshot)
+    full_snapshot = {**core_snapshot, "approval": approval, "content_hash": content_hash}
+    return full_snapshot, content_hash
+
+
+def render_package_markdown(snapshot: dict[str, Any]) -> str:
+    """Projeta o snapshot canônico em Markdown fiel (fatos rígidos em bloco JSON sem paráfrase)."""
+    lines: list[str] = [
+        f"# Pacote de Contexto — {snapshot['project']['name']}",
+        "",
+        f"- **Estrela Norte:** {snapshot['project']['north_star']}",
+        f"- **Etapa:** {snapshot['stage']['title']} (`{snapshot['stage']['id']}`)",
+        f"- **Objetivo:** {snapshot['stage']['objective']}",
+        f"- **Rota:** `{snapshot['selection']['route']}`",
+        f"- **Orçamento:** {snapshot['budget']['estimated_tokens']} / {snapshot['budget']['limit']} tokens (`{snapshot['budget']['estimator']}`, `{snapshot['budget']['precision']}`)",
+        f"- **Hash:** `{snapshot['content_hash']}`",
+        "",
+    ]
+
+    if snapshot["stage"]["done_criteria"]:
+        lines.append("## Critérios de Pronto da Etapa")
+        for crit in snapshot["stage"]["done_criteria"]:
+            lines.append(f"- {crit}")
+        lines.append("")
+
+    if snapshot["constraints"]:
+        lines.append("## Restrições (Contexto Negativo)")
+        for item in snapshot["constraints"]:
+            text = item["payload"].get("text", json.dumps(item["payload"], ensure_ascii=False))
+            lines.append(f"- **{item['title']}** (`{item['id']}`): {text}")
+        lines.append("")
+
+    if snapshot["acceptance_criteria"]:
+        lines.append("## Critérios de Aceite Governados")
+        for item in snapshot["acceptance_criteria"]:
+            text = item["payload"].get("text", json.dumps(item["payload"], ensure_ascii=False))
+            lines.append(f"- **{item['title']}** (`{item['id']}`): {text}")
+        lines.append("")
+
+    if snapshot["hard_facts"]:
+        lines.append("## Fatos Rígidos (Preservados sem paráfrase)")
+        for item in snapshot["hard_facts"]:
+            lines.append(f"### {item['title']} (`{item['id']}`)")
+            lines.append("```json")
+            lines.append(json.dumps(item["payload"], indent=2, sort_keys=True, ensure_ascii=False))
+            lines.append("```")
+            lines.append("")
+
+    if snapshot["decisions"]:
+        lines.append("## Decisões Aprovadas")
+        for dec in snapshot["decisions"]:
+            lines.append(f"- **{dec['statement']}** (`{dec['id']}`) — *Justificativa:* {dec['rationale']}")
+        lines.append("")
+
+    if snapshot["narrative_summary"]:
+        lines.append("## Resumo Narrativo")
+        for item in snapshot["narrative_summary"]:
+            text = item["payload"].get("text", json.dumps(item["payload"], ensure_ascii=False))
+            lines.append(f"### {item['title']} (`{item['id']}`)")
+            lines.append(text)
+            lines.append("")
+
+    if snapshot["skills"]:
+        lines.append("## Skills Selecionadas")
+        for skl in snapshot["skills"]:
+            lines.append(f"### {skl['name']} (`{skl['included_level']}`)")
+            lines.append(f"- **Descrição:** {skl['description']}")
+            if not skl["body_included"]:
+                lines.append(f"- **Aviso:** {skl.get('notice', 'Corpo integral N2 não enviado.')}")
+            else:
+                lines.append("")
+                lines.append(skl["body_markdown"])
+            lines.append("")
+
+    return "\n".join(lines).strip() + "\n"

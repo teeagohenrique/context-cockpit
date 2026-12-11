@@ -1,0 +1,214 @@
+-- Cockpit de Contexto — Schema SQLite v1 (Marco 1)
+-- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
+
+PRAGMA foreign_keys = ON;
+PRAGMA user_version = 1;
+
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    north_star TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stages (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+    parent_stage_id TEXT NULL REFERENCES stages(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    objective TEXT NOT NULL,
+    scope_json TEXT NOT NULL DEFAULT '[]',
+    done_criteria_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('draft', 'active', 'completed', 'archived')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_stages_project_id ON stages(project_id);
+
+CREATE TABLE IF NOT EXISTS context_items (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+    stage_id TEXT NULL REFERENCES stages(id) ON DELETE SET NULL,
+    item_type TEXT NOT NULL
+        CHECK (item_type IN ('hard_fact', 'narrative_summary', 'constraint', 'acceptance_criterion')),
+    title TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    scope_json TEXT NOT NULL DEFAULT '[]',
+    lifecycle_state TEXT NOT NULL DEFAULT 'captured'
+        CHECK (lifecycle_state IN ('captured', 'in_review', 'approved', 'review_required', 'superseded', 'revoked')),
+    verification_state TEXT NOT NULL DEFAULT 'unverified'
+        CHECK (verification_state IN ('unverified', 'supported', 'verified', 'contradicted', 'not_applicable')),
+    mandatory INTEGER NOT NULL DEFAULT 0 CHECK (mandatory IN (0, 1)),
+    author TEXT NOT NULL DEFAULT 'human',
+    version INTEGER NOT NULL DEFAULT 1,
+    supersedes_id TEXT NULL REFERENCES context_items(id) ON DELETE SET NULL,
+    content_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_context_items_project ON context_items(project_id);
+CREATE INDEX IF NOT EXISTS idx_context_items_stage ON context_items(stage_id);
+CREATE INDEX IF NOT EXISTS idx_context_items_state ON context_items(lifecycle_state);
+
+CREATE TABLE IF NOT EXISTS packages (
+    id TEXT PRIMARY KEY,
+    stage_id TEXT NOT NULL REFERENCES stages(id) ON DELETE RESTRICT,
+    version INTEGER NOT NULL,
+    route TEXT NOT NULL CHECK (route IN ('focus', 'coverage')),
+    schema_version TEXT NOT NULL DEFAULT '1.0',
+    compiler_version TEXT NOT NULL,
+    budget_limit INTEGER NOT NULL,
+    fixed_tokens INTEGER NOT NULL,
+    required_tokens INTEGER NOT NULL,
+    estimated_tokens INTEGER NOT NULL,
+    estimator TEXT NOT NULL,
+    precision TEXT NOT NULL CHECK (precision IN ('exact', 'estimated')),
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'approved', 'superseded')),
+    snapshot_json TEXT NOT NULL,
+    markdown_render TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    approved_by TEXT NULL,
+    approved_at TEXT NULL,
+    approval_rationale TEXT NULL,
+    overrides_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    UNIQUE (stage_id, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_packages_stage ON packages(stage_id);
+
+CREATE TABLE IF NOT EXISTS decisions (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+    stage_id TEXT NULL REFERENCES stages(id) ON DELETE SET NULL,
+    statement TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    scope_json TEXT NOT NULL DEFAULT '[]',
+    author TEXT NOT NULL DEFAULT 'human',
+    lifecycle_state TEXT NOT NULL DEFAULT 'approved'
+        CHECK (lifecycle_state IN ('captured', 'in_review', 'approved', 'review_required', 'superseded', 'revoked')),
+    verification_state TEXT NOT NULL DEFAULT 'not_applicable'
+        CHECK (verification_state IN ('unverified', 'supported', 'verified', 'contradicted', 'not_applicable')),
+    mandatory INTEGER NOT NULL DEFAULT 0 CHECK (mandatory IN (0, 1)),
+    approved_at TEXT NOT NULL,
+    supersedes_id TEXT NULL REFERENCES decisions(id) ON DELETE SET NULL,
+    package_id TEXT NULL REFERENCES packages(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_decisions_project ON decisions(project_id);
+CREATE INDEX IF NOT EXISTS idx_decisions_stage ON decisions(stage_id);
+
+CREATE TABLE IF NOT EXISTS evidence (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+    source_type TEXT NOT NULL
+        CHECK (source_type IN ('local_file', 'git_commit', 'url', 'test_run', 'manual_note', 'document')),
+    locator TEXT NOT NULL,
+    commit_sha TEXT NULL,
+    content_hash TEXT NULL,
+    observed_at TEXT NOT NULL,
+    verification_method TEXT NOT NULL DEFAULT 'manual_inspection',
+    notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_evidence_project ON evidence(project_id);
+
+CREATE TABLE IF NOT EXISTS context_item_evidence (
+    id TEXT PRIMARY KEY,
+    evidence_id TEXT NOT NULL REFERENCES evidence(id) ON DELETE CASCADE,
+    context_item_id TEXT NULL REFERENCES context_items(id) ON DELETE CASCADE,
+    decision_id TEXT NULL REFERENCES decisions(id) ON DELETE CASCADE,
+    relation_type TEXT NOT NULL
+        CHECK (relation_type IN ('supports', 'derived_from', 'contradicts', 'verifies')),
+    created_at TEXT NOT NULL,
+    CHECK (
+        (context_item_id IS NOT NULL AND decision_id IS NULL)
+        OR (context_item_id IS NULL AND decision_id IS NOT NULL)
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_cie_evidence ON context_item_evidence(evidence_id);
+CREATE INDEX IF NOT EXISTS idx_cie_item ON context_item_evidence(context_item_id);
+CREATE INDEX IF NOT EXISTS idx_cie_decision ON context_item_evidence(decision_id);
+
+CREATE TABLE IF NOT EXISTS context_relations (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE RESTRICT,
+    from_entity_type TEXT NOT NULL CHECK (from_entity_type IN ('context_item', 'decision')),
+    from_entity_id TEXT NOT NULL,
+    to_entity_type TEXT NOT NULL CHECK (to_entity_type IN ('context_item', 'decision')),
+    to_entity_id TEXT NOT NULL,
+    relation_type TEXT NOT NULL
+        CHECK (relation_type IN ('depends_on', 'contradicts', 'supersedes', 'related_to', 'accepted_as')),
+    created_by TEXT NOT NULL DEFAULT 'human',
+    created_at TEXT NOT NULL,
+    CHECK (NOT (from_entity_type = to_entity_type AND from_entity_id = to_entity_id)),
+    UNIQUE (project_id, from_entity_type, from_entity_id, to_entity_type, to_entity_id, relation_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_relations_project ON context_relations(project_id);
+
+CREATE TABLE IF NOT EXISTS skills (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL,
+    body_markdown TEXT NOT NULL,
+    resources_json TEXT NOT NULL DEFAULT '[]',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    compatible_harnesses_json TEXT NOT NULL DEFAULT '[]',
+    repo_url TEXT NOT NULL,
+    skill_path TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    license TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    permissions_declared_json TEXT NOT NULL DEFAULT '[]',
+    review_state TEXT NOT NULL DEFAULT 'in_review'
+        CHECK (review_state IN ('captured', 'in_review', 'approved', 'review_required', 'superseded', 'revoked')),
+    risk_notes TEXT NOT NULL DEFAULT '',
+    reviewed_by TEXT NULL,
+    reviewed_at TEXT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_skills (
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    approved_by TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (project_id, skill_id)
+);
+
+CREATE TABLE IF NOT EXISTS package_items (
+    id TEXT PRIMARY KEY,
+    package_id TEXT NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('context_item', 'decision', 'skill')),
+    entity_id TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (decision IN ('included', 'excluded')),
+    included_level TEXT NULL CHECK (included_level IN ('full', 'compact', 'N1', 'N2', 'N3')),
+    reason_code TEXT NOT NULL,
+    reason_text TEXT NOT NULL,
+    estimated_tokens INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_package_items_pkg ON package_items(package_id);
+
+CREATE TABLE IF NOT EXISTS outcomes (
+    id TEXT PRIMARY KEY,
+    package_id TEXT NOT NULL REFERENCES packages(id) ON DELETE RESTRICT,
+    harness TEXT NOT NULL,
+    result TEXT NOT NULL CHECK (result IN ('success', 'partial', 'failed', 'aborted')),
+    tests_summary TEXT NOT NULL DEFAULT '',
+    actual_tokens INTEGER NULL,
+    measurement_source TEXT NULL,
+    missing_context TEXT NOT NULL DEFAULT '',
+    unnecessary_context TEXT NOT NULL DEFAULT '',
+    rework_notes TEXT NOT NULL DEFAULT '',
+    recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_outcomes_package ON outcomes(package_id);

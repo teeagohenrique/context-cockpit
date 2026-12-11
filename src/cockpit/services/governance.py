@@ -1,0 +1,319 @@
+"""Serviços de governança: validação de segredos, desambiguação, aprovação, diff e verificação de hashes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from cockpit import COMPILER_VERSION, SCHEMA_VERSION
+from cockpit.domain.enums import (
+    EvidenceSourceType,
+    LifecycleState,
+    PackageStatus,
+    RouteType,
+    SelectionDecision,
+    ServiceStatus,
+)
+from cockpit.domain.models import (
+    ContextItem,
+    Decision,
+    Outcome,
+    Package,
+    PackageDiff,
+    PackageItem,
+    ServiceResult,
+    utc_now_iso,
+)
+from cockpit.domain.security import compute_file_sha256, detect_secrets
+from cockpit.export.renderer import build_canonical_snapshot, render_package_markdown
+from cockpit.repositories.store import CockpitRepository
+from cockpit.services.compiler import ContextCompiler
+
+
+class GovernanceService:
+    """Orquestra ações governadas do núcleo retornando envelopes estruturados."""
+
+    def __init__(self, repo: CockpitRepository, compiler: ContextCompiler | None = None) -> None:
+        self.repo = repo
+        self.compiler = compiler or ContextCompiler(repo)
+
+    def register_context_item(self, item: ContextItem) -> ServiceResult[ContextItem]:
+        """Salva um item de contexto após checar preventivamente por segredos."""
+        findings = detect_secrets(item.payload, f"context_item.{item.title}")
+        if findings:
+            rules = [f"{f.rule_name} ({f.field_path})" for f in findings]
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Possível segredo detectado no payload. Remova credenciais antes de salvar.",
+                details={"findings": rules},
+            )
+        saved = self.repo.create_context_item(item)
+        return ServiceResult(status=ServiceStatus.OK, message="Item cadastrado.", data=saved)
+
+    def resolve_item_by_title(self, project_id: str, title: str) -> ServiceResult[ContextItem]:
+        """Resolve item por título sem jamais mutar em caso de ambiguidade."""
+        matches = self.repo.find_context_items_by_title(project_id, title)
+        if not matches:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Nenhum item encontrado com título '{title}'.",
+            )
+        if len(matches) > 1:
+            return ServiceResult(
+                status=ServiceStatus.AMBIGUOUS,
+                message=f"Múltiplos itens encontrados com título '{title}'. Desambigue pelo ID.",
+                details={"candidate_ids": [m.id for m in matches]},
+            )
+        return ServiceResult(status=ServiceStatus.OK, message="Item localizado.", data=matches[0])
+
+    def verify_local_sources(self, project_id: str) -> ServiceResult[list[str]]:
+        """Recalcula SHA-256 de fontes locais e marca itens ligados como review_required se o hash mudou."""
+        evidences = self.repo.list_evidence(project_id)
+        flagged_item_ids: list[str] = []
+
+        for ev in evidences:
+            if ev.source_type != EvidenceSourceType.LOCAL_FILE or not ev.content_hash:
+                continue
+            path = Path(ev.locator)
+            if not path.exists():
+                continue
+            current_hash = compute_file_sha256(str(path))
+            if current_hash != ev.content_hash:
+                links = self.repo.list_evidence_links_for_evidence(ev.id)
+                for link in links:
+                    if link.context_item_id:
+                        self.repo.update_context_item_state(
+                            link.context_item_id, lifecycle_state=LifecycleState.REVIEW_REQUIRED
+                        )
+                        flagged_item_ids.append(link.context_item_id)
+                    elif link.decision_id:
+                        self.repo.update_decision_state(
+                            link.decision_id, lifecycle_state=LifecycleState.REVIEW_REQUIRED
+                        )
+
+        status = ServiceStatus.STALE_SOURCE if flagged_item_ids else ServiceStatus.OK
+        message = (
+            f"{len(flagged_item_ids)} item(ns) marcados como review_required por alteração de fonte."
+            if flagged_item_ids
+            else "Todas as fontes locais verificadas estão íntegras."
+        )
+        return ServiceResult(status=status, message=message, data=flagged_item_ids)
+
+    def approve_and_freeze_package(
+        self,
+        *,
+        stage_id: str,
+        route: RouteType,
+        budget_limit: int,
+        rationale: str,
+        actor: str = "human",
+        target_harness: str | None = None,
+        optional_overrides: dict[str, SelectionDecision] | None = None,
+    ) -> ServiceResult[Package]:
+        """Compila, valida guardrails e congela um snapshot imutável aprovado com mini-ADR."""
+        if not rationale.strip():
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Justificativa curta (rationale) é obrigatória para aprovação.",
+            )
+
+        compiled = self.compiler.compile_route(
+            stage_id,
+            route,
+            budget_limit,
+            target_harness=target_harness,
+            optional_overrides=optional_overrides,
+        )
+        if compiled.status in (
+            ServiceStatus.NOT_FOUND,
+            ServiceStatus.OVER_BUDGET,
+            ServiceStatus.CONFLICT,
+            ServiceStatus.STALE_SOURCE,
+            ServiceStatus.INVALID_INPUT,
+        ):
+            return ServiceResult(
+                status=compiled.status,
+                message="Aprovação bloqueada pelos guardrails determinísticos.",
+                details={"blocking_reasons": compiled.blocking_reasons},
+            )
+
+        stage = self.repo.get_stage(stage_id)
+        assert stage is not None
+        project = self.repo.get_project(stage.project_id)
+        assert project is not None
+
+        approved_at = utc_now_iso()
+        approval_meta = {
+            "actor": actor,
+            "approved_at": approved_at,
+            "rationale": rationale,
+        }
+
+        # Reconstrói snapshot com bloco de aprovação mantendo o mesmo content_hash canônico
+        included_item_ids = {
+            c.entity_id
+            for c in compiled.candidates
+            if c.entity_type == "context_item" and c.decision == SelectionDecision.INCLUDED
+        }
+        included_dec_ids = {
+            c.entity_id
+            for c in compiled.candidates
+            if c.entity_type == "decision" and c.decision == SelectionDecision.INCLUDED
+        }
+        included_skill_levels = {
+            c.entity_id: c.included_level
+            for c in compiled.candidates
+            if c.entity_type == "skill" and c.decision == SelectionDecision.INCLUDED and c.included_level
+        }
+
+        items_map = {i.id: i for i in self.repo.list_context_items(project.id)}
+        decs_map = {d.id: d for d in self.repo.list_decisions(project.id)}
+        skills_map = {s.id: s for s in self.repo.list_enabled_skills_for_project(project.id)}
+
+        included_items = [items_map[i] for i in sorted(included_item_ids) if i in items_map]
+        included_decisions = [decs_map[d] for d in sorted(included_dec_ids) if d in decs_map]
+        included_skills = [
+            (skills_map[sid], included_skill_levels[sid])
+            for sid in sorted(included_skill_levels)
+            if sid in skills_map
+        ]
+
+        snapshot, content_hash = build_canonical_snapshot(
+            project=project,
+            stage=stage,
+            route=route,
+            budget_limit=budget_limit,
+            estimated_tokens=compiled.estimated_tokens,
+            estimator=self.compiler.estimator,
+            included_items=included_items,
+            included_decisions=included_decisions,
+            included_skills=included_skills,
+            candidates=compiled.candidates,
+            approval=approval_meta,
+        )
+        markdown_render = render_package_markdown(snapshot)
+
+        overrides_list = [
+            {"entity_id": k, "decision": v.value} for k, v in (optional_overrides or {}).items()
+        ]
+        version = self.repo.next_package_version(stage_id)
+        package = Package(
+            stage_id=stage_id,
+            version=version,
+            route=route,
+            schema_version=SCHEMA_VERSION,
+            compiler_version=COMPILER_VERSION,
+            budget_limit=budget_limit,
+            fixed_tokens=compiled.fixed_tokens,
+            required_tokens=compiled.required_tokens,
+            estimated_tokens=compiled.estimated_tokens,
+            estimator=compiled.estimator,
+            precision=compiled.precision,
+            status=PackageStatus.APPROVED,
+            snapshot=snapshot,
+            markdown_render=markdown_render,
+            content_hash=content_hash,
+            approved_by=actor,
+            approved_at=approved_at,
+            approval_rationale=rationale,
+            overrides=overrides_list,
+        )
+        pkg_items = [
+            PackageItem(
+                package_id=package.id,
+                entity_type=c.entity_type,
+                entity_id=c.entity_id,
+                decision=c.decision,
+                included_level=c.included_level,
+                reason_code=c.reason_code,
+                reason_text=c.reason_text,
+                estimated_tokens=c.estimated_tokens,
+            )
+            for c in compiled.candidates
+        ]
+        saved_pkg = self.repo.save_package(package, pkg_items)
+
+        # Registra mini-ADR automático em decisions vinculado ao pacote aprovado
+        self.repo.create_decision(
+            Decision(
+                project_id=project.id,
+                stage_id=stage.id,
+                statement=f"Aprovado pacote v{version} ({route.value}) para etapa '{stage.title}'.",
+                rationale=rationale,
+                scope=stage.scope,
+                author=actor,
+                lifecycle_state=LifecycleState.APPROVED,
+                package_id=saved_pkg.id,
+            )
+        )
+
+        return ServiceResult(
+            status=ServiceStatus.OK,
+            message=f"Pacote v{version} aprovado e congelado com sucesso.",
+            data=saved_pkg,
+        )
+
+    def diff_packages(self, previous_package_id: str, current_package_id: str) -> ServiceResult[PackageDiff]:
+        """Calcula diferenças determinísticas entre dois snapshots de pacotes."""
+        prev = self.repo.get_package(previous_package_id)
+        curr = self.repo.get_package(current_package_id)
+        if not prev or not curr:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message="Um ou ambos os pacotes não foram encontrados para diff.",
+            )
+
+        prev_sel = {x["entity_id"]: x for x in prev.snapshot.get("selection", {}).get("included", [])}
+        curr_sel = {x["entity_id"]: x for x in curr.snapshot.get("selection", {}).get("included", [])}
+
+        prev_hashes = self._extract_snapshot_hashes(prev.snapshot)
+        curr_hashes = self._extract_snapshot_hashes(curr.snapshot)
+
+        added = sorted(set(curr_sel) - set(prev_sel))
+        removed = sorted(set(prev_sel) - set(curr_sel))
+        common = sorted(set(prev_sel) & set(curr_sel))
+
+        changed_hash = [
+            eid for eid in common if prev_hashes.get(eid) and curr_hashes.get(eid) and prev_hashes[eid] != curr_hashes[eid]
+        ]
+        level_changed = [
+            {
+                "entity_id": eid,
+                "from_level": str(prev_sel[eid].get("level")),
+                "to_level": str(curr_sel[eid].get("level")),
+            }
+            for eid in common
+            if prev_sel[eid].get("level") != curr_sel[eid].get("level")
+        ]
+
+        return ServiceResult(
+            status=ServiceStatus.OK,
+            message="Diff calculado com sucesso.",
+            data=PackageDiff(
+                previous_package_id=previous_package_id,
+                current_package_id=current_package_id,
+                added=added,
+                removed=removed,
+                changed_hash=changed_hash,
+                level_changed=level_changed,
+            ),
+        )
+
+    def record_outcome(self, outcome: Outcome) -> ServiceResult[Outcome]:
+        """Registra resultado pós-execução mantendo separação entre estimativa e consumo real."""
+        pkg = self.repo.get_package(outcome.package_id)
+        if not pkg:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Pacote não encontrado: {outcome.package_id}",
+            )
+        saved = self.repo.create_outcome(outcome)
+        return ServiceResult(status=ServiceStatus.OK, message="Resultado registrado.", data=saved)
+
+    @staticmethod
+    def _extract_snapshot_hashes(snapshot: dict) -> dict[str, str]:
+        hashes: dict[str, str] = {}
+        for section in ("hard_facts", "constraints", "acceptance_criteria", "narrative_summary", "skills"):
+            for entry in snapshot.get(section, []):
+                if "id" in entry and "content_hash" in entry:
+                    hashes[entry["id"]] = entry["content_hash"]
+        return hashes

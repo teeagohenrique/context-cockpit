@@ -1,0 +1,127 @@
+"""Enums canônicos do Cockpit de Contexto (alinhados a docs/DOMAIN_MODEL.md)."""
+
+from enum import StrEnum
+
+
+class StageStatus(StrEnum):
+    DRAFT = "draft"
+    ACTIVE = "active"
+    COMPLETED = "completed"
+    ARCHIVED = "archived"
+
+
+class ContextItemType(StrEnum):
+    HARD_FACT = "hard_fact"
+    NARRATIVE_SUMMARY = "narrative_summary"
+    CONSTRAINT = "constraint"
+    ACCEPTANCE_CRITERION = "acceptance_criterion"
+
+
+class LifecycleState(StrEnum):
+    CAPTURED = "captured"
+    IN_REVIEW = "in_review"
+    APPROVED = "approved"
+    REVIEW_REQUIRED = "review_required"
+    SUPERSEDED = "superseded"
+    REVOKED = "revoked"
+
+
+class VerificationState(StrEnum):
+    UNVERIFIED = "unverified"
+    SUPPORTED = "supported"
+    VERIFIED = "verified"
+    CONTRADICTED = "contradicted"
+    NOT_APPLICABLE = "not_applicable"
+
+
+class EvidenceSourceType(StrEnum):
+    LOCAL_FILE = "local_file"
+    GIT_COMMIT = "git_commit"
+    URL = "url"
+    TEST_RUN = "test_run"
+    MANUAL_NOTE = "manual_note"
+    DOCUMENT = "document"
+
+
+class EvidenceRelationType(StrEnum):
+    SUPPORTS = "supports"
+    DERIVED_FROM = "derived_from"
+    CONTRADICTS = "contradicts"
+    VERIFIES = "verifies"
+
+
+class ContextRelationType(StrEnum):
+    DEPENDS_ON = "depends_on"
+    CONTRADICTS = "contradicts"
+    SUPERSEDES = "supersedes"
+    RELATED_TO = "related_to"
+    ACCEPTED_AS = "accepted_as"
+
+
+class SkillLevel(StrEnum):
+    N1 = "N1"
+    N2 = "N2"
+    N3 = "N3"
+
+
+class IncludedLevel(StrEnum):
+    FULL = "full"
+    COMPACT = "compact"
+    N1 = "N1"
+    N2 = "N2"
+    N3 = "N3"
+
+
+class RouteType(StrEnum):
+    FOCUS = "focus"
+    COVERAGE = "coverage"
+
+
+class PackageStatus(StrEnum):
+    DRAFT = "draft"
+    APPROVED = "approved"
+    SUPERSEDED = "superseded"
+
+
+class SelectionDecision(StrEnum):
+    INCLUDED = "included"
+    EXCLUDED = "excluded"
+
+
+class PrecisionType(StrEnum):
+    EXACT = "exact"
+    ESTIMATED = "estimated"
+
+
+class ReasonCode(StrEnum):
+    REQUIRED_BY_STAGE = "required_by_stage"
+    DIRECTLY_RELEVANT = "directly_relevant"
+    DEPENDENCY_OF_SELECTED_ITEM = "dependency_of_selected_item"
+    INCLUDED_FOR_COVERAGE = "included_for_coverage"
+    DOWNGRADED_FOR_COVERAGE = "downgraded_for_coverage"
+    EXCLUDED_LOW_RELEVANCE = "excluded_low_relevance"
+    EXCLUDED_BUDGET = "excluded_budget"
+    NOT_APPROVED = "not_approved"
+    REVIEW_REQUIRED = "review_required"
+    CONFLICT_UNRESOLVED = "conflict_unresolved"
+    INCOMPATIBLE_SKILL = "incompatible_skill"
+    DUPLICATE_OR_SUPERSEDED = "duplicate_or_superseded"
+
+
+class ServiceStatus(StrEnum):
+    OK = "ok"
+    NEEDS_REVIEW = "needs_review"
+    CONFLICT = "conflict"
+    OVER_BUDGET = "over_budget"
+    APPROVAL_REQUIRED = "approval_required"
+    STALE_SOURCE = "stale_source"
+    INVALID_INPUT = "invalid_input"
+    AMBIGUOUS = "ambiguous"
+    NOT_FOUND = "not_found"
+
+
+class OutcomeResult(StrEnum):
+    SUCCESS = "success"
+    PARTIAL = "partial"
+    FAILED = "failed"
+    ABORTED = "aborted"

@@ -1,0 +1,77 @@
+"""Guardrails de segurança (detecção de segredos) e canonicalização SHA-256."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class SecretFinding:
+    """Representa um possível segredo detectado sem jamais expor o valor real."""
+
+    rule_name: str
+    field_path: str
+
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("openai_api_key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
+    (
+        "private_key_block",
+        re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+    ),
+    (
+        "generic_secret_assignment",
+        re.compile(
+            r"(?i)\b(?:api_key|secret_key|access_token|auth_token|password|passwd)\b\s*[:=]\s*['\"]?[A-Za-z0-9_\-/.+=]{12,}['\"]?"
+        ),
+    ),
+    ("bearer_token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9_\-.=]{20,}\b")),
+)
+
+
+def detect_secrets(value: Any, field_path: str = "root") -> list[SecretFinding]:
+    """Varre strings, dicts e listas em busca de padrões comuns de credenciais.
+
+    Nunca retorna o conteúdo secreto, apenas o nome da regra e o caminho do campo.
+    """
+    findings: list[SecretFinding] = []
+    if isinstance(value, str):
+        for rule_name, pattern in _SECRET_PATTERNS:
+            if pattern.search(value):
+                findings.append(SecretFinding(rule_name=rule_name, field_path=field_path))
+    elif isinstance(value, dict):
+        for key, subval in value.items():
+            findings.extend(detect_secrets(subval, f"{field_path}.{key}"))
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            findings.extend(detect_secrets(item, f"{field_path}[{idx}]"))
+    return findings
+
+
+def canonical_json(data: Any) -> str:
+    """Serializa qualquer estrutura JSON de forma determinística (chaves ordenadas, UTF-8)."""
+    return json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def compute_content_hash(data: Any) -> str:
+    """Retorna hash SHA-256 prefixado sobre a representação canônica."""
+    serialized = data if isinstance(data, str) else canonical_json(data)
+    digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
+def compute_file_sha256(file_path: str) -> str:
+    """Calcula SHA-256 de um arquivo local em blocos."""
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            hasher.update(chunk)
+    return f"sha256:{hasher.hexdigest()}"
