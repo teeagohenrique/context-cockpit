@@ -92,25 +92,40 @@ export const api = {
         }),
       }
     ),
-  approveStage: (
+  approveStage: async (
     stageId: string,
     route: "focus" | "coverage",
     budgetLimit: number,
     rationale: string,
-    optionalOverrides: Record<string, "included" | "excluded">
-  ) =>
-    request<{ status: string; message: string; data: PackageRecord | null; details?: Record<string, unknown> }>(
-      `/stages/${stageId}/approve`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          route,
-          budget_limit: budgetLimit,
-          rationale,
-          optional_overrides: optionalOverrides,
-        }),
-      }
-    ),
+    optionalOverrides: Record<string, "included" | "excluded">,
+    expectedCompilationFingerprint: string,
+    idempotencyKey: string
+  ) => {
+    const res = await fetch(`${BASE}/stages/${stageId}/approve`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify({
+        route,
+        budget_limit: budgetLimit,
+        rationale,
+        optional_overrides: optionalOverrides,
+        expected_compilation_fingerprint: expectedCompilationFingerprint,
+      }),
+    });
+    const payload = (await res.json()) as {
+      status: string;
+      message: string;
+      data: PackageRecord | null;
+      details?: Record<string, unknown>;
+    };
+    if (!res.ok && res.status !== 409) {
+      throw new Error(`HTTP ${res.status}: ${payload.message ?? "Erro na aprovação"}`);
+    }
+    return payload;
+  },
   listPackages: (stageId: string) => request<PackageRecord[]>(`/stages/${stageId}/packages`),
   diffPackages: (previousId: string, currentId: string) =>
     request<{ status: string; message: string; data: PackageDiff | null }>(

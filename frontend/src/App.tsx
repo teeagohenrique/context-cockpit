@@ -135,9 +135,22 @@ export default function App() {
     setOverrides((prev) => ({ ...prev, [entityId]: decision }));
   };
 
-  const handleApprove = async (chosenRoute: "focus" | "coverage", rationale: string) => {
+  const handleApprove = async (
+    chosenRoute: "focus" | "coverage",
+    rationale: string,
+    expectedCompilationFingerprint: string,
+    idempotencyKey: string
+  ) => {
     if (!project || !stage) return;
-    const res = await api.approveStage(stage.id, chosenRoute, budgetLimit, rationale, overrides);
+    const res = await api.approveStage(
+      stage.id,
+      chosenRoute,
+      budgetLimit,
+      rationale,
+      overrides,
+      expectedCompilationFingerprint,
+      idempotencyKey
+    );
     if (res.status !== "ok") {
       setError(`${res.message} ${JSON.stringify(res.details ?? {})}`);
       return;

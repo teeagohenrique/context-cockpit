@@ -91,6 +91,7 @@ export interface CompiledRouteResult {
   snapshot: Record<string, unknown>;
   markdown_render: string;
   content_hash: string;
+  compilation_fingerprint: string;
 }
 
 export interface PackageRecord {

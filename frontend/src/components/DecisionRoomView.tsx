@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Check, X, ShieldAlert, CheckCircle2 } from "lucide-react";
 import type { CompiledRouteResult } from "../types";
 
@@ -9,7 +9,12 @@ interface Props {
   overrides: Record<string, "included" | "excluded">;
   onBudgetChange: (limit: number) => void;
   onToggleOverride: (entityId: string, decision: "included" | "excluded") => void;
-  onApprove: (route: "focus" | "coverage", rationale: string) => Promise<void>;
+  onApprove: (
+    route: "focus" | "coverage",
+    rationale: string,
+    expectedCompilationFingerprint: string,
+    idempotencyKey: string
+  ) => Promise<void>;
 }
 
 export function DecisionRoomView({
@@ -28,11 +33,23 @@ export function DecisionRoomView({
   const activeRouteData = selectedRoute === "focus" ? focus : coverage;
   const canApproveActive = Boolean(activeRouteData?.can_approve);
 
+  // Chave estável por intenção de aprovação (reutilizada em retries da mesma escolha)
+  const idempotencyKey = useMemo(() => {
+    const fp = activeRouteData?.compilation_fingerprint ?? "none";
+    const cleanRationale = rationale.trim().slice(0, 40).replace(/\s+/g, "_");
+    return `apr_${selectedRoute}_${fp.slice(0, 20)}_${cleanRationale}`;
+  }, [selectedRoute, activeRouteData?.compilation_fingerprint, rationale]);
+
   const handleApprove = async () => {
-    if (!rationale.trim() || !canApproveActive) return;
+    if (!rationale.trim() || !canApproveActive || !activeRouteData) return;
     setSubmitting(true);
     try {
-      await onApprove(selectedRoute, rationale.trim());
+      await onApprove(
+        selectedRoute,
+        rationale.trim(),
+        activeRouteData.compilation_fingerprint,
+        idempotencyKey
+      );
       setRationale("");
     } finally {
       setSubmitting(false);
