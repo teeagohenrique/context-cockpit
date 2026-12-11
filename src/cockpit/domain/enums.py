@@ -99,6 +99,8 @@ class ReasonCode(StrEnum):
     DEPENDENCY_OF_SELECTED_ITEM = "dependency_of_selected_item"
     INCLUDED_FOR_COVERAGE = "included_for_coverage"
     DOWNGRADED_FOR_COVERAGE = "downgraded_for_coverage"
+    HUMAN_INCLUDED = "human_included"
+    HUMAN_EXCLUDED = "human_excluded"
     EXCLUDED_LOW_RELEVANCE = "excluded_low_relevance"
     EXCLUDED_BUDGET = "excluded_budget"
     NOT_APPROVED = "not_approved"

@@ -31,7 +31,7 @@ function makeRoute(
 
 describe("DecisionRoomView", () => {
   it("disables approval when selected route has can_approve=false and enables when switching to valid route", async () => {
-    const onApprove = vi.fn().mockResolvedValue(undefined);
+    const onApprove = vi.fn().mockResolvedValue(true);
     render(
       <DecisionRoomView
         focus={makeRoute("focus", false, "sha256:fp-focus")}
@@ -70,7 +70,7 @@ describe("DecisionRoomView", () => {
   });
 
   it("enables approval for focus=true and disables when switching to coverage=false", () => {
-    const onApprove = vi.fn().mockResolvedValue(undefined);
+    const onApprove = vi.fn().mockResolvedValue(true);
     render(
       <DecisionRoomView
         focus={makeRoute("focus", true, "sha256:fp-focus-ok")}

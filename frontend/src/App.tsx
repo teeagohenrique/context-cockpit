@@ -140,8 +140,8 @@ export default function App() {
     rationale: string,
     expectedCompilationFingerprint: string,
     idempotencyKey: string
-  ) => {
-    if (!project || !stage) return;
+  ): Promise<boolean> => {
+    if (!project || !stage) return false;
     const res = await api.approveStage(
       stage.id,
       chosenRoute,
@@ -153,10 +153,11 @@ export default function App() {
     );
     if (res.status !== "ok") {
       setError(`${res.message} ${JSON.stringify(res.details ?? {})}`);
-      return;
+      return false;
     }
     await loadStageData(project, stage, budgetLimit, chosenRoute, overrides);
     setTab("package");
+    return true;
   };
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof Compass }> = [
@@ -233,6 +234,7 @@ export default function App() {
           onSelectProject={async (id) => selectProjectById(id)}
           onSelectStage={async (id) => {
             const stg = stages.find((s) => s.id === id) ?? null;
+            setOverrides({});
             setStage(stg);
             if (project && stg) await loadStageData(project, stg, budgetLimit, route, {});
           }}

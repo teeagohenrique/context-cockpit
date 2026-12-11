@@ -74,7 +74,10 @@ class GovernanceService:
             if ev.source_type != EvidenceSourceType.LOCAL_FILE or not ev.content_hash:
                 continue
             path = Path(ev.locator)
-            source_changed = (not path.exists()) or (compute_file_sha256(str(path)) != ev.content_hash)
+            try:
+                source_changed = (not path.is_file()) or (compute_file_sha256(str(path)) != ev.content_hash)
+            except OSError:
+                source_changed = True
             if source_changed:
                 links = self.repo.list_evidence_links_for_evidence(ev.id)
                 for link in links:
@@ -87,6 +90,7 @@ class GovernanceService:
                         self.repo.update_decision_state(
                             link.decision_id, lifecycle_state=LifecycleState.REVIEW_REQUIRED
                         )
+                        flagged_item_ids.append(link.decision_id)
 
         status = ServiceStatus.STALE_SOURCE if flagged_item_ids else ServiceStatus.OK
         message = (

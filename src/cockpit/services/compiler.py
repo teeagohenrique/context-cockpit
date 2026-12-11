@@ -622,6 +622,15 @@ class ContextCompiler:
         estimated_total = self.estimator.count(markdown_render)
         snapshot["budget"]["estimated_tokens"] = estimated_total
 
+        # Varre também o artefato Markdown final (cobre north_star, objective, done_criteria e títulos)
+        md_secrets = detect_secrets(markdown_render, "package.markdown")
+        if md_secrets and not secret_findings:
+            rules = ", ".join(sorted({f"{f.rule_name}@{f.field_path}" for f in md_secrets}))
+            add_blocker(
+                BlockingCode.SECRET_DETECTED,
+                f"Possível segredo detectado no artefato Markdown final ({rules}).",
+            )
+
         if estimated_total > budget_limit and available_tokens >= 0:
             add_blocker(
                 BlockingCode.OVER_BUDGET,
@@ -708,7 +717,7 @@ class ContextCompiler:
                         entity_id=entry.entity_id,
                         title=entry.title,
                         decision=SelectionDecision.EXCLUDED,
-                        reason_code=ReasonCode.EXCLUDED_LOW_RELEVANCE,
+                        reason_code=ReasonCode.HUMAN_EXCLUDED,
                         reason_text="Excluído manualmente por override humano.",
                         estimated_tokens=entry.tokens_full,
                         origin=entry.origin,
@@ -723,7 +732,7 @@ class ContextCompiler:
                     self._append_included(
                         entry,
                         level,
-                        ReasonCode.DIRECTLY_RELEVANT,
+                        ReasonCode.HUMAN_INCLUDED,
                         "Incluído manualmente por override humano.",
                         cost,
                         included_items,

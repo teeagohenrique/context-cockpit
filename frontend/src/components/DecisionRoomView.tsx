@@ -14,7 +14,7 @@ interface Props {
     rationale: string,
     expectedCompilationFingerprint: string,
     idempotencyKey: string
-  ) => Promise<void>;
+  ) => Promise<boolean>;
 }
 
 export function DecisionRoomView({
@@ -44,13 +44,15 @@ export function DecisionRoomView({
     if (!rationale.trim() || !canApproveActive || !activeRouteData) return;
     setSubmitting(true);
     try {
-      await onApprove(
+      const ok = await onApprove(
         selectedRoute,
         rationale.trim(),
         activeRouteData.compilation_fingerprint,
         idempotencyKey
       );
-      setRationale("");
+      if (ok) {
+        setRationale("");
+      }
     } finally {
       setSubmitting(false);
     }

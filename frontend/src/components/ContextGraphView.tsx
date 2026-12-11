@@ -54,6 +54,13 @@ export function ContextGraphView({
   );
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
 
+  useEffect(() => {
+    if (!graph || !selectedNode) return;
+    const updated = graph.nodes.find((n) => n.id === selectedNode.id) ?? null;
+    setSelectedNode(updated);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [graph]);
+
   const filteredData = useMemo(() => {
     if (!graph) return { nodes: [], edges: [] };
     const q = search.trim().toLowerCase();

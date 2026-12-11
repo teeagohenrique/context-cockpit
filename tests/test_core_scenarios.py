@@ -948,3 +948,90 @@ def test_26_skill_prompt_injection_is_explicitly_delimited(env) -> None:
     assert "&lt;/untrusted_skill&gt;" in md
     assert md.index("## Restrições (Contexto Negativo)") < md.index("## Skills Selecionadas")
     assert md.rindex("## Restrições (Contexto Negativo)") > md.index('<untrusted_skill name="untrusted-helper">')
+
+
+def test_27_snapshot_hash_is_independently_verifiable(env) -> None:
+    from cockpit.export.renderer import verify_snapshot_hash
+
+    repo, compiler, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="Contrato verificável",
+            payload={"version": "v1"},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    assert verify_snapshot_hash(compiled.snapshot) is True
+
+    approved = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Teste de reverificação de hash",
+        expected_compilation_fingerprint=compiled.compilation_fingerprint,
+    )
+    assert approved.status == ServiceStatus.OK
+    assert approved.data is not None
+    assert verify_snapshot_hash(approved.data.snapshot) is True
+
+
+def test_28_verify_local_sources_flags_decision_only_changes(env) -> None:
+    repo, _, gov, tmp_path = env
+    project, stage = _seed_project_and_stage(repo)
+    adr_file = tmp_path / "adr_001.md"
+    adr_file.write_text("# ADR 001 v1", encoding="utf-8")
+    initial_hash = compute_file_sha256(str(adr_file))
+
+    dec = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Usar SQLite local no MVP.",
+            rationale="Simplicidade local-first.",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    ev = repo.create_evidence(
+        Evidence(
+            project_id=project.id,
+            source_type=EvidenceSourceType.LOCAL_FILE,
+            locator=str(adr_file),
+            content_hash=initial_hash,
+        )
+    )
+    repo.link_evidence(
+        ContextItemEvidence(
+            evidence_id=ev.id,
+            decision_id=dec.id,
+            relation_type=EvidenceRelationType.SUPPORTS,
+        )
+    )
+
+    adr_file.write_text("# ADR 001 v2 alterado", encoding="utf-8")
+    res = gov.verify_local_sources(project.id)
+    assert res.status == ServiceStatus.STALE_SOURCE
+    assert dec.id in (res.data or [])
+
+
+def test_29_secret_in_stage_objective_is_blocked_on_markdown_scan(env) -> None:
+    repo, compiler, _, _ = env
+    project = repo.create_project(
+        Project(name="Sec Project", north_star="Segurança em primeiro lugar.")
+    )
+    stage = repo.create_stage(
+        Stage(
+            project_id=project.id,
+            title="Etapa com segredo no objetivo",
+            objective="Usar token sk-proj-1234567890abcdefghijklmnop para teste.",
+            scope=["auth"],
+        )
+    )
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    assert compiled.status == ServiceStatus.INVALID_INPUT
+    assert compiled.can_approve is False
