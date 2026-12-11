@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from cockpit.domain.enums import (
+    BlockingCode,
     ContextItemType,
     ContextRelationType,
     EvidenceRelationType,
@@ -610,4 +611,180 @@ def test_21_missing_mandatory_dependency_and_revoked_mandatory_block_approval(en
         rationale="Tentativa com dependência obrigatória ausente",
     )
     assert approved.status != ServiceStatus.OK
+    assert approved.data is None
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_code", "expected_status"),
+    [
+        ("missing_dep_item", BlockingCode.REQUIRED_DEPENDENCY_MISSING, ServiceStatus.CONFLICT),
+        ("missing_dep_decision", BlockingCode.REQUIRED_DEPENDENCY_MISSING, ServiceStatus.CONFLICT),
+        ("revoked_mandatory_fact", BlockingCode.MANDATORY_REVOKED, ServiceStatus.STALE_SOURCE),
+        ("revoked_mandatory_decision", BlockingCode.MANDATORY_REVOKED, ServiceStatus.STALE_SOURCE),
+        ("captured_mandatory_fact", BlockingCode.MANDATORY_NOT_APPROVED, ServiceStatus.APPROVAL_REQUIRED),
+        ("captured_constraint", BlockingCode.MANDATORY_NOT_APPROVED, ServiceStatus.APPROVAL_REQUIRED),
+        ("revoked_acceptance_criterion", BlockingCode.MANDATORY_REVOKED, ServiceStatus.STALE_SOURCE),
+        ("unresolved_conflict", BlockingCode.CONFLICT_UNRESOLVED, ServiceStatus.CONFLICT),
+    ],
+)
+def test_22_blocking_matrix_enforces_can_approve_false(
+    env,
+    scenario: str,
+    expected_code: BlockingCode,
+    expected_status: ServiceStatus,
+) -> None:
+    repo, compiler, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+
+    if scenario == "missing_dep_item":
+        req = repo.create_context_item(
+            ContextItem(
+                project_id=project.id,
+                stage_id=stage.id,
+                item_type=ContextItemType.HARD_FACT,
+                title="Fato obrigatório",
+                payload={"ok": True},
+                lifecycle_state=LifecycleState.APPROVED,
+                mandatory=True,
+            )
+        )
+        repo.create_relation(
+            ContextRelation(
+                project_id=project.id,
+                from_entity_type="context_item",
+                from_entity_id=req.id,
+                to_entity_type="context_item",
+                to_entity_id="ctx_inexistente",
+                relation_type=ContextRelationType.DEPENDS_ON,
+            )
+        )
+    elif scenario == "missing_dep_decision":
+        req = repo.create_context_item(
+            ContextItem(
+                project_id=project.id,
+                stage_id=stage.id,
+                item_type=ContextItemType.HARD_FACT,
+                title="Fato obrigatório",
+                payload={"ok": True},
+                lifecycle_state=LifecycleState.APPROVED,
+                mandatory=True,
+            )
+        )
+        repo.create_relation(
+            ContextRelation(
+                project_id=project.id,
+                from_entity_type="context_item",
+                from_entity_id=req.id,
+                to_entity_type="decision",
+                to_entity_id="dec_inexistente",
+                relation_type=ContextRelationType.DEPENDS_ON,
+            )
+        )
+    elif scenario == "revoked_mandatory_fact":
+        repo.create_context_item(
+            ContextItem(
+                project_id=project.id,
+                stage_id=stage.id,
+                item_type=ContextItemType.HARD_FACT,
+                title="Fato revogado",
+                payload={"ok": False},
+                lifecycle_state=LifecycleState.REVOKED,
+                mandatory=True,
+            )
+        )
+    elif scenario == "revoked_mandatory_decision":
+        repo.create_decision(
+            Decision(
+                project_id=project.id,
+                stage_id=stage.id,
+                statement="Decisão obrigatória revogada",
+                rationale="Substituída",
+                lifecycle_state=LifecycleState.REVOKED,
+                mandatory=True,
+            )
+        )
+    elif scenario == "captured_mandatory_fact":
+        repo.create_context_item(
+            ContextItem(
+                project_id=project.id,
+                stage_id=stage.id,
+                item_type=ContextItemType.HARD_FACT,
+                title="Fato obrigatório não aprovado",
+                payload={"pending": True},
+                lifecycle_state=LifecycleState.CAPTURED,
+                mandatory=True,
+            )
+        )
+    elif scenario == "captured_constraint":
+        # Mesmo com mandatory=False, restrição é exigida pela etapa
+        repo.create_context_item(
+            ContextItem(
+                project_id=project.id,
+                stage_id=stage.id,
+                item_type=ContextItemType.CONSTRAINT,
+                title="Restrição capturada",
+                payload={"text": "Não alterar v1"},
+                lifecycle_state=LifecycleState.CAPTURED,
+                mandatory=False,
+            )
+        )
+    elif scenario == "revoked_acceptance_criterion":
+        # Mesmo com mandatory=False, critério de aceite é exigido pela etapa
+        repo.create_context_item(
+            ContextItem(
+                project_id=project.id,
+                stage_id=stage.id,
+                item_type=ContextItemType.ACCEPTANCE_CRITERION,
+                title="Critério revogado",
+                payload={"text": "Passar testes"},
+                lifecycle_state=LifecycleState.REVOKED,
+                mandatory=False,
+            )
+        )
+    elif scenario == "unresolved_conflict":
+        a = repo.create_context_item(
+            ContextItem(
+                project_id=project.id,
+                stage_id=stage.id,
+                item_type=ContextItemType.HARD_FACT,
+                title="Fato A",
+                payload={"v": 1},
+                lifecycle_state=LifecycleState.APPROVED,
+                mandatory=True,
+            )
+        )
+        b = repo.create_context_item(
+            ContextItem(
+                project_id=project.id,
+                stage_id=stage.id,
+                item_type=ContextItemType.HARD_FACT,
+                title="Fato B",
+                payload={"v": 2},
+                lifecycle_state=LifecycleState.APPROVED,
+                mandatory=True,
+            )
+        )
+        repo.create_relation(
+            ContextRelation(
+                project_id=project.id,
+                from_entity_type="context_item",
+                from_entity_id=a.id,
+                to_entity_type="context_item",
+                to_entity_id=b.id,
+                relation_type=ContextRelationType.CONTRADICTS,
+            )
+        )
+
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    assert compiled.can_approve is False
+    assert compiled.status == expected_status
+    assert any(b.code == expected_code for b in compiled.blockers)
+
+    approved = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale=f"Tentativa bloqueada ({scenario})",
+    )
+    assert approved.status == expected_status
     assert approved.data is None

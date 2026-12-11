@@ -120,6 +120,17 @@ class ServiceStatus(StrEnum):
     NOT_FOUND = "not_found"
 
 
+class BlockingCode(StrEnum):
+    SECRET_DETECTED = "secret_detected"
+    OVER_BUDGET = "over_budget"
+    CONFLICT_UNRESOLVED = "conflict_unresolved"
+    MANDATORY_REVIEW_REQUIRED = "mandatory_review_required"
+    MANDATORY_REVOKED = "mandatory_revoked"
+    MANDATORY_NOT_APPROVED = "mandatory_not_approved"
+    REQUIRED_DEPENDENCY_MISSING = "required_dependency_missing"
+    STAGE_NOT_FOUND = "stage_not_found"
+
+
 class OutcomeResult(StrEnum):
     SUCCESS = "success"
     PARTIAL = "partial"

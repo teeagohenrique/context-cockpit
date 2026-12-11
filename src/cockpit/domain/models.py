@@ -9,6 +9,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cockpit.domain.enums import (
+    BlockingCode,
     ContextItemType,
     ContextRelationType,
     EvidenceRelationType,
@@ -293,6 +294,15 @@ class CompilationCandidate(BaseModel):
     origin: str = ""
 
 
+class BlockingReason(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: BlockingCode
+    entity_type: str | None = None
+    entity_id: str | None = None
+    message: str
+
+
 class CompiledRouteResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -309,6 +319,7 @@ class CompiledRouteResult(BaseModel):
     candidates: list[CompilationCandidate] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     blocking_reasons: list[str] = Field(default_factory=list)
+    blockers: list[BlockingReason] = Field(default_factory=list)
     snapshot: dict[str, Any] = Field(default_factory=dict)
     markdown_render: str = ""
     content_hash: str = ""

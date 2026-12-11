@@ -1,6 +1,7 @@
 """Camada de domínio: enums, entidades Pydantic, envelopes e guardrails."""
 
 from cockpit.domain.enums import (
+    BlockingCode,
     ContextItemType,
     ContextRelationType,
     EvidenceRelationType,
@@ -19,6 +20,7 @@ from cockpit.domain.enums import (
     VerificationState,
 )
 from cockpit.domain.models import (
+    BlockingReason,
     CompilationCandidate,
     CompiledRouteResult,
     ContextItem,
@@ -44,6 +46,8 @@ from cockpit.domain.security import (
 )
 
 __all__ = [
+    "BlockingCode",
+    "BlockingReason",
     "CompilationCandidate",
     "CompiledRouteResult",
     "ContextItem",

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from cockpit.domain.enums import (
+    BlockingCode,
     ContextItemType,
     ContextRelationType,
     IncludedLevel,
@@ -18,6 +19,7 @@ from cockpit.domain.enums import (
     VerificationState,
 )
 from cockpit.domain.models import (
+    BlockingReason,
     CompilationCandidate,
     CompiledRouteResult,
     ContextItem,
@@ -110,9 +112,11 @@ class ContextCompiler:
         overrides = optional_overrides or {}
         stage = self.repo.get_stage(stage_id)
         if not stage:
+            msg = f"Etapa não encontrada: {stage_id}"
             return CompiledRouteResult(
                 route=route,
                 status=ServiceStatus.NOT_FOUND,
+                can_approve=False,
                 budget_limit=budget_limit,
                 fixed_tokens=0,
                 required_tokens=0,
@@ -120,7 +124,15 @@ class ContextCompiler:
                 estimated_tokens=0,
                 estimator=self.estimator.name,
                 precision=self.estimator.precision,
-                blocking_reasons=[f"Etapa não encontrada: {stage_id}"],
+                blocking_reasons=[msg],
+                blockers=[
+                    BlockingReason(
+                        code=BlockingCode.STAGE_NOT_FOUND,
+                        entity_type="stage",
+                        entity_id=stage_id,
+                        message=msg,
+                    )
+                ],
             )
 
         project = self.repo.get_project(stage.project_id)
@@ -133,9 +145,24 @@ class ContextCompiler:
 
         candidates: list[CompilationCandidate] = []
         warnings: list[str] = []
-        blocking_reasons: list[str] = []
+        blockers: list[BlockingReason] = []
 
-        # --- Passagem 1: Elegibilidade ---
+        def add_blocker(
+            code: BlockingCode,
+            message: str,
+            entity_type: str | None = None,
+            entity_id: str | None = None,
+        ) -> None:
+            blockers.append(
+                BlockingReason(
+                    code=code,
+                    entity_type=entity_type,
+                    entity_id=entity_id,
+                    message=message,
+                )
+            )
+
+        # --- Passagem 1: Elegibilidade (regra geral: qualquer item/decisão exigido pela etapa deve estar aprovado) ---
         eligible_items: dict[str, ContextItem] = {}
         eligible_decisions: dict[str, Decision] = {}
         eligible_skills: dict[str, Skill] = {}
@@ -147,14 +174,34 @@ class ContextCompiler:
                 eligible_items[item.id] = item
                 continue
             reason_code, reason_text = self._ineligible_reason(item.lifecycle_state)
+            is_required_by_stage = item.mandatory or item.item_type in (
+                ContextItemType.CONSTRAINT,
+                ContextItemType.ACCEPTANCE_CRITERION,
+            )
             if item.lifecycle_state == LifecycleState.REVIEW_REQUIRED:
                 warnings.append(f"Item '{item.title}' ({item.id}) exige revisão humana.")
-                if item.mandatory:
-                    blocking_reasons.append(
-                        f"Item obrigatório '{item.title}' ({item.id}) está em review_required."
+                if is_required_by_stage:
+                    add_blocker(
+                        BlockingCode.MANDATORY_REVIEW_REQUIRED,
+                        f"Item obrigatório '{item.title}' ({item.id}) está em review_required.",
+                        "context_item",
+                        item.id,
                     )
-            elif item.mandatory and item.lifecycle_state == LifecycleState.REVOKED:
-                blocking_reasons.append(f"Item obrigatório '{item.title}' ({item.id}) foi revogado.")
+            elif is_required_by_stage:
+                if item.lifecycle_state in (LifecycleState.REVOKED, LifecycleState.SUPERSEDED):
+                    add_blocker(
+                        BlockingCode.MANDATORY_REVOKED,
+                        f"Item obrigatório '{item.title}' ({item.id}) está em estado '{item.lifecycle_state.value}'.",
+                        "context_item",
+                        item.id,
+                    )
+                else:
+                    add_blocker(
+                        BlockingCode.MANDATORY_NOT_APPROVED,
+                        f"Item obrigatório '{item.title}' ({item.id}) ainda não foi aprovado (estado '{item.lifecycle_state.value}').",
+                        "context_item",
+                        item.id,
+                    )
             candidates.append(
                 CompilationCandidate(
                     entity_type="context_item",
@@ -178,7 +225,27 @@ class ContextCompiler:
             if dec.lifecycle_state == LifecycleState.REVIEW_REQUIRED:
                 warnings.append(f"Decisão '{dec.statement}' ({dec.id}) exige revisão humana.")
                 if dec.mandatory:
-                    blocking_reasons.append(f"Decisão obrigatória '{dec.id}' está em review_required.")
+                    add_blocker(
+                        BlockingCode.MANDATORY_REVIEW_REQUIRED,
+                        f"Decisão obrigatória '{dec.id}' está em review_required.",
+                        "decision",
+                        dec.id,
+                    )
+            elif dec.mandatory:
+                if dec.lifecycle_state in (LifecycleState.REVOKED, LifecycleState.SUPERSEDED):
+                    add_blocker(
+                        BlockingCode.MANDATORY_REVOKED,
+                        f"Decisão obrigatória '{dec.id}' está em estado '{dec.lifecycle_state.value}'.",
+                        "decision",
+                        dec.id,
+                    )
+                else:
+                    add_blocker(
+                        BlockingCode.MANDATORY_NOT_APPROVED,
+                        f"Decisão obrigatória '{dec.id}' ainda não foi aprovada (estado '{dec.lifecycle_state.value}').",
+                        "decision",
+                        dec.id,
+                    )
             candidates.append(
                 CompilationCandidate(
                     entity_type="decision",
@@ -248,16 +315,22 @@ class ContextCompiler:
                             mandatory_item_ids.add(rel.to_entity_id)
                             dep_added = True
                         elif rel.to_entity_id not in eligible_items:
-                            blocking_reasons.append(
-                                f"Dependência obrigatória ausente ou inelegível: {rel.to_entity_id}."
+                            add_blocker(
+                                BlockingCode.REQUIRED_DEPENDENCY_MISSING,
+                                f"Dependência obrigatória ausente ou inelegível: {rel.to_entity_id}.",
+                                "context_item",
+                                rel.to_entity_id,
                             )
                     elif rel.to_entity_type == "decision":
                         if rel.to_entity_id in eligible_decisions and rel.to_entity_id not in mandatory_decision_ids:
                             mandatory_decision_ids.add(rel.to_entity_id)
                             dep_added = True
                         elif rel.to_entity_id not in eligible_decisions:
-                            blocking_reasons.append(
-                                f"Decisão dependente obrigatória ausente ou inelegível: {rel.to_entity_id}."
+                            add_blocker(
+                                BlockingCode.REQUIRED_DEPENDENCY_MISSING,
+                                f"Decisão dependente obrigatória ausente ou inelegível: {rel.to_entity_id}.",
+                                "decision",
+                                rel.to_entity_id,
                             )
 
         # Verificação de conflitos explícitos (`contradicts`) entre itens elegíveis
@@ -278,8 +351,11 @@ class ContextCompiler:
             if left_ok and right_ok:
                 conflict_ids.add(rel.from_entity_id)
                 conflict_ids.add(rel.to_entity_id)
-                blocking_reasons.append(
-                    f"Conflito explícito não resolvido entre {rel.from_entity_id} e {rel.to_entity_id}."
+                add_blocker(
+                    BlockingCode.CONFLICT_UNRESOLVED,
+                    f"Conflito explícito não resolvido entre {rel.from_entity_id} e {rel.to_entity_id}.",
+                    rel.from_entity_type,
+                    rel.from_entity_id,
                 )
 
         # Cálculo de B_fixed e B_required
@@ -338,8 +414,9 @@ class ContextCompiler:
 
         available_tokens = budget_limit - fixed_tokens - required_tokens
         if available_tokens < 0:
-            blocking_reasons.append(
-                f"Orçamento insuficiente: base fixa ({fixed_tokens}) + obrigatória ({required_tokens}) excedem o teto ({budget_limit})."
+            add_blocker(
+                BlockingCode.OVER_BUDGET,
+                f"Orçamento insuficiente: base fixa ({fixed_tokens}) + obrigatória ({required_tokens}) excedem o teto ({budget_limit}).",
             )
 
         # --- Passagem 3: Classificação determinística em Tiers 1, 2 e 3 ---
@@ -448,7 +525,10 @@ class ContextCompiler:
 
         if secret_findings:
             rules = ", ".join(sorted({f"{f.rule_name}@{f.field_path}" for f in secret_findings}))
-            blocking_reasons.append(f"Possível segredo detectado no conteúdo selecionado ({rules}).")
+            add_blocker(
+                BlockingCode.SECRET_DETECTED,
+                f"Possível segredo detectado no conteúdo selecionado ({rules}).",
+            )
 
         # --- Snapshot e Markdown (contagem final medida sobre o artefato Markdown renderizado) ---
         preliminary_total = budget_limit - remaining if available_tokens >= 0 else fixed_tokens + required_tokens
@@ -484,27 +564,36 @@ class ContextCompiler:
         snapshot["budget"]["estimated_tokens"] = estimated_total
 
         if estimated_total > budget_limit and available_tokens >= 0:
-            blocking_reasons.append(
-                f"Artefato Markdown renderizado ({estimated_total} tokens) excede o teto configurado ({budget_limit})."
+            add_blocker(
+                BlockingCode.OVER_BUDGET,
+                f"Artefato Markdown renderizado ({estimated_total} tokens) excede o teto configurado ({budget_limit}).",
             )
 
-        # Determina status final do compilador (nenhum blocking_reason pode resultar em OK)
+        # Determina status final exclusivamente pelos BlockingCode estruturados
+        blocker_codes = {b.code for b in blockers}
+        blocking_reasons = [b.message for b in blockers]
+
         status = ServiceStatus.OK
-        if secret_findings:
+        if BlockingCode.SECRET_DETECTED in blocker_codes:
             status = ServiceStatus.INVALID_INPUT
-        elif available_tokens < 0 or estimated_total > budget_limit:
+        elif BlockingCode.OVER_BUDGET in blocker_codes:
             status = ServiceStatus.OVER_BUDGET
-        elif conflict_ids:
+        elif BlockingCode.CONFLICT_UNRESOLVED in blocker_codes:
             status = ServiceStatus.CONFLICT
-        elif any("review_required" in b or "revogado" in b for b in blocking_reasons):
+        elif (
+            BlockingCode.MANDATORY_REVIEW_REQUIRED in blocker_codes
+            or BlockingCode.MANDATORY_REVOKED in blocker_codes
+        ):
             status = ServiceStatus.STALE_SOURCE
-        elif blocking_reasons:
+        elif BlockingCode.MANDATORY_NOT_APPROVED in blocker_codes:
+            status = ServiceStatus.APPROVAL_REQUIRED
+        elif blockers:
             status = ServiceStatus.CONFLICT
         elif warnings:
             status = ServiceStatus.NEEDS_REVIEW
 
         can_approve = (
-            len(blocking_reasons) == 0
+            len(blockers) == 0
             and available_tokens >= 0
             and estimated_total <= budget_limit
             and status in (ServiceStatus.OK, ServiceStatus.NEEDS_REVIEW)
@@ -524,6 +613,7 @@ class ContextCompiler:
             candidates=candidates,
             warnings=warnings,
             blocking_reasons=blocking_reasons,
+            blockers=blockers,
             snapshot=snapshot,
             markdown_render=markdown_render,
             content_hash=content_hash,
