@@ -107,7 +107,7 @@ export function PackageExportView({ packages, activePackage, diff, onSelectPacka
         </div>
       )}
 
-      <pre className="max-h-[65vh] overflow-auto rounded-xl border border-borderSubtle bg-panel p-5 font-mono text-xs leading-relaxed text-slate-200">
+      <pre className="max-h-[65vh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-borderSubtle bg-panel p-5 font-mono text-xs leading-relaxed text-slate-200">
         {content}
       </pre>
     </div>

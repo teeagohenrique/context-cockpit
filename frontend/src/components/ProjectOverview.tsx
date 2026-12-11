@@ -1,16 +1,12 @@
 import { useState } from "react";
-import { ShieldCheck, RefreshCw, Plus } from "lucide-react";
+import { ShieldCheck, RefreshCw, Plus, ArrowRight } from "lucide-react";
 import type { Project, ProjectSkillRecord, Stage, StageGraphResponse } from "../types";
 
 interface Props {
-  projects: Project[];
-  stages: Stage[];
   project: Project | null;
   stage: Stage | null;
   graph: StageGraphResponse | null;
   skills: ProjectSkillRecord[];
-  onSelectProject: (projectId: string) => Promise<void>;
-  onSelectStage: (stageId: string) => Promise<void>;
   onCreateProject: (name: string, northStar: string) => Promise<void>;
   onCreateStage: (title: string, objective: string, scope: string[], doneCriteria: string[]) => Promise<void>;
   onCreateItem: (body: {
@@ -19,7 +15,8 @@ interface Props {
     payload: Record<string, unknown>;
     scope: string[];
     mandatory: boolean;
-  }) => Promise<string | null>;
+  }) => Promise<{ error?: string; createdId?: string }>;
+  onJumpToNode: (nodeId: string) => void;
   onCreateDecision: (statement: string, rationale: string) => Promise<void>;
   onToggleSkill: (skillId: string, enabled: boolean) => Promise<void>;
   onVerifySources: () => Promise<void>;
@@ -27,17 +24,14 @@ interface Props {
 }
 
 export function ProjectOverview({
-  projects,
-  stages,
   project,
   stage,
   graph,
   skills,
-  onSelectProject,
-  onSelectStage,
   onCreateProject,
   onCreateStage,
   onCreateItem,
+  onJumpToNode,
   onCreateDecision,
   onToggleSkill,
   onVerifySources,
@@ -56,6 +50,7 @@ export function ProjectOverview({
   const [itemBody, setItemBody] = useState("");
   const [itemMandatory, setItemMandatory] = useState(false);
   const [itemFeedback, setItemFeedback] = useState<string | null>(null);
+  const [lastCreatedId, setLastCreatedId] = useState<string | null>(null);
 
   const [decStatement, setDecStatement] = useState("");
   const [decRationale, setDecRationale] = useState("");
@@ -63,6 +58,7 @@ export function ProjectOverview({
   const handleAddItem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!itemTitle.trim() || !itemBody.trim()) return;
+    setLastCreatedId(null);
     let payload: Record<string, unknown>;
     if (itemType === "hard_fact") {
       try {
@@ -74,60 +70,26 @@ export function ProjectOverview({
     } else {
       payload = { text: itemBody.trim() };
     }
-    const msg = await onCreateItem({
+    const res = await onCreateItem({
       item_type: itemType,
       title: itemTitle.trim(),
       payload,
       scope: stage?.scope ?? [],
       mandatory: itemMandatory,
     });
-    setItemFeedback(
-      msg ?? "Item cadastrado como CAPTURED. Aprove-o no Mapa Vivo para entrar nas compilações."
-    );
-    if (!msg) {
-      setItemTitle("");
-      setItemBody("");
-      setItemMandatory(false);
+    if (res.error) {
+      setItemFeedback(res.error);
+      return;
     }
+    setLastCreatedId(res.createdId ?? null);
+    setItemFeedback("Item salvo como CAPTURED. Clique abaixo para abrir direto no Mapa Vivo e aprovar.");
+    setItemTitle("");
+    setItemBody("");
+    setItemMandatory(false);
   };
 
   return (
     <div className="mx-auto max-w-6xl space-y-6 p-6">
-      {/* Barra de Seleção de Projeto e Etapa */}
-      <div className="grid grid-cols-1 gap-4 rounded-xl border border-borderSubtle bg-panel p-4 md:grid-cols-2">
-        <div>
-          <label className="mb-1 block text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Projeto Ativo
-          </label>
-          <select
-            value={project?.id ?? ""}
-            onChange={(e) => void onSelectProject(e.target.value)}
-            className="w-full rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
-          >
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div>
-          <label className="mb-1 block text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Etapa Ativa
-          </label>
-          <select
-            value={stage?.id ?? ""}
-            onChange={(e) => void onSelectStage(e.target.value)}
-            className="w-full rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
-          >
-            {stages.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.title}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
 
       {project && (
         <div className="rounded-xl border border-borderSubtle bg-panel p-5">
@@ -287,7 +249,26 @@ export function ProjectOverview({
             >
               Salvar como CAPTURED
             </button>
-            {itemFeedback && <p className="text-xs text-amber-300">{itemFeedback}</p>}
+            {itemFeedback && (
+              <div
+                className={`mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border p-2.5 text-xs ${
+                  lastCreatedId
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                }`}
+              >
+                <span>{itemFeedback}</span>
+                {lastCreatedId && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpToNode(lastCreatedId)}
+                    className="flex items-center gap-1 rounded-md bg-emerald-400 px-2.5 py-1 font-semibold text-slate-950 hover:bg-emerald-300"
+                  >
+                    Abrir no Mapa Vivo e Aprovar <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
           </form>
 
           <form

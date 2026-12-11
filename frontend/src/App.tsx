@@ -42,6 +42,7 @@ export default function App() {
   const [outcomes, setOutcomes] = useState<OutcomeRecord[]>([]);
   const [verifyMessage, setVerifyMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
 
   const loadStageData = useCallback(
     async (
@@ -166,27 +167,55 @@ export default function App() {
   };
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof Compass }> = [
-    { id: "overview", label: "Visão", icon: Compass },
-    { id: "graph", label: "Mapa Vivo", icon: Network },
-    { id: "decision", label: "Sala de Decisão", icon: Scale },
-    { id: "package", label: "Pacote Aprovado", icon: PackageCheck },
-    { id: "outcomes", label: "Resultado", icon: ClipboardList },
+    { id: "overview", label: "1. Visão", icon: Compass },
+    { id: "graph", label: "2. Mapa Vivo", icon: Network },
+    { id: "decision", label: "3. Sala de Decisão", icon: Scale },
+    { id: "package", label: "4. Pacote Aprovado", icon: PackageCheck },
+    { id: "outcomes", label: "5. Resultado", icon: ClipboardList },
   ];
 
   return (
     <div className="min-h-screen bg-canvas text-slate-100">
-      <header className="flex h-14 items-center justify-between border-b border-borderSubtle bg-panel px-4">
-        <div className="flex items-center gap-3">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-cyan-500/20 font-mono text-xs font-bold text-cyan-400">
+      <header className="flex h-14 items-center justify-between gap-2 border-b border-borderSubtle bg-panel px-4">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-cyan-500/20 font-mono text-xs font-bold text-cyan-400">
             CC
           </div>
-          <span className="text-sm font-semibold tracking-tight text-slate-100">
-            Cockpit de Contexto
+          <span className="hidden text-sm font-semibold tracking-tight text-slate-100 xl:inline">
+            Cockpit
           </span>
-          {project && (
-            <span className="hidden rounded-md border border-borderSubtle bg-canvas px-2.5 py-1 text-xs text-slate-300 md:inline">
-              {project.name}
-            </span>
+          {projects.length > 0 && (
+            <select
+              aria-label="Projeto Ativo"
+              value={project?.id ?? ""}
+              onChange={(e) => void selectProjectById(e.target.value)}
+              className="max-w-[160px] rounded-md border border-borderSubtle bg-canvas px-2 py-1 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+            >
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          )}
+          {stages.length > 0 && (
+            <select
+              aria-label="Etapa Ativa"
+              value={stage?.id ?? ""}
+              onChange={(e) => {
+                const stg = stages.find((s) => s.id === e.target.value) ?? null;
+                setOverrides({});
+                setStage(stg);
+                if (project && stg) void loadStageData(project, stg, budgetLimit, route, {});
+              }}
+              className="max-w-[190px] rounded-md border border-borderSubtle bg-canvas px-2 py-1 text-xs text-cyan-300 focus:border-cyan-500 focus:outline-none"
+            >
+              {stages.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.title}
+                </option>
+              ))}
+            </select>
           )}
         </div>
 
@@ -229,20 +258,11 @@ export default function App() {
 
       {tab === "overview" && (
         <ProjectOverview
-          projects={projects}
-          stages={stages}
           project={project}
           stage={stage}
           graph={graph}
           skills={skills}
           verifyMessage={verifyMessage}
-          onSelectProject={async (id) => selectProjectById(id)}
-          onSelectStage={async (id) => {
-            const stg = stages.find((s) => s.id === id) ?? null;
-            setOverrides({});
-            setStage(stg);
-            if (project && stg) await loadStageData(project, stg, budgetLimit, route, {});
-          }}
           onCreateProject={async (name, northStar) => {
             const created = await api.createProject({ name, north_star: northStar });
             const list = [...projects, created];
@@ -263,11 +283,15 @@ export default function App() {
             await loadStageData(project, created, budgetLimit, route, {});
           }}
           onCreateItem={async (body) => {
-            if (!project || !stage) return "Selecione um projeto e uma etapa.";
+            if (!project || !stage) return { error: "Selecione um projeto e uma etapa." };
             const res = await api.createItem(project.id, { ...body, stage_id: stage.id });
-            if (res.status !== "ok") return res.message;
+            if (res.status !== "ok") return { error: res.message };
             await loadStageData(project, stage, budgetLimit, route, overrides);
-            return null;
+            return { createdId: res.data?.id };
+          }}
+          onJumpToNode={(nodeId) => {
+            setFocusNodeId(nodeId);
+            setTab("graph");
           }}
           onCreateDecision={async (statement, rationale) => {
             if (!project || !stage) return;
@@ -298,6 +322,7 @@ export default function App() {
           graph={graph}
           route={route}
           budgetLimit={budgetLimit}
+          initialSelectedNodeId={focusNodeId}
           onRouteChange={setRoute}
           onBudgetChange={setBudgetLimit}
           onUpdateItemState={async (itemId, state) => {

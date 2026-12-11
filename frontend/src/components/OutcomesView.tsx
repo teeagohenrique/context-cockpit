@@ -106,6 +106,29 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
         </div>
       )}
 
+      {outcomes.length > 0 && (
+        <div className="space-y-2.5">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Resultados Registrados ({outcomes.length})
+          </h3>
+          {outcomes.map((o) => (
+            <div key={o.id} className="rounded-xl border border-borderSubtle bg-panel p-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-100">
+                  {o.harness} — <span className="text-cyan-400">{o.result}</span>
+                </span>
+                <span className="font-mono text-slate-400">
+                  Consumo real: {o.actual_tokens ?? "não informado"} ({o.measurement_source ?? "n/a"})
+                </span>
+              </div>
+              {o.tests_summary && <p className="mt-1 text-slate-300">Testes: {o.tests_summary}</p>}
+              {o.missing_context && <p className="mt-1 text-amber-300">Faltou: {o.missing_context}</p>}
+              {o.rework_notes && <p className="mt-1 text-slate-400">Notas: {o.rework_notes}</p>}
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="rounded-xl border border-borderSubtle bg-panel p-5">
         <h2 className="text-lg font-semibold text-slate-100">
           Registrar Resultado — Pacote v{activePackage.version} ({activePackage.route})
@@ -177,24 +200,6 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
             Salvar Resultado
           </button>
         </form>
-      </div>
-
-      <div className="space-y-2.5">
-        {outcomes.map((o) => (
-          <div key={o.id} className="rounded-xl border border-borderSubtle bg-panel p-4 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-slate-100">
-                {o.harness} — <span className="text-cyan-400">{o.result}</span>
-              </span>
-              <span className="font-mono text-slate-400">
-                Consumo real: {o.actual_tokens ?? "não informado"} ({o.measurement_source ?? "n/a"})
-              </span>
-            </div>
-            {o.tests_summary && <p className="mt-1 text-slate-300">Testes: {o.tests_summary}</p>}
-            {o.missing_context && <p className="mt-1 text-amber-300">Faltou: {o.missing_context}</p>}
-            {o.rework_notes && <p className="mt-1 text-slate-400">Notas: {o.rework_notes}</p>}
-          </div>
-        ))}
       </div>
     </div>
   );

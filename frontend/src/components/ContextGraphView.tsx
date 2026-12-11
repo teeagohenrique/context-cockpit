@@ -15,6 +15,7 @@ interface Props {
   graph: StageGraphResponse | null;
   route: "focus" | "coverage";
   budgetLimit: number;
+  initialSelectedNodeId?: string | null;
   onRouteChange: (route: "focus" | "coverage") => void;
   onBudgetChange: (limit: number) => void;
   onUpdateItemState: (itemId: string, state: string) => Promise<void>;
@@ -40,6 +41,7 @@ export function ContextGraphView({
   graph,
   route,
   budgetLimit,
+  initialSelectedNodeId = null,
   onRouteChange,
   onBudgetChange,
   onUpdateItemState,
@@ -52,7 +54,24 @@ export function ContextGraphView({
   const [enabledTypes, setEnabledTypes] = useState<Record<string, boolean>>(() =>
     Object.fromEntries(Object.keys(NODE_META).map((k) => [k, true]))
   );
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(initialSelectedNodeId);
+
+  useEffect(() => {
+    if (initialSelectedNodeId) {
+      setSelectedNodeId(initialSelectedNodeId);
+    }
+  }, [initialSelectedNodeId]);
+
+  const pendingNodes = useMemo(
+    () =>
+      (graph?.nodes ?? []).filter(
+        (n) =>
+          n.lifecycleState === "captured" ||
+          n.lifecycleState === "in_review" ||
+          n.lifecycleState === "review_required"
+      ),
+    [graph]
+  );
 
   const selectedNode = useMemo<GraphNode | null>(() => {
     if (!graph || !selectedNodeId) return null;
@@ -180,8 +199,9 @@ export function ContextGraphView({
       ],
       layout: {
         name: layoutMode,
-        animate: true,
-        padding: 40,
+        animate: false,
+        fit: true,
+        padding: 45,
       },
     });
 
@@ -195,7 +215,11 @@ export function ContextGraphView({
 
     cyRef.current = cy;
     return () => {
-      cy.destroy();
+      try {
+        cy.destroy();
+      } catch {
+        // Ignora cleanup tardio do Cytoscape ao desmontar
+      }
       cyRef.current = null;
     };
   }, [filteredData, layoutMode]);
@@ -203,10 +227,63 @@ export function ContextGraphView({
   const toggleType = (key: string) =>
     setEnabledTypes((prev) => ({ ...prev, [key]: !prev[key] }));
 
+  const renderReadableContent = (node: GraphNode) => {
+    const payload = node.details.payload as Record<string, unknown> | undefined;
+    if (payload && typeof payload.text === "string") {
+      return <p className="text-xs leading-relaxed text-slate-200">{payload.text}</p>;
+    }
+    if (payload) {
+      return (
+        <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-cyan-200">
+          {JSON.stringify(payload, null, 2)}
+        </pre>
+      );
+    }
+    if (typeof node.details.statement === "string") {
+      return (
+        <div className="space-y-1 text-xs text-slate-200">
+          <p className="font-medium">{node.details.statement}</p>
+          {typeof node.details.rationale === "string" && (
+            <p className="text-slate-400">Justificativa: {node.details.rationale}</p>
+          )}
+        </div>
+      );
+    }
+    if (typeof node.details.description === "string") {
+      return <p className="text-xs text-slate-200">{node.details.description}</p>;
+    }
+    if (typeof node.details.objective === "string") {
+      return <p className="text-xs text-slate-200">{node.details.objective}</p>;
+    }
+    return null;
+  };
+
   return (
-    <div className="grid h-[calc(100vh-56px)] grid-cols-[270px_1fr_310px] overflow-hidden bg-canvas">
-      {/* Painel Esquerdo — Filtros, Rota, Orçamento e Layout */}
-      <aside className="flex flex-col gap-4 overflow-y-auto border-r border-borderSubtle bg-panel p-4">
+    <div className="grid h-[calc(100vh-56px)] grid-cols-[235px_1fr_280px] overflow-hidden bg-canvas">
+      {/* Painel Esquerdo — Filtros, Pendentes, Rota, Orçamento e Layout */}
+      <aside className="flex flex-col gap-3.5 overflow-y-auto border-r border-borderSubtle bg-panel p-3.5">
+        {pendingNodes.length > 0 && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5">
+            <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+              Pendentes de aprovação ({pendingNodes.length})
+            </p>
+            <div className="space-y-1">
+              {pendingNodes.map((n) => (
+                <button
+                  key={n.id}
+                  onClick={() => setSelectedNodeId(n.id)}
+                  className={`block w-full truncate rounded px-2 py-1 text-left text-[11px] transition ${
+                    selectedNodeId === n.id
+                      ? "bg-amber-400 text-slate-950 font-semibold"
+                      : "bg-canvas/70 text-amber-100 hover:bg-canvas"
+                  }`}
+                >
+                  {n.label} ({n.lifecycleState})
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         <div>
           <label className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
             <Search className="h-3.5 w-3.5" /> Busca
@@ -417,14 +494,17 @@ export function ContextGraphView({
                 selectedNode.nodeType !== "decision" && (
                   <div className="flex gap-2">
                     <button
+                      disabled={selectedNode.lifecycleState === "approved"}
                       onClick={() => onUpdateItemState(selectedNode.id, "approved")}
-                      className="flex flex-1 items-center justify-center gap-1 rounded-md bg-emerald-500/20 py-1.5 text-emerald-300 hover:bg-emerald-500/30"
+                      className="flex flex-1 items-center justify-center gap-1 rounded-md bg-emerald-500/20 py-1.5 text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-50"
                     >
-                      <CheckCircle2 className="h-3.5 w-3.5" /> Aprovar
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      {selectedNode.lifecycleState === "approved" ? "Aprovado" : "Aprovar"}
                     </button>
                     <button
+                      disabled={selectedNode.lifecycleState === "review_required"}
                       onClick={() => onUpdateItemState(selectedNode.id, "review_required")}
-                      className="flex flex-1 items-center justify-center gap-1 rounded-md bg-amber-500/20 py-1.5 text-amber-300 hover:bg-amber-500/30"
+                      className="flex flex-1 items-center justify-center gap-1 rounded-md bg-amber-500/20 py-1.5 text-amber-300 hover:bg-amber-500/30 disabled:opacity-50"
                     >
                       <AlertTriangle className="h-3.5 w-3.5" /> Revisar
                     </button>
@@ -432,27 +512,22 @@ export function ContextGraphView({
                 )}
 
               <div className="rounded-md border border-borderSubtle bg-canvas p-2.5">
-                <span className="mb-1 block text-[10px] text-slate-500">Dados brutos</span>
-                <pre className="max-h-56 overflow-auto font-mono text-[10px] text-slate-300">
+                <span className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Conteúdo
+                </span>
+                {renderReadableContent(selectedNode)}
+              </div>
+
+              <details className="rounded-md border border-borderSubtle bg-canvas p-2.5">
+                <summary className="cursor-pointer text-[10px] text-slate-400 hover:text-slate-200">
+                  Dados brutos (JSON)
+                </summary>
+                <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-[10px] text-slate-300">
                   {JSON.stringify(selectedNode.details, null, 2)}
                 </pre>
-              </div>
+              </details>
             </div>
           )}
-        </div>
-
-        <div className="mt-4 border-t border-borderSubtle pt-3">
-          <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            Legenda
-          </p>
-          <div className="grid grid-cols-2 gap-y-1.5 text-[11px] text-slate-300">
-            {Object.values(NODE_META).map((m) => (
-              <div key={m.label} className="flex items-center gap-1.5">
-                <span className={`h-2.5 w-2.5 rounded-full ${m.dot}`} />
-                <span>{m.label}</span>
-              </div>
-            ))}
-          </div>
         </div>
       </aside>
     </div>
