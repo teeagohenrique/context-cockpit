@@ -132,9 +132,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             "http://127.0.0.1:8000",
             "http://localhost:8000",
         ],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH"],
+        allow_headers=["Content-Type", "Idempotency-Key"],
     )
 
     @app.get("/api/health")
@@ -279,7 +279,8 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         if not stage:
             raise HTTPException(status_code=404, detail="Etapa não encontrada.")
         project = repo.get_project(stage.project_id)
-        assert project is not None
+        if project is None:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
 
         compiled = compiler.compile_route(stage_id, route, budget_limit)
         cand_map = {c.entity_id: c for c in compiled.candidates}

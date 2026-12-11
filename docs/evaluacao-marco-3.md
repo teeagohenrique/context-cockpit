@@ -80,37 +80,37 @@ Para cada tarefa, registrar na tela **Resultado** do Cockpit (endpoint `POST /ap
 
 Conforme Seção 17 do `PRODUCT_SPEC.md`.
 
-### 5.1 Eficiência
+### 5.1 Eficiência (metas pré-registradas antes das tarefas 2–15)
 
-| Métrica | Como coletar | Valor alvo | Real |
-|---------|--------------|------------|------|
-| Tokens estimados do pacote | `estimated_tokens` do pacote aprovado | [preencher] | [preencher] |
-| Tokens reais informados | `actual_tokens` do outcome | [preencher] | [preencher] |
-| Tempo humano de preparação | Medido pelo desenvolvedor (min) | [preencher] | [preencher] |
-| Número de ajustes manuais | Overrides aplicados na Sala de Decisão | [preencher] | [preencher] |
+| Métrica | Como coletar | Valor alvo (pré-registrado) | Real |
+|---------|--------------|-----------------------------|------|
+| Tokens estimados do pacote | `estimated_tokens` do pacote aprovado | <= 1.200 tok/tarefa (média) | 437 (Tarefa #1) |
+| Tokens reais informados | `actual_tokens` do outcome | Redução >= 15% vs baseline sem Cockpit | [coletar nas tarefas 2–15] |
+| Tempo humano de preparação | Cronometrado pelo desenvolvedor (min) | <= 3 min por tarefa | [coletar nas tarefas 2–15] |
+| Número de ajustes manuais | Overrides aplicados na Sala de Decisão | <= 2 overrides/tarefa | 0 (Tarefa #1) |
 
-### 5.2 Suficiência
+### 5.2 Suficiência (metas pré-registradas)
 
-| Métrica | Como coletar | Valor alvo | Real |
-|---------|--------------|------------|------|
-| Tarefa concluída | `result == success` ou `partial` | 100% | [preencher] |
-| Critérios de pronto cumpridos | Verificar `done_criteria` da etapa | Sim/Não por tarefa | [preencher] |
-| Testes aprovados | `tests_summary` do outcome | [preencher] | [preencher] |
-| Informação ausente recuperada depois | Campo `missing_context` não vazio | [preencher] | [preencher] |
-| Retrabalho por contexto insuficiente | Campo `rework_notes` menciona contexto | [preencher] | [preencher] |
-| Conteúdo desnecessário | Campo `unnecessary_context` não vazio | [preencher] | [preencher] |
+| Métrica | Como coletar | Valor alvo (pré-registrado) | Real |
+|---------|--------------|-----------------------------|------|
+| Tarefa concluída | `result == success` ou `partial` | >= 90% | 100% (1/1) |
+| Critérios de pronto cumpridos | Verificar `done_criteria` da etapa | >= 90% das tarefas | 100% (1/1) |
+| Testes aprovados | `tests_summary` do outcome | 100% sem regressão | 100% (1/1) |
+| Informação ausente recuperada depois | Campo `missing_context` não vazio | <= 15% das tarefas | 0% (0/1) |
+| Retrabalho por contexto insuficiente | Campo `rework_notes` menciona contexto | <= 10% das tarefas | 0% (0/1) |
+| Conteúdo desnecessário | Campo `unnecessary_context` não vazio | <= 20% das tarefas | 0% (0/1) |
 
-### 5.3 Governança
+### 5.3 Governança (metas pré-registradas)
 
-| Métrica | Como coletar | Valor alvo | Real |
-|---------|--------------|------------|------|
-| Itens com origem conhecida | Evidências vinculadas (source_type != manual_note) | [preencher]% | [preencher]% |
-| Itens em revisão | `lifecycle_state == review_required` | [preencher] | [preencher] |
-| Conflitos detectados | `contradicts` em context_relations | [preencher] | [preencher] |
-| Conflitos resolvidos | Conflitos com resolução documentada | [preencher] | [preencher] |
-| Decisões ligadas a evidências | `context_item_evidence` com `decision_id` | [preencher] | [preencher] |
-| Pacotes reproduzidos | Mesmo `content_hash` em recompilação idêntica | Sim/Não | [preencher] |
-| Overrides humanos | `overrides` não vazio no package | [preencher] | [preencher] |
+| Métrica | Como coletar | Valor alvo (pré-registrado) | Real |
+|---------|--------------|-----------------------------|------|
+| Itens com origem conhecida | Evidências vinculadas (source_type != manual_note) | >= 80% | [consolidar ao final] |
+| Itens em revisão | `lifecycle_state == review_required` | 0 obrigatórios aprovados sem revisão | 0 |
+| Conflitos detectados | `contradicts` em context_relations | 100% bloqueados antes de aprovar | 100% |
+| Conflitos resolvidos | Conflitos com resolução documentada | 100% | [consolidar ao final] |
+| Decisões ligadas a evidências | `context_item_evidence` com `decision_id` | >= 70% | [consolidar ao final] |
+| Pacotes reproduzidos | Mesmo `content_hash` em recompilação idêntica | 100% (Sim) | Sim |
+| Overrides humanos | `overrides` não vazio no package | 100% registrados no snapshot | 100% |
 
 ---
 

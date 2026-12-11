@@ -200,7 +200,11 @@ class GovernanceService:
             )
 
         project = self.repo.get_project(stage.project_id)
-        assert project is not None
+        if project is None:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Projeto não encontrado: {stage.project_id}",
+            )
 
         approved_at = utc_now_iso()
         approval_meta = {
