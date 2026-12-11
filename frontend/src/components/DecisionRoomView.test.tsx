@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DecisionRoomView } from "./DecisionRoomView";
 import type { CompiledRouteResult } from "../types";
@@ -30,7 +30,7 @@ function makeRoute(
 }
 
 describe("DecisionRoomView", () => {
-  it("disables approval when selected route has can_approve=false and enables when switching to valid route", () => {
+  it("disables approval when selected route has can_approve=false and enables when switching to valid route", async () => {
     const onApprove = vi.fn().mockResolvedValue(undefined);
     render(
       <DecisionRoomView
@@ -57,7 +57,10 @@ describe("DecisionRoomView", () => {
     expect(approveBtn).toBeEnabled();
 
     fireEvent.click(approveBtn);
-    expect(onApprove).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(onApprove).toHaveBeenCalledTimes(1);
+      expect(input).toHaveValue("");
+    });
     expect(onApprove).toHaveBeenCalledWith(
       "coverage",
       "Rota validada pelo humano",

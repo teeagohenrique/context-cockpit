@@ -74,6 +74,13 @@ export interface CompilationCandidate {
   origin: string;
 }
 
+export interface BlockingReason {
+  code: string;
+  entity_type: string | null;
+  entity_id: string | null;
+  message: string;
+}
+
 export interface CompiledRouteResult {
   route: "focus" | "coverage";
   status: string;
@@ -88,6 +95,7 @@ export interface CompiledRouteResult {
   candidates: CompilationCandidate[];
   warnings: string[];
   blocking_reasons: string[];
+  blockers?: BlockingReason[];
   snapshot: Record<string, unknown>;
   markdown_render: string;
   content_hash: string;

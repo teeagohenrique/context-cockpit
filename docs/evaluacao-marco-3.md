@@ -174,4 +174,31 @@ O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparaç
 
 ---
 
+---
+
+## 9. Registro de Tarefas Reais Executadas (Dogfooding — `context-cockpit`)
+
+### Tarefa Real #1 — Tipar `BlockingReason` e eliminar warning de `act(...)` no Vitest
+
+| Campo | Valor |
+| :--- | :--- |
+| **Data** | 11 de dezembro de 2026 |
+| **Projeto** | `context-cockpit` |
+| **Etapa** | Tipar `BlockingReason` em `frontend/src/types.ts` e eliminar warnings de `act(...)` em `DecisionRoomView.test.tsx` |
+| **Pacote aprovado** | `pkg_f0289332f784` (v1) |
+| **Rota escolhida** | `focus` (`estimated_tokens = 437` vs `coverage = 438` sob `budget_limit = 1200`) |
+| **content_hash** | `sha256:174b903d42a44d9e14f59bc62870aac6d619a079019c28202a712c6a1c715f01` |
+| **Mini-ADR** | Rota de Foco suficiente: tarefa isolada em `types.ts` e `DecisionRoomView.test.tsx`. |
+| **Outcome ID** | `out_9a4f9a4e19a6` |
+| **Harness** | `antigravity-ide` |
+| **Resultado** | `success` |
+| **Testes executados** | `vitest run`: 2 passed (0 warnings de `act(...)`); `tsc && vite build`: `1.98s` |
+| **actual_tokens** | Não informado pelo harness (`null`) |
+| **measurement_source** | `not_reported_by_harness` |
+| **missing_context** | Nenhum |
+| **unnecessary_context** | Nenhum |
+| **rework_notes** | Sem retrabalho; pacote Rota de Foco (437 tokens estimados) foi suficiente na primeira tentativa. |
+
+---
+
 **Fonte:** `docs/PRODUCT_SPEC.md` seções 17 (Métricas de validação) e 18 (Marco 3 — Primeira utilização real).
