@@ -1,5 +1,9 @@
 # Cockpit de Contexto
 
+[![CI](https://github.com/teeagohenrique/context-cockpit/actions/workflows/ci.yml/badge.svg)](https://github.com/teeagohenrique/context-cockpit/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/teeagohenrique/context-cockpit/actions/workflows/codeql.yml/badge.svg)](https://github.com/teeagohenrique/context-cockpit/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/teeagohenrique/context-cockpit/badge)](https://scorecard.dev/viewer/?uri=github.com/teeagohenrique/context-cockpit)
+
 > **Estrela Guia:** Antes de gastar tokens, decidir o que a IA precisa saber e mostrar ao humano, em um mapa vivo, o caminho que ele pode escolher.
 
 Camada local-first de governança de conhecimento para desenvolvimento assistido por IA. Organiza fatos rígidos, resumos narrativos, restrições, critérios de pronto, decisões humanas (mini-ADRs), evidências e skills em SQLite, compila deterministicamente duas rotas comparáveis (**Rota de Foco** e **Rota de Cobertura**) sob o mesmo teto de orçamento e gera snapshots imutáveis em JSON e Markdown.
