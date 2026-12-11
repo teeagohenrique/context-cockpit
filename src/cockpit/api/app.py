@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -95,6 +96,8 @@ class ApproveRequest(BaseModel):
     actor: str = "human"
     target_harness: str | None = None
     optional_overrides: dict[str, SelectionDecision] = Field(default_factory=dict)
+    expected_compilation_fingerprint: str | None = None
+    idempotency_key: str | None = None
 
 
 class OutcomeCreateRequest(BaseModel):
@@ -462,7 +465,12 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         }
 
     @app.post("/api/stages/{stage_id}/approve")
-    def approve_stage(stage_id: str, body: ApproveRequest) -> dict[str, Any]:
+    def approve_stage(
+        stage_id: str,
+        body: ApproveRequest,
+        idempotency_key_header: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+    ) -> Any:
+        effective_key = idempotency_key_header or body.idempotency_key
         res = gov.approve_and_freeze_package(
             stage_id=stage_id,
             route=body.route,
@@ -471,7 +479,11 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             actor=body.actor,
             target_harness=body.target_harness,
             optional_overrides=body.optional_overrides,
+            expected_compilation_fingerprint=body.expected_compilation_fingerprint,
+            idempotency_key=effective_key,
         )
+        if res.status.value in ("conflict", "stale_source"):
+            return JSONResponse(status_code=409, content=res.model_dump())
         return res.model_dump()
 
     @app.get("/api/stages/{stage_id}/packages")

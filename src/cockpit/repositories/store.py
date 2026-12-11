@@ -500,13 +500,27 @@ class CockpitRepository:
                 )
         return package
 
+    def get_approval_idempotency(self, idempotency_key: str) -> tuple[str, str] | None:
+        """Retorna (request_fingerprint, package_id) se a chave de idempotência já existir."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT request_fingerprint, package_id FROM approval_idempotency WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+        if not row:
+            return None
+        return str(row["request_fingerprint"]), str(row["package_id"])
+
     def save_approved_package_with_decision(
         self,
         package: Package,
         items: list[PackageItem],
         decision: Decision,
+        *,
+        idempotency_key: str | None = None,
+        request_fingerprint: str | None = None,
     ) -> tuple[Package, Decision]:
-        """Persiste pacote, itens selecionados e mini-ADR atomicamente na mesma transação SQLite."""
+        """Persiste pacote, itens selecionados, mini-ADR e chave de idempotência atomicamente."""
         with self.db.transaction() as conn:
             conn.execute(
                 """
@@ -589,6 +603,16 @@ class CockpitRepository:
                     decision.package_id,
                 ),
             )
+            if idempotency_key and request_fingerprint:
+                conn.execute(
+                    """
+                    INSERT INTO approval_idempotency (
+                        idempotency_key, request_fingerprint, package_id, created_at
+                    )
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (idempotency_key, request_fingerprint, package.id, utc_now_iso()),
+                )
         return package, decision
 
     def get_package(self, package_id: str) -> Package | None:

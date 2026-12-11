@@ -788,3 +788,118 @@ def test_22_blocking_matrix_enforces_can_approve_false(
     )
     assert approved.status == expected_status
     assert approved.data is None
+
+
+def test_23_missing_local_evidence_file_marks_review_required(env) -> None:
+    repo, _, gov, tmp_path = env
+    project, stage = _seed_project_and_stage(repo)
+    missing_file = tmp_path / "deleted_contract.json"
+    missing_file.write_text('{"v": 1}', encoding="utf-8")
+    initial_hash = compute_file_sha256(str(missing_file))
+
+    item = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="Contrato apagado",
+            payload={"v": 1},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    ev = repo.create_evidence(
+        Evidence(
+            project_id=project.id,
+            source_type=EvidenceSourceType.LOCAL_FILE,
+            locator=str(missing_file),
+            content_hash=initial_hash,
+        )
+    )
+    repo.link_evidence(
+        ContextItemEvidence(
+            evidence_id=ev.id,
+            context_item_id=item.id,
+            relation_type=EvidenceRelationType.DERIVED_FROM,
+        )
+    )
+
+    # Remove o arquivo do disco
+    missing_file.unlink()
+    res = gov.verify_local_sources(project.id)
+    assert res.status == ServiceStatus.STALE_SOURCE
+    assert item.id in (res.data or [])
+
+
+def test_24_stale_compilation_fingerprint_blocks_approval(env) -> None:
+    repo, compiler, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    old_fp = compiled.compilation_fingerprint
+    assert old_fp.startswith("sha256:")
+
+    # Conhecimento muda depois da compilação revisada pelo humano
+    repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.NARRATIVE_SUMMARY,
+            title="Alteração concorrente",
+            payload={"text": "Mudou entre revisão e clique."},
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+
+    approved = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Tentativa com fingerprint antigo",
+        expected_compilation_fingerprint=old_fp,
+    )
+    assert approved.status == ServiceStatus.STALE_SOURCE
+    assert approved.data is None
+    assert repo.list_packages_for_stage(stage.id) == []
+
+
+def test_25_idempotent_approval_replay_and_conflict(env) -> None:
+    repo, compiler, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+
+    first = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Aprovação idempotente",
+        expected_compilation_fingerprint=compiled.compilation_fingerprint,
+        idempotency_key="idem-key-001",
+    )
+    assert first.status == ServiceStatus.OK
+    assert first.data is not None
+
+    # Repetição exata com a mesma chave retorna o mesmo pacote sem duplicar
+    replay = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Aprovação idempotente",
+        expected_compilation_fingerprint=compiled.compilation_fingerprint,
+        idempotency_key="idem-key-001",
+    )
+    assert replay.status == ServiceStatus.OK
+    assert replay.data is not None
+    assert replay.data.id == first.data.id
+    assert len(repo.list_packages_for_stage(stage.id)) == 1
+    assert len(repo.list_decisions(project.id)) == 1
+
+    # Mesma chave com justificativa/conteúdo diferente retorna CONFLICT
+    conflict = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Outra justificativa com mesma chave",
+        expected_compilation_fingerprint=compiled.compilation_fingerprint,
+        idempotency_key="idem-key-001",
+    )
+    assert conflict.status == ServiceStatus.CONFLICT

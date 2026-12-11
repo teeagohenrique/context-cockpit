@@ -52,17 +52,49 @@ def test_api_end_to_end_with_demo_seed(tmp_path: Path) -> None:
     assert comp["coverage"]["status"] in ("ok", "needs_review")
     assert comp["focus"]["content_hash"] != comp["coverage"]["content_hash"]
 
-    # Aprovação + snapshot imutável + registro de resultado
-    approved = client.post(
+    # Aprovação com fingerprint obsoleto retorna HTTP 409 Conflict
+    stale_resp = client.post(
         f"/api/stages/{stage_id}/approve",
         json={
             "route": "coverage",
             "budget_limit": 1200,
-            "rationale": "Cobertura inclui decisões legadas e rebaixa skills para N1.",
+            "rationale": "Tentativa com fingerprint antigo",
+            "expected_compilation_fingerprint": "sha256:stale-fingerprint",
         },
-    ).json()
+    )
+    assert stale_resp.status_code == 409
+    assert stale_resp.json()["status"] == "stale_source"
+
+    # Aprovação válida com fingerprint + Idempotency-Key
+    cov_fp = comp["coverage"]["compilation_fingerprint"]
+    approved_resp = client.post(
+        f"/api/stages/{stage_id}/approve",
+        headers={"Idempotency-Key": "api-idem-1"},
+        json={
+            "route": "coverage",
+            "budget_limit": 1200,
+            "rationale": "Cobertura inclui decisões legadas e rebaixa skills para N1.",
+            "expected_compilation_fingerprint": cov_fp,
+        },
+    )
+    assert approved_resp.status_code == 200
+    approved = approved_resp.json()
     assert approved["status"] == "ok"
     pkg_id = approved["data"]["id"]
+
+    # Replay idempotente retorna o mesmo pacote sem duplicar
+    replay_resp = client.post(
+        f"/api/stages/{stage_id}/approve",
+        headers={"Idempotency-Key": "api-idem-1"},
+        json={
+            "route": "coverage",
+            "budget_limit": 1200,
+            "rationale": "Cobertura inclui decisões legadas e rebaixa skills para N1.",
+            "expected_compilation_fingerprint": cov_fp,
+        },
+    )
+    assert replay_resp.status_code == 200
+    assert replay_resp.json()["data"]["id"] == pkg_id
 
     pkg_detail = client.get(f"/api/packages/{pkg_id}").json()
     assert pkg_detail["content_hash"].startswith("sha256:")

@@ -2,7 +2,7 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -212,3 +212,10 @@ CREATE TABLE IF NOT EXISTS outcomes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_outcomes_package ON outcomes(package_id);
+
+CREATE TABLE IF NOT EXISTS approval_idempotency (
+    idempotency_key TEXT PRIMARY KEY,
+    request_fingerprint TEXT NOT NULL,
+    package_id TEXT NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL
+);

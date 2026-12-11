@@ -23,7 +23,7 @@ from cockpit.domain.models import (
     ServiceResult,
     utc_now_iso,
 )
-from cockpit.domain.security import compute_file_sha256, detect_secrets
+from cockpit.domain.security import compute_content_hash, compute_file_sha256, detect_secrets
 from cockpit.export.renderer import build_canonical_snapshot, render_package_markdown
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.compiler import ContextCompiler
@@ -74,10 +74,8 @@ class GovernanceService:
             if ev.source_type != EvidenceSourceType.LOCAL_FILE or not ev.content_hash:
                 continue
             path = Path(ev.locator)
-            if not path.exists():
-                continue
-            current_hash = compute_file_sha256(str(path))
-            if current_hash != ev.content_hash:
+            source_changed = (not path.exists()) or (compute_file_sha256(str(path)) != ev.content_hash)
+            if source_changed:
                 links = self.repo.list_evidence_links_for_evidence(ev.id)
                 for link in links:
                     if link.context_item_id:
@@ -108,13 +106,60 @@ class GovernanceService:
         actor: str = "human",
         target_harness: str | None = None,
         optional_overrides: dict[str, SelectionDecision] | None = None,
+        expected_compilation_fingerprint: str | None = None,
+        idempotency_key: str | None = None,
     ) -> ServiceResult[Package]:
-        """Compila, valida guardrails e congela um snapshot imutável aprovado com mini-ADR."""
+        """Revalida fontes, confere fingerprint/idempotência e congela snapshot + mini-ADR atomicamente."""
         if not rationale.strip():
             return ServiceResult(
                 status=ServiceStatus.INVALID_INPUT,
                 message="Justificativa curta (rationale) é obrigatória para aprovação.",
             )
+
+        request_fingerprint = compute_content_hash(
+            {
+                "stage_id": stage_id,
+                "route": route.value,
+                "budget_limit": budget_limit,
+                "rationale": rationale.strip(),
+                "actor": actor,
+                "target_harness": target_harness,
+                "optional_overrides": {
+                    k: v.value for k, v in sorted((optional_overrides or {}).items())
+                },
+                "expected_compilation_fingerprint": expected_compilation_fingerprint,
+            }
+        )
+
+        # Verificação de idempotência antes de criar novo pacote
+        if idempotency_key:
+            existing = self.repo.get_approval_idempotency(idempotency_key)
+            if existing is not None:
+                prev_fp, prev_pkg_id = existing
+                if prev_fp == request_fingerprint:
+                    prev_pkg = self.repo.get_package(prev_pkg_id)
+                    if prev_pkg:
+                        return ServiceResult(
+                            status=ServiceStatus.OK,
+                            message=f"Aprovação idempotente: retornando pacote existente v{prev_pkg.version}.",
+                            data=prev_pkg,
+                            details={"idempotent_replay": True},
+                        )
+                return ServiceResult(
+                    status=ServiceStatus.CONFLICT,
+                    message="Idempotency-Key já utilizada com conteúdo diferente.",
+                    details={"idempotency_key": idempotency_key},
+                )
+
+        stage = self.repo.get_stage(stage_id)
+        if not stage:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Etapa não encontrada: {stage_id}",
+            )
+
+        # Revalida fontes locais imediatamente antes da recompilação final
+        self.verify_local_sources(stage.project_id)
 
         compiled = self.compiler.compile_route(
             stage_id,
@@ -123,21 +168,37 @@ class GovernanceService:
             target_harness=target_harness,
             optional_overrides=optional_overrides,
         )
+
+        if (
+            expected_compilation_fingerprint is not None
+            and compiled.compilation_fingerprint != expected_compilation_fingerprint
+        ):
+            return ServiceResult(
+                status=ServiceStatus.STALE_SOURCE,
+                message="As entradas ou fontes mudaram desde a compilação revisada. Recompile e revise antes de aprovar.",
+                details={
+                    "expected_compilation_fingerprint": expected_compilation_fingerprint,
+                    "current_compilation_fingerprint": compiled.compilation_fingerprint,
+                },
+            )
+
         if not compiled.can_approve or compiled.status in (
             ServiceStatus.NOT_FOUND,
             ServiceStatus.OVER_BUDGET,
             ServiceStatus.CONFLICT,
             ServiceStatus.STALE_SOURCE,
             ServiceStatus.INVALID_INPUT,
+            ServiceStatus.APPROVAL_REQUIRED,
         ):
             return ServiceResult(
                 status=compiled.status if compiled.status != ServiceStatus.OK else ServiceStatus.CONFLICT,
                 message="Aprovação bloqueada pelos guardrails determinísticos.",
-                details={"blocking_reasons": compiled.blocking_reasons, "can_approve": compiled.can_approve},
+                details={
+                    "blocking_reasons": compiled.blocking_reasons,
+                    "can_approve": compiled.can_approve,
+                },
             )
 
-        stage = self.repo.get_stage(stage_id)
-        assert stage is not None
         project = self.repo.get_project(stage.project_id)
         assert project is not None
 
@@ -240,7 +301,13 @@ class GovernanceService:
             lifecycle_state=LifecycleState.APPROVED,
             package_id=package.id,
         )
-        saved_pkg, _ = self.repo.save_approved_package_with_decision(package, pkg_items, mini_adr)
+        saved_pkg, _ = self.repo.save_approved_package_with_decision(
+            package,
+            pkg_items,
+            mini_adr,
+            idempotency_key=idempotency_key,
+            request_fingerprint=request_fingerprint,
+        )
 
         return ServiceResult(
             status=ServiceStatus.OK,

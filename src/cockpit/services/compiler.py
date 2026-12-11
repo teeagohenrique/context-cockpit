@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import Literal
 
+from cockpit import COMPILER_VERSION, SCHEMA_VERSION
 from cockpit.domain.enums import (
     BlockingCode,
     ContextItemType,
@@ -29,7 +30,7 @@ from cockpit.domain.models import (
     Skill,
     Stage,
 )
-from cockpit.domain.security import detect_secrets
+from cockpit.domain.security import compute_content_hash, detect_secrets
 from cockpit.export.renderer import (
     CharDiv4Estimator,
     TokenEstimator,
@@ -141,7 +142,64 @@ class ContextCompiler:
         all_items = self.repo.list_context_items(project.id)
         all_decisions = self.repo.list_decisions(project.id)
         all_relations = self.repo.list_relations(project.id)
+        all_evidence = self.repo.list_evidence(project.id)
         enabled_skills = self.repo.list_enabled_skills_for_project(project.id)
+
+        compilation_fingerprint = compute_content_hash(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "compiler_version": COMPILER_VERSION,
+                "estimator": self.estimator.name,
+                "route": route.value,
+                "budget_limit": budget_limit,
+                "target_harness": target_harness,
+                "overrides": {k: v.value for k, v in sorted(overrides.items())},
+                "stage": {
+                    "id": stage.id,
+                    "title": stage.title,
+                    "objective": stage.objective,
+                    "scope": stage.scope,
+                    "done_criteria": stage.done_criteria,
+                    "status": stage.status.value,
+                },
+                "items": [
+                    {
+                        "id": i.id,
+                        "stage_id": i.stage_id,
+                        "type": i.item_type.value,
+                        "state": i.lifecycle_state.value,
+                        "verif": i.verification_state.value,
+                        "mandatory": i.mandatory,
+                        "version": i.version,
+                        "hash": i.content_hash,
+                    }
+                    for i in all_items
+                ],
+                "decisions": [
+                    {
+                        "id": d.id,
+                        "stage_id": d.stage_id,
+                        "statement": d.statement,
+                        "rationale": d.rationale,
+                        "state": d.lifecycle_state.value,
+                        "mandatory": d.mandatory,
+                    }
+                    for d in all_decisions
+                ],
+                "relations": [
+                    (r.from_entity_type, r.from_entity_id, r.to_entity_type, r.to_entity_id, r.relation_type.value)
+                    for r in all_relations
+                ],
+                "evidence": [
+                    (e.id, e.source_type.value, e.locator, e.content_hash)
+                    for e in all_evidence
+                ],
+                "skills": [
+                    (s.id, s.review_state.value, s.content_hash)
+                    for s in enabled_skills
+                ],
+            }
+        )
 
         candidates: list[CompilationCandidate] = []
         warnings: list[str] = []
@@ -617,6 +675,7 @@ class ContextCompiler:
             snapshot=snapshot,
             markdown_render=markdown_render,
             content_hash=content_hash,
+            compilation_fingerprint=compilation_fingerprint,
         )
 
     def _select_optional_entries(

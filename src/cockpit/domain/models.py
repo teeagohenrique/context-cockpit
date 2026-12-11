@@ -323,6 +323,7 @@ class CompiledRouteResult(BaseModel):
     snapshot: dict[str, Any] = Field(default_factory=dict)
     markdown_render: str = ""
     content_hash: str = ""
+    compilation_fingerprint: str = ""
 
 
 class PackageDiff(BaseModel):
