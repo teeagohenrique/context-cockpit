@@ -4,6 +4,7 @@ import type {
   PackageDiff,
   PackageRecord,
   Project,
+  ProjectMetrics,
   ProjectSkillRecord,
   Stage,
   StageGraphResponse,
@@ -25,7 +26,36 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   listProjects: () => request<Project[]>("/projects"),
+  createProject: (body: { name: string; north_star: string; description?: string }) =>
+    request<Project>("/projects", { method: "POST", body: JSON.stringify(body) }),
   listStages: (projectId: string) => request<Stage[]>(`/projects/${projectId}/stages`),
+  createStage: (
+    projectId: string,
+    body: { title: string; objective: string; scope: string[]; done_criteria: string[] }
+  ) => request<Stage>(`/projects/${projectId}/stages`, { method: "POST", body: JSON.stringify(body) }),
+  createItem: (
+    projectId: string,
+    body: {
+      stage_id: string | null;
+      item_type: "hard_fact" | "narrative_summary" | "constraint" | "acceptance_criterion";
+      title: string;
+      payload: Record<string, unknown>;
+      scope: string[];
+      mandatory: boolean;
+    }
+  ) =>
+    request<{ status: string; message: string; data: { id: string } | null }>(
+      `/projects/${projectId}/items`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  createDecision: (
+    projectId: string,
+    body: { stage_id: string | null; statement: string; rationale: string; scope: string[] }
+  ) => request(`/projects/${projectId}/decisions`, { method: "POST", body: JSON.stringify(body) }),
+  getProjectMetrics: (projectId: string) =>
+    request<{ status: string; message: string; data: ProjectMetrics | null }>(
+      `/projects/${projectId}/metrics`
+    ),
   listProjectSkills: (projectId: string) =>
     request<ProjectSkillRecord[]>(`/projects/${projectId}/skills`),
   toggleProjectSkill: (projectId: string, skillId: string, enabled: boolean) =>

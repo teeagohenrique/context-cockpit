@@ -145,3 +145,26 @@ export interface ProjectSkillRecord {
   review_state: string;
   enabled: boolean;
 }
+
+export interface ProjectMetrics {
+  efficiency: {
+    packages_approved: number;
+    avg_package_estimated_tokens: number;
+    measured_outcomes_count: number;
+    avg_harness_actual_tokens: number | null;
+    total_human_overrides: number;
+  };
+  sufficiency: {
+    outcomes_recorded: number;
+    success_count: number;
+    partial_count: number;
+    missing_context_reports: number;
+    unnecessary_context_reports: number;
+  };
+  governance: {
+    total_context_items: number;
+    review_required_items: number;
+    total_decisions: number;
+    total_evidence: number;
+  };
+}

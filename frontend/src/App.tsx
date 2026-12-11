@@ -7,6 +7,7 @@ import type {
   PackageDiff,
   PackageRecord,
   Project,
+  ProjectMetrics,
   ProjectSkillRecord,
   Stage,
   StageGraphResponse,
@@ -22,9 +23,11 @@ type TabId = "overview" | "graph" | "decision" | "package" | "outcomes";
 export default function App() {
   const [tab, setTab] = useState<TabId>("graph");
   const [projects, setProjects] = useState<Project[]>([]);
+  const [stages, setStages] = useState<Stage[]>([]);
   const [project, setProject] = useState<Project | null>(null);
   const [stage, setStage] = useState<Stage | null>(null);
   const [skills, setSkills] = useState<ProjectSkillRecord[]>([]);
+  const [metrics, setMetrics] = useState<ProjectMetrics | null>(null);
   const [graph, setGraph] = useState<StageGraphResponse | null>(null);
   const [route, setRoute] = useState<"focus" | "coverage">("focus");
   const [budgetLimit, setBudgetLimit] = useState(1200);
@@ -41,19 +44,27 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
 
   const loadStageData = useCallback(
-    async (prj: Project, stg: Stage, limit: number, activeRoute: "focus" | "coverage", ov: Record<string, "included" | "excluded">) => {
+    async (
+      prj: Project,
+      stg: Stage,
+      limit: number,
+      activeRoute: "focus" | "coverage",
+      ov: Record<string, "included" | "excluded">
+    ) => {
       try {
         setError(null);
-        const [g, comp, skls, pkgs] = await Promise.all([
+        const [g, comp, skls, pkgs, met] = await Promise.all([
           api.getStageGraph(stg.id, limit, activeRoute),
           api.compileStage(stg.id, limit, ov),
           api.listProjectSkills(prj.id),
           api.listPackages(stg.id),
+          api.getProjectMetrics(prj.id),
         ]);
         setGraph(g);
         setCompiled(comp);
         setSkills(skls);
         setPackages(pkgs);
+        setMetrics(met.data);
         if (pkgs.length > 0) {
           const latest = pkgs[pkgs.length - 1];
           setActivePackage(latest);
@@ -65,6 +76,10 @@ export default function App() {
           } else {
             setDiff(null);
           }
+        } else {
+          setActivePackage(null);
+          setOutcomes([]);
+          setDiff(null);
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : "Erro ao carregar dados do Cockpit.");
@@ -73,25 +88,42 @@ export default function App() {
     []
   );
 
+  const selectProjectById = useCallback(
+    async (projectId: string, allProjects?: Project[]) => {
+      const list = allProjects ?? projects;
+      const prj = list.find((p) => p.id === projectId) ?? null;
+      setProject(prj);
+      setOverrides({});
+      if (!prj) return;
+      const stgs = await api.listStages(prj.id);
+      setStages(stgs);
+      if (stgs.length > 0) {
+        setStage(stgs[0]);
+        await loadStageData(prj, stgs[0], budgetLimit, route, {});
+      } else {
+        setStage(null);
+        setGraph(null);
+        setCompiled(null);
+        setPackages([]);
+      }
+    },
+    [projects, budgetLimit, route, loadStageData]
+  );
+
   useEffect(() => {
     (async () => {
       try {
         const list = await api.listProjects();
         setProjects(list);
         if (list.length > 0) {
-          const prj = list[0];
-          setProject(prj);
-          const stages = await api.listStages(prj.id);
-          if (stages.length > 0) {
-            setStage(stages[0]);
-            await loadStageData(prj, stages[0], 1200, "focus", {});
-          }
+          await selectProjectById(list[0].id, list);
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : "Não foi possível conectar à API local.");
       }
     })();
-  }, [loadStageData]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (project && stage) {
@@ -132,9 +164,9 @@ export default function App() {
           <span className="text-sm font-semibold tracking-tight text-slate-100">
             Cockpit de Contexto
           </span>
-          {projects.length > 0 && (
+          {project && (
             <span className="hidden rounded-md border border-borderSubtle bg-canvas px-2.5 py-1 text-xs text-slate-300 md:inline">
-              {project?.name}
+              {project.name}
             </span>
           )}
         </div>
@@ -178,11 +210,55 @@ export default function App() {
 
       {tab === "overview" && (
         <ProjectOverview
+          projects={projects}
+          stages={stages}
           project={project}
           stage={stage}
           graph={graph}
           skills={skills}
           verifyMessage={verifyMessage}
+          onSelectProject={async (id) => selectProjectById(id)}
+          onSelectStage={async (id) => {
+            const stg = stages.find((s) => s.id === id) ?? null;
+            setStage(stg);
+            if (project && stg) await loadStageData(project, stg, budgetLimit, route, {});
+          }}
+          onCreateProject={async (name, northStar) => {
+            const created = await api.createProject({ name, north_star: northStar });
+            const list = [...projects, created];
+            setProjects(list);
+            await selectProjectById(created.id, list);
+          }}
+          onCreateStage={async (title, objective, scope, doneCriteria) => {
+            if (!project) return;
+            const created = await api.createStage(project.id, {
+              title,
+              objective,
+              scope,
+              done_criteria: doneCriteria,
+            });
+            const list = [...stages, created];
+            setStages(list);
+            setStage(created);
+            await loadStageData(project, created, budgetLimit, route, {});
+          }}
+          onCreateItem={async (body) => {
+            if (!project || !stage) return "Selecione um projeto e uma etapa.";
+            const res = await api.createItem(project.id, { ...body, stage_id: stage.id });
+            if (res.status !== "ok") return res.message;
+            await loadStageData(project, stage, budgetLimit, route, overrides);
+            return null;
+          }}
+          onCreateDecision={async (statement, rationale) => {
+            if (!project || !stage) return;
+            await api.createDecision(project.id, {
+              stage_id: stage.id,
+              statement,
+              rationale,
+              scope: stage.scope,
+            });
+            await loadStageData(project, stage, budgetLimit, route, overrides);
+          }}
           onToggleSkill={async (skillId, enabled) => {
             if (!project || !stage) return;
             await api.toggleProjectSkill(project.id, skillId, enabled);
@@ -240,10 +316,11 @@ export default function App() {
         <OutcomesView
           activePackage={activePackage}
           outcomes={outcomes}
+          metrics={metrics}
           onRecordOutcome={async (body) => {
-            if (!activePackage) return;
+            if (!activePackage || !project || !stage) return;
             await api.createOutcome(activePackage.id, body);
-            setOutcomes(await api.listOutcomes(activePackage.id));
+            await loadStageData(project, stage, budgetLimit, route, overrides);
           }}
         />
       )}

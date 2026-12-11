@@ -1,9 +1,10 @@
 import { useState } from "react";
-import type { OutcomeRecord, PackageRecord } from "../types";
+import type { OutcomeRecord, PackageRecord, ProjectMetrics } from "../types";
 
 interface Props {
   activePackage: PackageRecord | null;
   outcomes: OutcomeRecord[];
+  metrics: ProjectMetrics | null;
   onRecordOutcome: (body: {
     harness: string;
     result: "success" | "partial" | "failed" | "aborted";
@@ -16,7 +17,7 @@ interface Props {
   }) => Promise<void>;
 }
 
-export function OutcomesView({ activePackage, outcomes, onRecordOutcome }: Props) {
+export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome }: Props) {
   const [harness, setHarness] = useState("claude-code");
   const [result, setResult] = useState<"success" | "partial" | "failed" | "aborted">("success");
   const [testsSummary, setTestsSummary] = useState("");
@@ -55,6 +56,50 @@ export function OutcomesView({ activePackage, outcomes, onRecordOutcome }: Props
 
   return (
     <div className="mx-auto max-w-5xl space-y-6 p-6">
+      {metrics && (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          <div className="rounded-xl border border-borderSubtle bg-panel p-4 text-xs">
+            <p className="font-semibold uppercase tracking-wider text-cyan-400">Eficiência</p>
+            <p className="mt-2 text-slate-300">
+              Pacotes aprovados: <strong>{metrics.efficiency.packages_approved}</strong>
+            </p>
+            <p className="text-slate-300">
+              Média estimada (Cockpit): <strong>{metrics.efficiency.avg_package_estimated_tokens} tok</strong>
+            </p>
+            <p className="text-slate-300">
+              Média real (Harness):{" "}
+              <strong>{metrics.efficiency.avg_harness_actual_tokens ?? "sem medição"}</strong>
+            </p>
+          </div>
+          <div className="rounded-xl border border-borderSubtle bg-panel p-4 text-xs">
+            <p className="font-semibold uppercase tracking-wider text-emerald-400">Suficiência</p>
+            <p className="mt-2 text-slate-300">
+              Resultados registrados: <strong>{metrics.sufficiency.outcomes_recorded}</strong>
+            </p>
+            <p className="text-slate-300">
+              Sucesso / Parcial: <strong>{metrics.sufficiency.success_count}</strong> /{" "}
+              <strong>{metrics.sufficiency.partial_count}</strong>
+            </p>
+            <p className="text-slate-300">
+              Relatos de falta de contexto: <strong>{metrics.sufficiency.missing_context_reports}</strong>
+            </p>
+          </div>
+          <div className="rounded-xl border border-borderSubtle bg-panel p-4 text-xs">
+            <p className="font-semibold uppercase tracking-wider text-violet-400">Governança</p>
+            <p className="mt-2 text-slate-300">
+              Itens de contexto: <strong>{metrics.governance.total_context_items}</strong> (em revisão:{" "}
+              <strong>{metrics.governance.review_required_items}</strong>)
+            </p>
+            <p className="text-slate-300">
+              Decisões (mini-ADRs): <strong>{metrics.governance.total_decisions}</strong>
+            </p>
+            <p className="text-slate-300">
+              Evidências: <strong>{metrics.governance.total_evidence}</strong>
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="rounded-xl border border-borderSubtle bg-panel p-5">
         <h2 className="text-lg font-semibold text-slate-100">
           Registrar Resultado — Pacote v{activePackage.version} ({activePackage.route})

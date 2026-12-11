@@ -1,0 +1,177 @@
+# Relatório de Avaliação — Marco 3
+
+**Repositório:** `teeagohenrique/context-cockpit`  
+**Branch:** `main`  
+**Data:** 11 de dezembro de 2026  
+**Status:** Plano de execução (preencher conforme as tarefas forem realizadas)
+
+---
+
+## 1. Objetivo
+
+Validar o Cockpit de Contexto em tarefas reais de desenvolvimento, comparando o uso do pacote de contexto contra o baseline habitual (sem Cockpit). O Marco 3 consiste em:
+
+1. Executar o cenário demonstrável **User Management API** (seed já existente).
+2. Realizar **10 a 15 tarefas representativas** com um harness de IA real (Claude Code, Codex, Cursor, etc.).
+3. Registrar o resultado de cada tarefa na tela **Resultado** do Cockpit.
+4. Produzir este relatório de avaliação com as métricas de **Eficiência**, **Suficiência** e **Governança**.
+
+---
+
+## 2. Cenário base
+
+| Item | Valor |
+|------|-------|
+| Projeto | `User Management API` |
+| Estrela Norte | Construir uma API de gerenciamento de usuários estável, segura e sustentável. |
+| Etapa | Corrigir a validação de recuperação de senha sem modificar o contrato público da API. |
+| Escopo | `auth`, `password-recovery` |
+| Banco | `data/cockpit.db` (seed populado: 1 projeto, 1 etapa, 9 context_items, 3 decisions, 5 skills, 2 evidence) |
+
+**Seed:** `python examples/user-management-api/seed.py`
+
+---
+
+## 3. Plano de execução (10 a 15 tarefas)
+
+Cada tarefa deve ser representativa do trabalho real de desenvolvimento no cenário. Exemplos possíveis:
+
+| # | Tarefa exemplo | Harness | Rota usada | Status |
+|---|----------------|---------|------------|--------|
+| 1 | Corrigir comparação UTC vs horário local em tokens de reset | claude-code | Foco | [pendente] |
+| 2 | Implementar rate limiting global de autenticação | claude-code | Cobertura | [pendente] |
+| 3 | Ajustar política de força de senha (min 12 chars) | codex | Foco | [pendente] |
+| 4 | Mapear erros legado ERR_PWD_01 para HTTP 400 | cursor | Cobertura | [pendente] |
+| 5 | Adicionar teste de token expirado retornando 400 | claude-code | Foco | [pendente] |
+| 6 | Verificar não vazamento de existência de e-mail | claude-code | Cobertura | [pendente] |
+| 7 | Revisar contrato público POST /v1/auth/password-reset | codex | Foco | [pendente] |
+| 8 | Implementar log estruturado sem token/e-mail em claro | cursor | Cobertura | [pendente] |
+| 9 | Atualizar documentação OpenAPI v1 | claude-code | Foco | [pendente] |
+| 10 | Testar compatibilidade retroativa mobile v1 | codex | Cobertura | [pendente] |
+| 11 | Revisar dependência de expiração de token | cursor | Foco | [pendente] |
+| 12 | Adicionar teste de single_use do token de reset | claude-code | Cobertura | [pendente] |
+| 13 | Auditar headers de segurança na rota de reset | codex | Foco | [pendente] |
+| 14 | Validar TTL de 15 minutos em ambiente Windows | cursor | Cobertura | [pendente] |
+| 15 | Regressão: testes de integração de recuperação de senha | claude-code | Foco | [pendente] |
+
+> Preencher conforme as tarefas forem realizadas. O importante é manter o mesmo repositório/cenário para todas, permitindo comparação com baseline.
+
+---
+
+## 4. Modelo de registro por tarefa
+
+Para cada tarefa, registrar na tela **Resultado** do Cockpit (endpoint `POST /api/packages/{package_id}/outcomes`):
+
+| Campo | Descrição | Exemplo |
+|-------|-----------|---------|
+| `package_id` | ID do pacote aprovado usado na tarefa | `pkg_xxxx` |
+| `harness` | Nome do harness usado | `claude-code` |
+| `result` | `success` \| `partial` \| `failed` \| `aborted` | `success` |
+| `tests_summary` | Resumo dos testes executados | `18 passed` |
+| `actual_tokens` | Consumo real informado pelo harness | `5100` |
+| `measurement_source` | Fonte da medição | `claude_code_status` |
+| `missing_context` | Informação ausente que precisou recuperar depois | `contrato OpenAPI desatualizado` |
+| `unnecessary_context` | Conteúdo enviado que se mostrou desnecessário | `skill frontend-design` |
+| `rework_notes` | Notas de retrabalho ou aprendizado | `precisou ajustar fuso horário` |
+
+---
+
+## 5. Métricas de validação
+
+Conforme Seção 17 do `PRODUCT_SPEC.md`.
+
+### 5.1 Eficiência
+
+| Métrica | Como coletar | Valor alvo | Real |
+|---------|--------------|------------|------|
+| Tokens estimados do pacote | `estimated_tokens` do pacote aprovado | [preencher] | [preencher] |
+| Tokens reais informados | `actual_tokens` do outcome | [preencher] | [preencher] |
+| Tempo humano de preparação | Medido pelo desenvolvedor (min) | [preencher] | [preencher] |
+| Número de ajustes manuais | Overrides aplicados na Sala de Decisão | [preencher] | [preencher] |
+
+### 5.2 Suficiência
+
+| Métrica | Como coletar | Valor alvo | Real |
+|---------|--------------|------------|------|
+| Tarefa concluída | `result == success` ou `partial` | 100% | [preencher] |
+| Critérios de pronto cumpridos | Verificar `done_criteria` da etapa | Sim/Não por tarefa | [preencher] |
+| Testes aprovados | `tests_summary` do outcome | [preencher] | [preencher] |
+| Informação ausente recuperada depois | Campo `missing_context` não vazio | [preencher] | [preencher] |
+| Retrabalho por contexto insuficiente | Campo `rework_notes` menciona contexto | [preencher] | [preencher] |
+| Conteúdo desnecessário | Campo `unnecessary_context` não vazio | [preencher] | [preencher] |
+
+### 5.3 Governança
+
+| Métrica | Como coletar | Valor alvo | Real |
+|---------|--------------|------------|------|
+| Itens com origem conhecida | Evidências vinculadas (source_type != manual_note) | [preencher]% | [preencher]% |
+| Itens em revisão | `lifecycle_state == review_required` | [preencher] | [preencher] |
+| Conflitos detectados | `contradicts` em context_relations | [preencher] | [preencher] |
+| Conflitos resolvidos | Conflitos com resolução documentada | [preencher] | [preencher] |
+| Decisões ligadas a evidências | `context_item_evidence` com `decision_id` | [preencher] | [preencher] |
+| Pacotes reproduzidos | Mesmo `content_hash` em recompilação idêntica | Sim/Não | [preencher] |
+| Overrides humanos | `overrides` não vazio no package | [preencher] | [preencher] |
+
+---
+
+## 6. Critérios de aceitação (Marco 3 considerado concluído)
+
+- [ ] O cenário `User Management API` está populado via `seed.py`.
+- [ ] Pelo menos 10 tarefas reais foram executadas com harness.
+- [ ] Cada tarefa tem um `Outcome` registrado (separando `estimated_tokens` de `actual_tokens`).
+- [ ] Todas as 5 telas do MVP foram utilizadas (Visão, Mapa Vivo, Sala de Decisão, Pacote Aprovado, Resultado).
+- [ ] Pelo menos um pacote foi aprovado via Sala de Decisão com mini-ADR (justificativa preenchida).
+- [ ] Pelo menos um diff foi gerado entre duas versões de pacote na mesma etapa.
+- [ ] Este relatório de avaliação está preenchido com dados reais.
+- [ ] Comparação com baseline habitual foi documentada (se o Cockpit reduziu, manteve ou aumentou o esforço).
+
+---
+
+## 7. Relatório executivo (template)
+
+Preencher após conclusão das tarefas.
+
+### Resumo
+Foram executadas **N** tarefas no cenário User Management API usando o Cockpit de Contexto.
+
+### Eficiência
+- Tokens estimados médios por pacote: X
+- Tokens reais médios informados pelo harness: Y
+- Diferença (estimado vs real): Z%
+- Tempo médio de preparação por tarefa: W minutos
+- Ajustes manuais médios por tarefa: V
+
+### Suficiência
+- Taxa de conclusão das tarefas: A%
+- Critérios de pronto cumpridos: B de C tarefas
+- Informação ausente recuperada depois: D tarefas
+- Conteúdo desnecessário identificado: E tarefas
+- Retrabalho atribuído a contexto insuficiente: F tarefas
+
+### Governança
+- Proporção de itens com origem conhecida: G%
+- Conflitos detectados/resolvidos: H/I
+- Decisões ligadas a evidências: J de K
+- Pacotes reproduzidos com mesmo hash: L de M
+- Overrides humanos aplicados: N
+
+### Conclusão
+O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparação com o baseline habitual. [Justificativa qualitativa].
+
+---
+
+## 8. Checklist de conclusão
+
+- [ ] `pip install -e ".[api,dev]"` executado com sucesso
+- `python examples/user-management-api/seed.py` populou o banco (1 projeto, 1 etapa, 9 itens, 3 decisões, 5 skills, 2 evidências)
+- [ ] Frontend buildado (`cd frontend && npm ci && npm run build`)
+- [ ] API rodando em `http://127.0.0.1:8000`
+- [ ] Pelo menos 10 Outcomes registrados
+- [ ] Pelo menos 1 Package aprovado com mini-ADR
+- [ ] Pelo menos 1 Diff gerado entre versões de pacote
+- [ ] Métricas de Eficiência, Suficiência e Governança preenchidas
+- [ ] Relatório executivo preenchido
+
+---
+
+**Fonte:** `docs/PRODUCT_SPEC.md` seções 17 (Métricas de validação) e 18 (Marco 3 — Primeira utilização real).
