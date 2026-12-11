@@ -52,14 +52,12 @@ export function ContextGraphView({
   const [enabledTypes, setEnabledTypes] = useState<Record<string, boolean>>(() =>
     Object.fromEntries(Object.keys(NODE_META).map((k) => [k, true]))
   );
-  const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!graph || !selectedNode) return;
-    const updated = graph.nodes.find((n) => n.id === selectedNode.id) ?? null;
-    setSelectedNode(updated);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [graph]);
+  const selectedNode = useMemo<GraphNode | null>(() => {
+    if (!graph || !selectedNodeId) return null;
+    return graph.nodes.find((n) => n.id === selectedNodeId) ?? null;
+  }, [graph, selectedNodeId]);
 
   const filteredData = useMemo(() => {
     if (!graph) return { nodes: [], edges: [] };
@@ -189,10 +187,10 @@ export function ContextGraphView({
 
     cy.on("tap", "node", (evt) => {
       const raw = evt.target.data("raw") as GraphNode;
-      setSelectedNode(raw);
+      setSelectedNodeId(raw.id);
     });
     cy.on("tap", (evt) => {
-      if (evt.target === cy) setSelectedNode(null);
+      if (evt.target === cy) setSelectedNodeId(null);
     });
 
     cyRef.current = cy;

@@ -142,22 +142,27 @@ export default function App() {
     idempotencyKey: string
   ): Promise<boolean> => {
     if (!project || !stage) return false;
-    const res = await api.approveStage(
-      stage.id,
-      chosenRoute,
-      budgetLimit,
-      rationale,
-      overrides,
-      expectedCompilationFingerprint,
-      idempotencyKey
-    );
-    if (res.status !== "ok") {
-      setError(`${res.message} ${JSON.stringify(res.details ?? {})}`);
+    try {
+      const res = await api.approveStage(
+        stage.id,
+        chosenRoute,
+        budgetLimit,
+        rationale,
+        overrides,
+        expectedCompilationFingerprint,
+        idempotencyKey
+      );
+      if (res.status !== "ok") {
+        setError(`${res.message} ${JSON.stringify(res.details ?? {})}`);
+        return false;
+      }
+      await loadStageData(project, stage, budgetLimit, chosenRoute, overrides);
+      setTab("package");
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erro inesperado ao aprovar pacote.");
       return false;
     }
-    await loadStageData(project, stage, budgetLimit, chosenRoute, overrides);
-    setTab("package");
-    return true;
   };
 
   const navItems: Array<{ id: TabId; label: string; icon: typeof Compass }> = [
@@ -333,9 +338,19 @@ export default function App() {
           outcomes={outcomes}
           metrics={metrics}
           onRecordOutcome={async (body) => {
-            if (!activePackage || !project || !stage) return;
-            await api.createOutcome(activePackage.id, body);
-            await loadStageData(project, stage, budgetLimit, route, overrides);
+            if (!activePackage || !project || !stage) return false;
+            try {
+              const res = await api.createOutcome(activePackage.id, body);
+              if (res.status !== "ok") {
+                setError(res.message);
+                return false;
+              }
+              await loadStageData(project, stage, budgetLimit, route, overrides);
+              return true;
+            } catch (err) {
+              setError(err instanceof Error ? err.message : "Erro ao registrar resultado.");
+              return false;
+            }
           }}
         />
       )}

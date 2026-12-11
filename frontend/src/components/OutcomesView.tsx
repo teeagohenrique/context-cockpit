@@ -14,7 +14,7 @@ interface Props {
     missing_context: string;
     unnecessary_context: string;
     rework_notes: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
 }
 
 export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome }: Props) {
@@ -37,21 +37,27 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onRecordOutcome({
-      harness,
-      result,
-      tests_summary: testsSummary,
-      actual_tokens: actualTokens ? Number(actualTokens) : null,
-      measurement_source: source || null,
-      missing_context: missing,
-      unnecessary_context: unnecessary,
-      rework_notes: rework,
-    });
-    setTestsSummary("");
-    setActualTokens("");
-    setMissing("");
-    setUnnecessary("");
-    setRework("");
+    try {
+      const ok = await onRecordOutcome({
+        harness,
+        result,
+        tests_summary: testsSummary,
+        actual_tokens: actualTokens ? Number(actualTokens) : null,
+        measurement_source: source || null,
+        missing_context: missing,
+        unnecessary_context: unnecessary,
+        rework_notes: rework,
+      });
+      if (ok) {
+        setTestsSummary("");
+        setActualTokens("");
+        setMissing("");
+        setUnnecessary("");
+        setRework("");
+      }
+    } catch {
+      // Erro sinalizado pelo chamador; preserva campos preenchidos
+    }
   };
 
   return (

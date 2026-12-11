@@ -53,6 +53,8 @@ export function DecisionRoomView({
       if (ok) {
         setRationale("");
       }
+    } catch {
+      // Erro já sinalizado pelo chamador; preserva a justificativa sem unhandled rejection
     } finally {
       setSubmitting(false);
     }
