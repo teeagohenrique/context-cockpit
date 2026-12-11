@@ -298,6 +298,7 @@ class CompiledRouteResult(BaseModel):
 
     route: RouteType
     status: ServiceStatus
+    can_approve: bool = False
     budget_limit: int
     fixed_tokens: int
     required_tokens: int

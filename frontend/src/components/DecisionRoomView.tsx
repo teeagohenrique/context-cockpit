@@ -25,8 +25,11 @@ export function DecisionRoomView({
   const [rationale, setRationale] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
+  const activeRouteData = selectedRoute === "focus" ? focus : coverage;
+  const canApproveActive = Boolean(activeRouteData?.can_approve);
+
   const handleApprove = async () => {
-    if (!rationale.trim()) return;
+    if (!rationale.trim() || !canApproveActive) return;
     setSubmitting(true);
     try {
       await onApprove(selectedRoute, rationale.trim());
@@ -212,12 +215,16 @@ export function DecisionRoomView({
             className="flex-1 rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
           />
           <button
-            disabled={!rationale.trim() || submitting}
+            disabled={!rationale.trim() || !canApproveActive || submitting}
             onClick={handleApprove}
             className="flex items-center justify-center gap-2 rounded-lg bg-cyan-500 px-5 py-2 text-sm font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-40"
           >
             <CheckCircle2 className="h-4 w-4" />
-            {submitting ? "Congelando..." : "Aprovar e Congelar Snapshot"}
+            {!canApproveActive
+              ? "Aprovação bloqueada"
+              : submitting
+              ? "Congelando..."
+              : "Aprovar e Congelar Snapshot"}
           </button>
         </div>
       </div>

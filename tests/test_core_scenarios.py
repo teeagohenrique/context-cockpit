@@ -313,7 +313,7 @@ def test_09_10_11_two_distinct_routes_reason_codes_and_skill_downgrade_n2_to_n1(
             lifecycle_state=LifecycleState.APPROVED,
         )
     )
-    routes = compiler.compile_both_routes(stage.id, budget_limit=740)
+    routes = compiler.compile_both_routes(stage.id, budget_limit=820)
     focus = routes[RouteType.FOCUS]
     coverage = routes[RouteType.COVERAGE]
 
@@ -559,3 +559,55 @@ def test_20_atomic_approval_rolls_back_package_if_decision_fails(env) -> None:
     # Garante que o pacote NÃO ficou gravado parcialmente
     assert repo.get_package(pkg.id) is None
     assert repo.list_packages_for_stage(stage.id) == []
+
+
+def test_21_missing_mandatory_dependency_and_revoked_mandatory_block_approval(env) -> None:
+    repo, compiler, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+
+    # Caso A: item obrigatório depende de item revogado/inelegível
+    dep_revoked = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="Dependência revogada",
+            payload={"legacy": True},
+            lifecycle_state=LifecycleState.REVOKED,
+        )
+    )
+    req_item = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="Fato obrigatório dependente",
+            payload={"endpoint": "/v1/reset"},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    repo.create_relation(
+        ContextRelation(
+            project_id=project.id,
+            from_entity_type="context_item",
+            from_entity_id=req_item.id,
+            to_entity_type="context_item",
+            to_entity_id=dep_revoked.id,
+            relation_type=ContextRelationType.DEPENDS_ON,
+        )
+    )
+
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    assert compiled.can_approve is False
+    assert compiled.status != ServiceStatus.OK
+    assert len(compiled.blocking_reasons) >= 1
+
+    approved = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Tentativa com dependência obrigatória ausente",
+    )
+    assert approved.status != ServiceStatus.OK
+    assert approved.data is None

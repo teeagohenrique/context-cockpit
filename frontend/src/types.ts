@@ -77,6 +77,7 @@ export interface CompilationCandidate {
 export interface CompiledRouteResult {
   route: "focus" | "coverage";
   status: string;
+  can_approve: boolean;
   budget_limit: number;
   fixed_tokens: number;
   required_tokens: number;

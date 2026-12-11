@@ -123,7 +123,7 @@ class GovernanceService:
             target_harness=target_harness,
             optional_overrides=optional_overrides,
         )
-        if compiled.status in (
+        if not compiled.can_approve or compiled.status in (
             ServiceStatus.NOT_FOUND,
             ServiceStatus.OVER_BUDGET,
             ServiceStatus.CONFLICT,
@@ -131,9 +131,9 @@ class GovernanceService:
             ServiceStatus.INVALID_INPUT,
         ):
             return ServiceResult(
-                status=compiled.status,
+                status=compiled.status if compiled.status != ServiceStatus.OK else ServiceStatus.CONFLICT,
                 message="Aprovação bloqueada pelos guardrails determinísticos.",
-                details={"blocking_reasons": compiled.blocking_reasons},
+                details={"blocking_reasons": compiled.blocking_reasons, "can_approve": compiled.can_approve},
             )
 
         stage = self.repo.get_stage(stage_id)

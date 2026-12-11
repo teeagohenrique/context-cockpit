@@ -483,22 +483,37 @@ class ContextCompiler:
         estimated_total = self.estimator.count(markdown_render)
         snapshot["budget"]["estimated_tokens"] = estimated_total
 
-        # Determina status final do compilador
+        if estimated_total > budget_limit and available_tokens >= 0:
+            blocking_reasons.append(
+                f"Artefato Markdown renderizado ({estimated_total} tokens) excede o teto configurado ({budget_limit})."
+            )
+
+        # Determina status final do compilador (nenhum blocking_reason pode resultar em OK)
         status = ServiceStatus.OK
         if secret_findings:
             status = ServiceStatus.INVALID_INPUT
-        elif available_tokens < 0:
+        elif available_tokens < 0 or estimated_total > budget_limit:
             status = ServiceStatus.OVER_BUDGET
         elif conflict_ids:
             status = ServiceStatus.CONFLICT
-        elif any("review_required" in b for b in blocking_reasons):
+        elif any("review_required" in b or "revogado" in b for b in blocking_reasons):
             status = ServiceStatus.STALE_SOURCE
+        elif blocking_reasons:
+            status = ServiceStatus.CONFLICT
         elif warnings:
             status = ServiceStatus.NEEDS_REVIEW
+
+        can_approve = (
+            len(blocking_reasons) == 0
+            and available_tokens >= 0
+            and estimated_total <= budget_limit
+            and status in (ServiceStatus.OK, ServiceStatus.NEEDS_REVIEW)
+        )
 
         return CompiledRouteResult(
             route=route,
             status=status,
+            can_approve=can_approve,
             budget_limit=budget_limit,
             fixed_tokens=fixed_tokens,
             required_tokens=required_tokens,
@@ -880,20 +895,56 @@ class ContextCompiler:
         return ReasonCode.NOT_APPROVED, f"Excluído: item ainda não aprovado (estado '{state.value}')."
 
     def _estimate_fixed_header(self, project: Project, stage: Stage) -> int:
-        header = (
-            f"# {project.name}\n{project.north_star}\n"
-            f"## {stage.title}\n{stage.objective}\n"
-            + "\n".join(stage.done_criteria)
+        # Mede diretamente o molde real renderizado em Markdown (inclui cabeçalhos, metadados, hash e critérios)
+        empty_snapshot, _ = build_canonical_snapshot(
+            project=project,
+            stage=stage,
+            route=RouteType.FOCUS,
+            budget_limit=9999,
+            estimated_tokens=9999,
+            estimator=self.estimator,
+            included_items=[],
+            included_decisions=[],
+            included_skills=[],
+            candidates=[],
         )
-        return self.estimator.count(header)
+        # Inclui margem fixa para cabeçalhos de seção (## Fatos Rígidos, ## Decisões, ## Skills etc.)
+        section_headers = (
+            "\n## Restrições (Contexto Negativo)\n"
+            "## Fatos Rígidos (Preservados sem paráfrase)\n"
+            "## Decisões Aprovadas\n"
+            "## Resumo Narrativo\n"
+            "## Skills Selecionadas\n"
+        )
+        return self.estimator.count(render_package_markdown(empty_snapshot) + section_headers)
 
     def _estimate_context_item(self, item: ContextItem) -> int:
-        serialized = f"{item.title}\n{json.dumps(item.payload, sort_keys=True, ensure_ascii=False)}"
-        return self.estimator.count(serialized)
+        if item.item_type == ContextItemType.HARD_FACT:
+            block = (
+                f"### {item.title} (`{item.id}`)\n```json\n"
+                f"{json.dumps(item.payload, indent=2, sort_keys=True, ensure_ascii=False)}\n```\n"
+            )
+            return self.estimator.count(block)
+        text = item.payload.get("text", json.dumps(item.payload, ensure_ascii=False))
+        return self.estimator.count(f"- **{item.title}** (`{item.id}`): {text}\n")
 
     def _estimate_decision(self, dec: Decision) -> int:
-        return self.estimator.count(f"{dec.statement}\n{dec.rationale}")
+        return self.estimator.count(
+            f"- **{dec.statement}** (`{dec.id}`) — *Justificativa:* {dec.rationale}\n"
+        )
 
     def _estimate_skill(self, skill: Skill, level: IncludedLevel) -> int:
-        payload = format_skill_payload(skill, level)
-        return self.estimator.count(json.dumps(payload, sort_keys=True, ensure_ascii=False))
+        skl = format_skill_payload(skill, level)
+        if not skl["body_included"]:
+            block = (
+                f"### {skl['name']} (`{skl['included_level']}`)\n"
+                f"- **Descrição:** {skl['description']}\n"
+                f"- **Aviso:** {skl.get('notice', '')}\n"
+            )
+        else:
+            block = (
+                f"### {skl['name']} (`{skl['included_level']}`)\n"
+                f"- **Descrição:** {skl['description']}\n\n"
+                f"{skl['body_markdown']}\n"
+            )
+        return self.estimator.count(block)
