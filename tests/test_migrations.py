@@ -1,14 +1,16 @@
-"""Testes de regressão para inicialização e migrações incrementais SQLite (v3 -> v4)."""
+"""Testes de regressão para inicialização e migrações incrementais SQLite (v3 -> v7)."""
 
 from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from cockpit.repositories.database import Database
 
 
-def test_fresh_database_initializes_at_v4_and_is_idempotent(tmp_path: Path) -> None:
+def test_fresh_database_initializes_at_v7_and_is_idempotent(tmp_path: Path) -> None:
     db_file = tmp_path / "fresh.db"
     db = Database(db_file)
 
@@ -105,3 +107,55 @@ def test_migration_v3_to_v4_preserves_historical_outcomes_as_not_assessed(
         assert dec_row is not None
         assert dec_row["revocation_rationale"] is None
         assert dec_row["revoked_at"] is None
+
+
+def test_migration_failure_rolls_back_atomically(tmp_path: Path) -> None:
+    db_file = tmp_path / "rollback_mig.db"
+    migs_dir = tmp_path / "migs"
+    migs_dir.mkdir()
+
+    raw = sqlite3.connect(db_file)
+    raw.executescript(
+        """
+        CREATE TABLE items (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+        PRAGMA user_version = 1;
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    # Migração 002 válida + Migração 003 que altera schema e falha no meio
+    (migs_dir / "002_valid.sql").write_text(
+        """
+        ALTER TABLE items ADD COLUMN tag TEXT DEFAULT '';
+        PRAGMA user_version = 2;
+        """,
+        encoding="utf-8",
+    )
+    (migs_dir / "003_broken.sql").write_text(
+        """
+        CREATE TABLE partial_table (id TEXT PRIMARY KEY);
+        ALTER TABLE items ADD COLUMN partial_col TEXT DEFAULT '';
+        INSERT INTO non_existent_table VALUES (1);
+        PRAGMA user_version = 3;
+        """,
+        encoding="utf-8",
+    )
+
+    with pytest.raises(sqlite3.Error):
+        Database(db_file, migrations_dir=migs_dir)
+
+    # Verifica que 002 foi preservada, mas TODA a 003 sofreu rollback (sem tabela/coluna parcial)
+    check = sqlite3.connect(db_file)
+    try:
+        version = int(check.execute("PRAGMA user_version;").fetchone()[0])
+        assert version == 2
+        tables = {
+            r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type = 'table';")
+        }
+        assert "partial_table" not in tables
+        cols = {r[1] for r in check.execute("PRAGMA table_info(items);")}
+        assert "tag" in cols
+        assert "partial_col" not in cols
+    finally:
+        check.close()

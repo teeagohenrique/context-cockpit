@@ -37,11 +37,15 @@ class Database:
     def _ensure_initialized(self) -> None:
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.transaction() as conn:
+        conn = self.connect()
+        # isolation_level=None permite controle transacional explícito (BEGIN IMMEDIATE / COMMIT / ROLLBACK)
+        # sem interferência do commit implícito de executescript().
+        conn.isolation_level = None
+        try:
             current_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
             if current_version == 0:
                 schema_sql = self.schema_path.read_text(encoding="utf-8")
-                conn.executescript(schema_sql)
+                self._run_atomic_script(conn, schema_sql)
                 return
 
             if not self.migrations_dir.exists():
@@ -56,7 +60,32 @@ class Database:
                         pending.append((ver, path))
 
             for _, mig_path in sorted(pending, key=lambda pair: pair[0]):
-                conn.executescript(mig_path.read_text(encoding="utf-8"))
+                self._run_atomic_script(conn, mig_path.read_text(encoding="utf-8"))
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _run_atomic_script(conn: sqlite3.Connection, sql: str) -> None:
+        """Executa um script SQL de migração/schema de forma estritamente atômica."""
+        stripped = sql.strip()
+        if not stripped:
+            return
+        # Remove comentários iniciais para checar se o script já controla BEGIN/COMMIT
+        non_comment_lines = [
+            line.strip()
+            for line in stripped.splitlines()
+            if line.strip() and not line.strip().startswith("--")
+        ]
+        starts_with_begin = bool(
+            non_comment_lines and non_comment_lines[0].upper().startswith("BEGIN")
+        )
+        script = stripped if starts_with_begin else f"BEGIN IMMEDIATE;\n{stripped}\nCOMMIT;"
+        try:
+            conn.executescript(script)
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

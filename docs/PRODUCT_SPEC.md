@@ -461,8 +461,8 @@ Serviços do núcleo retornam envelopes estruturados com `status`:
 
 O contrato completo de tabelas, chaves estrangeiras, enums e invariantes está formalizado em [`docs/DOMAIN_MODEL.md`](DOMAIN_MODEL.md).
 
-Resumo das 12 entidades SQLite:
-`projects`, `stages`, `context_items`, `decisions`, `evidence`, `context_item_evidence`, `context_relations`, `skills`, `project_skills`, `packages`, `package_items`, `outcomes`.
+Resumo das 14 entidades SQLite (schema v7 / Marco 4A):
+`projects`, `stages`, `context_items`, `decisions`, `evidence`, `context_item_evidence`, `context_relations`, `skills`, `project_skills`, `packages`, `package_items`, `outcomes`, `approval_idempotency` (v2) e `discovered_candidates` (v5 / `ADR-013`).
 
 Regras de persistência:
 - SQLite local como fonte de verdade, com `PRAGMA foreign_keys = ON` e versionamento via `PRAGMA user_version`.
@@ -492,7 +492,7 @@ Regras de persistência:
 - `domain/`: entidades, enums, estados e invariantes;
 - `services/`: elegibilidade, relações, conflitos, compilação, orçamento, aprovação, diff e verificação de hash;
 - `repositories/`: persistência SQLite e migrações;
-- `ingestion/`: *(reservada para o Marco 4 — Captura assistida; no MVP a entrada manual e verificação de hash vivem em `services/governance.py`)*;
+- `ingestion/`: scanner estritamente read-only de manifestos (`manifest_scanner.py`, Marco 4A) que alimenta `discovered_candidates` sem promover itens automaticamente;
 - `export/`: canonicalização JSON, SHA-256 e projeção Markdown;
 - `api/`: rotas FastAPI locais (camada fina sem regra de negócio);
 - `frontend/`: aplicação React/Vite/Tailwind com Cytoscape.js.

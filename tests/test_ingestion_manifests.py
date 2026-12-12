@@ -371,3 +371,52 @@ def test_project_level_promotion_payload_edit_derived_from_and_persisted_review_
     assert summary["avg_review_seconds"] == 20.0
 
 
+def test_promote_candidate_rolls_back_atomically_on_mid_transaction_failure(tmp_path: Path) -> None:
+    import sqlite3
+
+    import pytest
+
+    repo_root = tmp_path / "atomic_repo"
+    repo_root.mkdir()
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "atomic-demo"\nrequires-python = ">=3.11"\n',
+        encoding="utf-8",
+    )
+
+    db = Database(tmp_path / "atomic.db")
+    store = CockpitRepository(db)
+    gov = GovernanceService(store)
+
+    project = store.create_project(Project(name="Atomic Demo", north_star="Testar atomicidade"))
+    gov.set_project_source_root(project.id, str(repo_root))
+    gov.scan_project_manifests(project.id, repo_root)
+    candidates = store.list_discovered_candidates(project.id)
+    assert len(candidates) >= 1
+    cand = candidates[0]
+
+    # Simula falha no meio da promoção (logo antes de vincular a evidência)
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            CREATE TRIGGER fail_evidence_link
+            BEFORE INSERT ON context_item_evidence
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated link failure');
+            END;
+            """
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="simulated link failure"):
+        gov.promote_candidate(cand.id, stage_id=None, review_duration_seconds=5.0)
+
+    # Rollback completo: nenhum item órfão, nenhuma evidência órfã, candidato segue 'suggested'
+    assert store.list_context_items(project.id) == []
+    assert store.list_evidence(project.id) == []
+    reloaded = store.get_discovered_candidate(cand.id)
+    assert reloaded is not None
+    assert reloaded.status == CandidateStatus.SUGGESTED
+    assert reloaded.promoted_item_id is None
+    assert reloaded.evidence_id is None
+
+
+

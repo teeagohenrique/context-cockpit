@@ -6,9 +6,9 @@
 
 ---
 
-## 1. Visão Geral das Entidades (12 Tabelas SQLite)
+## 1. Visão Geral das Entidades (14 Tabelas SQLite — Schema v7 / Marco 4A)
 
-O domínio separa claramente **conhecimento governado** (`context_items`), **decisões humanas** (`decisions`), **evidências** (`evidence`), **habilidades externas** (`skills`), **snapshots imutáveis** (`packages`) e **consequências observadas** (`outcomes`).
+O domínio separa claramente **conhecimento governado** (`context_items`), **decisões humanas** (`decisions`), **evidências** (`evidence`), **habilidades externas** (`skills`), **snapshots imutáveis** (`packages`), **consequências observadas** (`outcomes`), **idempotência de aprovação** (`approval_idempotency`, v2) e o **inventário estrutural descoberto em modo somente leitura** (`discovered_candidates`, v5 / `ADR-013`, mantido separado do grafo governado).
 
 ### 1.1. Enums Canônicos
 

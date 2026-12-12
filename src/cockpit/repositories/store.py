@@ -1073,6 +1073,120 @@ class CockpitRepository:
             ).fetchone()
         return self._row_to_discovered_candidate(row) if row else None
 
+    def promote_candidate_atomic(
+        self,
+        *,
+        candidate_id: str,
+        item: ContextItem,
+        evidence: Evidence,
+        link: ContextItemEvidence,
+        previous_item_id: str | None,
+        was_edited: bool,
+        payload_edited: bool,
+        review_duration_seconds: float | None,
+    ) -> tuple[ContextItem, Evidence]:
+        """Persiste item, supersessão, evidência, vínculo e status do candidato em uma única transação."""
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO context_items (
+                    id, project_id, stage_id, item_type, title, payload_json, scope_json,
+                    lifecycle_state, verification_state, mandatory, author, version,
+                    supersedes_id, content_hash, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item.id,
+                    item.project_id,
+                    item.stage_id,
+                    item.item_type.value,
+                    item.title,
+                    json.dumps(item.payload, sort_keys=True, ensure_ascii=False),
+                    json.dumps(item.scope, ensure_ascii=False),
+                    item.lifecycle_state.value,
+                    item.verification_state.value,
+                    int(item.mandatory),
+                    item.author,
+                    item.version,
+                    item.supersedes_id,
+                    item.content_hash,
+                    item.created_at,
+                    item.updated_at,
+                ),
+            )
+            if previous_item_id:
+                conn.execute(
+                    """
+                    UPDATE context_items
+                    SET lifecycle_state = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (LifecycleState.SUPERSEDED.value, now, previous_item_id),
+                )
+            conn.execute(
+                """
+                INSERT INTO evidence (
+                    id, project_id, source_type, locator, source_root, commit_sha,
+                    content_hash, observed_at, verification_method, notes
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    evidence.id,
+                    evidence.project_id,
+                    evidence.source_type.value,
+                    evidence.locator,
+                    evidence.source_root,
+                    evidence.commit_sha,
+                    evidence.content_hash,
+                    evidence.observed_at,
+                    evidence.verification_method,
+                    evidence.notes,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO context_item_evidence (
+                    id, evidence_id, context_item_id, decision_id, relation_type, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    link.id,
+                    link.evidence_id,
+                    link.context_item_id,
+                    link.decision_id,
+                    link.relation_type.value,
+                    link.created_at,
+                ),
+            )
+            updated = conn.execute(
+                """
+                UPDATE discovered_candidates
+                SET status = ?, was_edited = ?, payload_edited = ?, review_duration_seconds = ?,
+                    promoted_item_id = ?, evidence_id = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    CandidateStatus.PROMOTED.value,
+                    int(was_edited),
+                    int(payload_edited),
+                    review_duration_seconds,
+                    item.id,
+                    evidence.id,
+                    now,
+                    candidate_id,
+                    CandidateStatus.SUGGESTED.value,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise sqlite3.IntegrityError(
+                    f"Candidato '{candidate_id}' não está mais em estado 'suggested'."
+                )
+        return item, evidence
+
     @staticmethod
     def _row_to_discovered_candidate(row: sqlite3.Row) -> DiscoveredCandidate:
         return DiscoveredCandidate(

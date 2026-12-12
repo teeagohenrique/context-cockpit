@@ -25,10 +25,10 @@ export function BootstrapReviewPanel({ project, stage, onChanged }: Props) {
 
   // Insight anti-viés: mostra o trecho primeiro; revela a sugestão sob clique ("Ver sugestão")
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
+  const [revealedAtById, setRevealedAtById] = useState<Record<string, number>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [editPayloadText, setEditPayloadText] = useState("");
-  const [reviewStartedAt, setReviewStartedAt] = useState<number | null>(null);
 
   useEffect(() => {
     setSourceRootInput(project.source_root ?? "");
@@ -40,14 +40,11 @@ export function BootstrapReviewPanel({ project, stage, onChanged }: Props) {
       const res = await api.listProjectCandidates(project.id, stage?.id ?? null, 5);
       if (res.data) {
         setBatch(res.data);
-        if (res.data.items.length > 0 && reviewStartedAt === null) {
-          setReviewStartedAt(Date.now());
-        }
       }
     } catch {
       // Silencioso no carregamento inicial caso a API ainda não tenha sido escaneada
     }
-  }, [project.id, stage?.id, reviewStartedAt]);
+  }, [project.id, stage?.id]);
 
   useEffect(() => {
     void loadBatch();
@@ -75,8 +72,8 @@ export function BootstrapReviewPanel({ project, stage, onChanged }: Props) {
     try {
       const res = await api.scanProjectCandidates(project.id);
       setFeedback(res.message);
-      setReviewStartedAt(Date.now());
       setRevealedIds({});
+      setRevealedAtById({});
       setEditingId(null);
       await loadBatch();
     } catch (err) {
@@ -106,8 +103,9 @@ export function BootstrapReviewPanel({ project, stage, onChanged }: Props) {
           return;
         }
       }
-      const durationSec = reviewStartedAt
-        ? Math.max(0.1, Number(((Date.now() - reviewStartedAt) / 1000).toFixed(1)))
+      const startedAt = revealedAtById[cand.id];
+      const durationSec = startedAt
+        ? Math.max(0.1, Number(((Date.now() - startedAt) / 1000).toFixed(1)))
         : null;
       // Fatos de manifesto valem para o projeto inteiro (stage_id = null)
       const res = await api.promoteCandidate(cand.id, {
@@ -117,7 +115,11 @@ export function BootstrapReviewPanel({ project, stage, onChanged }: Props) {
         review_duration_seconds: durationSec,
       });
       setEditingId(null);
-      setReviewStartedAt(Date.now());
+      setRevealedAtById((prev) => {
+        const next = { ...prev };
+        delete next[cand.id];
+        return next;
+      });
       setFeedback(
         res.details?.payload_edited
           ? "Candidato promovido com conteúdo editado (DERIVED_FROM — fora da meta SUPPORTS)."
@@ -138,12 +140,17 @@ export function BootstrapReviewPanel({ project, stage, onChanged }: Props) {
     setBusy(true);
     setFeedback(null);
     try {
-      const durationSec = reviewStartedAt
-        ? Math.max(0.1, Number(((Date.now() - reviewStartedAt) / 1000).toFixed(1)))
+      const startedAt = revealedAtById[cand.id];
+      const durationSec = startedAt
+        ? Math.max(0.1, Number(((Date.now() - startedAt) / 1000).toFixed(1)))
         : null;
       await api.dismissCandidate(cand.id, durationSec);
       if (editingId === cand.id) setEditingId(null);
-      setReviewStartedAt(Date.now());
+      setRevealedAtById((prev) => {
+        const next = { ...prev };
+        delete next[cand.id];
+        return next;
+      });
       setFeedback("Candidato descartado (só reaparece se o trecho mudar).");
       await loadBatch();
     } catch (err) {
@@ -256,10 +263,15 @@ export function BootstrapReviewPanel({ project, stage, onChanged }: Props) {
                     </span>
                     <button
                       type="button"
-                      onClick={() => setRevealedIds((prev) => ({ ...prev, [cand.id]: true }))}
-                      className="flex shrink-0 items-center gap-1 rounded-md border border-brand-500/50 bg-brand-600/10 px-3 py-1.5 text-xs font-semibold text-brand-700 hover:bg-brand-600/20 dark:text-brand-300"
+                      onClick={() => {
+                        setRevealedIds((prev) => ({ ...prev, [cand.id]: true }));
+                        setRevealedAtById((prev) =>
+                          prev[cand.id] ? prev : { ...prev, [cand.id]: Date.now() }
+                        );
+                      }}
+                      className="flex shrink-0 items-center gap-1 rounded-md border border-brand-500/50 bg-brand-600/15 px-3 py-1.5 text-xs font-semibold text-ink-primary hover:bg-brand-600 hover:text-white"
                     >
-                      <Eye className="h-3.5 w-3.5" /> Ver sugestão
+                      <Eye className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" /> Ver sugestão
                     </button>
                   </div>
                 ) : (

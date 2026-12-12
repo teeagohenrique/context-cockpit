@@ -843,13 +843,24 @@ class GovernanceService:
             author=author,
             supersedes_id=previous_item_id,
         )
-        reg_res = self.register_context_item(item)
-        if reg_res.status != ServiceStatus.OK or reg_res.data is None:
-            return reg_res
-
-        if previous_item_id:
-            self.repo.update_context_item_state(
-                previous_item_id, lifecycle_state=LifecycleState.SUPERSEDED
+        # Validações antes da transação atômica (mesmas regras de register_context_item)
+        if item.stage_id:
+            stage = self.repo.get_stage(item.stage_id)
+            if not stage or stage.project_id != item.project_id:
+                return ServiceResult(
+                    status=ServiceStatus.INVALID_INPUT,
+                    message="A etapa informada deve existir e pertencer ao mesmo projeto do item.",
+                )
+        findings = detect_secrets(
+            {"title": item.title, "payload": item.payload, "author": item.author},
+            f"context_item.{item.title}",
+        )
+        if findings:
+            rules = [f"{f.rule_name} ({f.field_path})" for f in findings]
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Possível segredo detectado no payload. Remova credenciais antes de salvar.",
+                details={"findings": rules},
             )
 
         ev_relation = (
@@ -860,32 +871,29 @@ class GovernanceService:
             if payload_edited
             else f"Trecho extraído: {cand.excerpt}"
         )
-        ev = self.repo.create_evidence(
-            Evidence(
-                project_id=cand.project_id,
-                source_type=EvidenceSourceType.LOCAL_FILE,
-                locator=cand.relative_path,
-                source_root=cand.source_root,
-                content_hash=cand.source_hash,
-                verification_method="manifest_scanner_v1",
-                notes=ev_notes,
-            )
+        ev = Evidence(
+            project_id=cand.project_id,
+            source_type=EvidenceSourceType.LOCAL_FILE,
+            locator=cand.relative_path,
+            source_root=cand.source_root,
+            content_hash=cand.source_hash,
+            verification_method="manifest_scanner_v1",
+            notes=ev_notes,
         )
-        self.repo.link_evidence(
-            ContextItemEvidence(
-                evidence_id=ev.id,
-                context_item_id=reg_res.data.id,
-                relation_type=ev_relation,
-            )
+        link = ContextItemEvidence(
+            evidence_id=ev.id,
+            context_item_id=item.id,
+            relation_type=ev_relation,
         )
-        self.repo.update_discovered_candidate(
-            cand.id,
-            status=CandidateStatus.PROMOTED,
+        saved_item, saved_ev = self.repo.promote_candidate_atomic(
+            candidate_id=cand.id,
+            item=item,
+            evidence=ev,
+            link=link,
+            previous_item_id=previous_item_id,
             was_edited=was_edited,
             payload_edited=payload_edited,
             review_duration_seconds=review_duration_seconds,
-            promoted_item_id=reg_res.data.id,
-            evidence_id=ev.id,
         )
         return ServiceResult(
             status=ServiceStatus.OK,
@@ -894,9 +902,9 @@ class GovernanceService:
                 if payload_edited
                 else "Candidato promovido com evidência vinculada (verification_state = unverified)."
             ),
-            data=reg_res.data,
+            data=saved_item,
             details={
-                "evidence_id": ev.id,
+                "evidence_id": saved_ev.id,
                 "was_edited": was_edited,
                 "payload_edited": payload_edited,
                 "evidence_relation": ev_relation.value,
