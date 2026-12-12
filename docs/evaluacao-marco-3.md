@@ -232,6 +232,18 @@ Após completar as 10–15 tarefas reais, responder objetivamente com base nos d
 6. A aprovação humana realmente acrescentou controle?
 7. O pacote gerado foi suficiente para orientar o trabalho da IA?
 
+### 10.1. Regra de Decisão Pré-Registrada para o Marco 4
+
+> **Registrada em 12 de dezembro de 2026, antes da execução das Tarefas Reais #3 a #10**, para evitar viés de confirmação pós-coleta. A visão estratégica completa em discussão pós-Marco 3 está documentada em `docs/VISION_ROADMAP_POST_M3.md` (congelada até o fechamento desta avaliação).
+
+Ao consolidar os dados das 10–15 tarefas reais, o primeiro corte do **Marco 4** será definido pela evidência dominante observada:
+
+| Evidência dominante no Marco 3 | Decisão para o primeiro corte do Marco 4 |
+| :--- | :--- |
+| Tempo médio de preparação `> 3 min` **ou** `missing_context` recorrente (`> 15%`) / atrito de cadastro manual | Priorizar **Marco 4A — Bootstrap Determinístico de Contexto** (Project Intelligence read-only para 1–2 stacks + herança entre etapas). |
+| Tempo de preparação `<= 3 min` e pacote suficiente (`>= 90%`), mas falta visibilidade objetiva de riscos e maturidade do repositório | Avaliar **Marco 4B — Evidence Engine + primeiros 5 critérios calibrados** (com perfil de aplicabilidade e avaliação ortogonal). |
+| Comparação Foco vs. Cobertura não ajuda a decidir ou gera retrabalho sem ganho claro | **Simplificar e corrigir o núcleo** antes de expandir para novas capacidades (conforme `docs/PRODUCT_SPEC.md`, Seção 2.5). |
+
 ---
 
 **Fonte:** `docs/PRODUCT_SPEC.md` seções 17 (Métricas de validação) e 18 (Marco 3 — Primeira utilização real).
