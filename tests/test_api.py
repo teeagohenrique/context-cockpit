@@ -156,3 +156,116 @@ def test_api_end_to_end_with_demo_seed(tmp_path: Path) -> None:
     assert metrics_res["data"]["efficiency"]["packages_approved"] == 1
     assert metrics_res["data"]["efficiency"]["avg_harness_actual_tokens"] == 5100.0
     assert metrics_res["data"]["sufficiency"]["success_count"] == 1
+
+
+def test_api_returns_404_for_missing_stage_package_and_decision(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "missing_entities.db")
+    client = TestClient(app)
+
+    assert client.get("/api/stages/stg_inexistente/graph").status_code == 404
+    assert client.get("/api/packages/pkg_inexistente").status_code == 404
+    assert (
+        client.patch(
+            "/api/decisions/dec_inexistente/revoke",
+            json={"rationale": "Não existe"},
+        ).status_code
+        == 404
+    )
+
+
+def test_api_revoke_decision_requires_rationale_and_revokes(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "revoke_api.db")
+    client = TestClient(app)
+
+    prj = client.post(
+        "/api/projects",
+        json={"name": "API Revoke Test", "north_star": "Validar revogação"},
+    ).json()
+    dec = client.post(
+        f"/api/projects/{prj['id']}/decisions",
+        json={"statement": "Usar timeout de 30s", "rationale": "Decisão inicial"},
+    ).json()
+
+    # Justificativa vazia ou só espaços deve retornar 422
+    empty_resp = client.patch(
+        f"/api/decisions/{dec['id']}/revoke",
+        json={"rationale": "   "},
+    )
+    assert empty_resp.status_code == 422
+
+    # Justificativa válida revoga preservando histórico
+    ok_resp = client.patch(
+        f"/api/decisions/{dec['id']}/revoke",
+        json={"rationale": "Substituída por timeout configurável por rota"},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["status"] == "ok"
+    assert ok_resp.json()["data"]["lifecycle_state"] == "revoked"
+
+
+def test_api_packages_diff_between_two_versions(tmp_path: Path) -> None:
+    db_file = tmp_path / "diff_api.db"
+    seed_mod = _load_seed_module()
+    project_id, stage_id = seed_mod.seed_user_management_api(db_file)
+
+    app = create_app(db_file)
+    client = TestClient(app)
+
+    # Aprova v1 em Rota de Foco
+    comp_v1 = client.post(f"/api/stages/{stage_id}/compile", json={"budget_limit": 1200}).json()
+    v1_resp = client.post(
+        f"/api/stages/{stage_id}/approve",
+        headers={"Idempotency-Key": "diff-v1"},
+        json={
+            "route": "focus",
+            "budget_limit": 1200,
+            "rationale": "Versão 1 inicial",
+            "expected_compilation_fingerprint": comp_v1["focus"]["compilation_fingerprint"],
+        },
+    ).json()
+    pkg_v1_id = v1_resp["data"]["id"]
+
+    # Adiciona e aprova um novo fato obrigatório na etapa para gerar v2
+    created = client.post(
+        f"/api/projects/{project_id}/items",
+        json={
+            "stage_id": stage_id,
+            "item_type": "hard_fact",
+            "title": "Regra adicional para diff v2",
+            "payload": {"max_attempts": 5},
+            "scope": ["auth", "password-recovery"],
+            "mandatory": True,
+        },
+    ).json()
+    new_item_id = created["data"]["id"]
+    assert (
+        client.patch(
+            f"/api/items/{new_item_id}/state",
+            json={"lifecycle_state": "approved"},
+        ).status_code
+        == 200
+    )
+
+    comp_v2 = client.post(f"/api/stages/{stage_id}/compile", json={"budget_limit": 1200}).json()
+    v2_resp = client.post(
+        f"/api/stages/{stage_id}/approve",
+        headers={"Idempotency-Key": "diff-v2"},
+        json={
+            "route": "focus",
+            "budget_limit": 1200,
+            "rationale": "Versão 2 com regra adicional",
+            "expected_compilation_fingerprint": comp_v2["focus"]["compilation_fingerprint"],
+        },
+    ).json()
+    pkg_v2_id = v2_resp["data"]["id"]
+
+    diff_resp = client.get(
+        f"/api/packages/diff?previous_id={pkg_v1_id}&current_id={pkg_v2_id}"
+    )
+    assert diff_resp.status_code == 200
+    diff_body = diff_resp.json()
+    assert diff_body["status"] == "ok"
+    assert new_item_id in diff_body["data"]["added"]
+    assert diff_body["data"]["previous_package_id"] == pkg_v1_id
+    assert diff_body["data"]["current_package_id"] == pkg_v2_id
+

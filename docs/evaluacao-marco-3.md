@@ -241,6 +241,28 @@ O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparaç
 | **Contexto ausente** | Nenhum |
 | **Retrabalho** | Sem retrabalho. |
 
+### Tarefa Real #4 — Testes de integração de erro (404/422) e diff de pacotes na API FastAPI
+
+| Campo | Valor |
+| :--- | :--- |
+| **Data** | 12 de dezembro de 2026 |
+| **Projeto** | `context-cockpit` |
+| **Etapa** | Ampliar testes de integração de erro e diff na API FastAPI (`stg_11990c91a8c6`) |
+| **Versão do compilador** | `0.2.0` |
+| **Pacote aprovado** | `pkg_38c4f881668b` (v1) |
+| **Rota escolhida** | `focus` (`estimated_tokens = 397` sob `budget_limit = 1200`) |
+| **content_hash** | `sha256:8990c685f28e788a9e2ea45d9d6436804a15ee4c32ef3788cf13093691de0dc2` |
+| **compilation_fingerprint** | `sha256:6d42ef29543256463d2704156b21988cabd18661f158aea88337c32b1ec626f2` |
+| **Tempo de preparação** | `1,5 min` |
+| **Outcome ID** | `out_14c1efe826d7` |
+| **Harness** | `antigravity-ide` |
+| **Resultado** | `success` |
+| **Testes executados** | `pytest --cov=cockpit --cov-fail-under=80`: 57 passed (`92,76%` cobertura total; `app.py` `90%`); `ruff check src tests`: `All checks passed!` |
+| **actual_tokens** | Não informado pelo harness (`null`, `not_reported_by_harness`) |
+| **Suficiência contextual** | `sufficient` (pacote Rota de Foco de `397` tokens foi suficiente na primeira tentativa) |
+| **Contexto ausente** | Nenhum |
+| **Retrabalho** | Sem retrabalho. |
+
 ---
 
 ## 10. Perguntas de Análise Pós-Coleta (Obrigatório antes do Marco 4)
