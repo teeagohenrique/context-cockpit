@@ -287,6 +287,30 @@ O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparaç
 | **Contexto desnecessário** | Skills sem match de tag (`frontend-design`, `verification-before-completion`, `security-audit-checklist`) entraram em `N1` na Rota de Cobertura — achado real para calibrar o tier de skills após o Marco 3. |
 | **Retrabalho** | Ajuste menor de rótulos `pt-BR.ts` e campos `created_at`/`updated_at` no fixture `Project`. |
 
+### Tarefa Real #6 — Testes Vitest para `PackageExportView.tsx` (Rota de Foco com Skills)
+
+| Campo | Valor |
+| :--- | :--- |
+| **Data** | 12 de dezembro de 2026 |
+| **Projeto** | `context-cockpit` |
+| **Etapa** | Testes Vitest para PackageExportView (`stg_b804ad20d23c`) |
+| **Versão do compilador** | `0.2.0` |
+| **Pacote aprovado** | `pkg_cd9511dc1d26` (v1) |
+| **Rota escolhida** | `focus` (`estimated_tokens = 1164` sob `budget_limit = 1200`) |
+| **Skills avaliadas** | `test-driven-development` (`N2`, `directly_relevant`), `frontend-design` (`N2`, `included_for_coverage`), `verification-before-completion` (`N2`, `included_for_coverage`), `security-audit-checklist` (`excluded_budget`). |
+| **content_hash** | `sha256:fcb45de358af5104ec8b88b358e71f7ebf5473bf3ffe34eac2e1e96d06585a8a` |
+| **compilation_fingerprint** | `sha256:d6c476d9931bc8d18f4c4f599f3ffa2cfcd0d64f680a6dc41f1a0e882160808a` |
+| **Tempo de preparação** | `1,5 min` |
+| **Outcome ID** | `out_15223e5bdbec` |
+| **Harness** | `antigravity-ide` |
+| **Resultado** | `success` |
+| **Testes executados** | `vitest run`: 20 passed (8 files); `tsc && vite build`: `2.03s` com 0 warnings |
+| **actual_tokens** | Não informado pelo harness (`null`, `not_reported_by_harness`) |
+| **Suficiência contextual** | `sufficient` |
+| **Contexto ausente** | Nenhum |
+| **Contexto desnecessário** | `frontend-design` e `verification-before-completion` entraram em `N2` por sobra de orçamento (confirma o padrão observado na Tarefa #5). |
+| **Retrabalho** | Sem retrabalho; passou na primeira tentativa. |
+
 ---
 
 ## 10. Perguntas de Análise Pós-Coleta (Obrigatório antes do Marco 4)
