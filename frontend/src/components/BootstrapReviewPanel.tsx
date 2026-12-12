@@ -106,16 +106,24 @@ export function BootstrapReviewPanel({ project, stage, onChanged }: Props) {
           return;
         }
       }
-      await api.promoteCandidate(cand.id, {
-        stage_id: stage?.id ?? null,
+      const durationSec = reviewStartedAt
+        ? Math.max(0.1, Number(((Date.now() - reviewStartedAt) / 1000).toFixed(1)))
+        : null;
+      // Fatos de manifesto valem para o projeto inteiro (stage_id = null)
+      const res = await api.promoteCandidate(cand.id, {
+        stage_id: null,
         title: edited ? editTitle.trim() : undefined,
         payload: edited ? parsedPayload : undefined,
+        review_duration_seconds: durationSec,
       });
       setEditingId(null);
+      setReviewStartedAt(Date.now());
       setFeedback(
-        edited
-          ? "Candidato editado e promovido (ainda não conferido)."
-          : "Candidato promovido com evidência vinculada (ainda não conferido)."
+        res.details?.payload_edited
+          ? "Candidato promovido com conteúdo editado (DERIVED_FROM — fora da meta SUPPORTS)."
+          : edited
+            ? "Candidato editado e promovido para todo o projeto (ainda não conferido)."
+            : "Candidato promovido para todo o projeto com evidência vinculada (ainda não conferido)."
       );
       await loadBatch();
       await onChanged?.();
@@ -130,8 +138,12 @@ export function BootstrapReviewPanel({ project, stage, onChanged }: Props) {
     setBusy(true);
     setFeedback(null);
     try {
-      await api.dismissCandidate(cand.id);
+      const durationSec = reviewStartedAt
+        ? Math.max(0.1, Number(((Date.now() - reviewStartedAt) / 1000).toFixed(1)))
+        : null;
+      await api.dismissCandidate(cand.id, durationSec);
       if (editingId === cand.id) setEditingId(null);
+      setReviewStartedAt(Date.now());
       setFeedback("Candidato descartado (só reaparece se o trecho mudar).");
       await loadBatch();
     } catch (err) {
@@ -140,8 +152,6 @@ export function BootstrapReviewPanel({ project, stage, onChanged }: Props) {
       setBusy(false);
     }
   };
-
-  const elapsedSec = reviewStartedAt ? Math.max(1, Math.round((Date.now() - reviewStartedAt) / 1000)) : null;
 
   return (
     <div className="rounded-xl border border-borderSubtle bg-panel p-5 shadow-card">
@@ -161,8 +171,10 @@ export function BootstrapReviewPanel({ project, stage, onChanged }: Props) {
             <span className="rounded-md bg-canvas px-2 py-1">Promovidos: {batch.summary.promoted}</span>
             <span className="rounded-md bg-canvas px-2 py-1">Editados: {batch.summary.edited_count}</span>
             <span className="rounded-md bg-canvas px-2 py-1">Descartados: {batch.summary.dismissed}</span>
-            {elapsedSec !== null && batch.summary.suggested > 0 && (
-              <span className="rounded-md bg-canvas px-2 py-1">Sessão: {elapsedSec}s</span>
+            {batch.summary.avg_review_seconds != null && (
+              <span className="rounded-md bg-canvas px-2 py-1">
+                Média revisão: {batch.summary.avg_review_seconds}s
+              </span>
             )}
           </div>
         )}

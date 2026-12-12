@@ -217,4 +217,30 @@ describe("ProjectOverview e Central de Próximas Ações", () => {
       )
     );
   });
+
+  it("exibe o cartão de Início Rápido estilo VS Code quando não há projeto cadastrado", () => {
+    renderOverview({ project: null, stage: null });
+
+    expect(screen.getByText(/Comece por aqui/i)).toBeTruthy();
+    const cta = screen.getByRole("button", { name: /Criar Novo Projeto/i });
+    fireEvent.click(cta);
+
+    expect(screen.getByPlaceholderText(/Nome do projeto/i)).toBeTruthy();
+  });
+
+  it("destaca a criação da primeira etapa quando há projeto mas ainda sem etapa", () => {
+    renderOverview({ project: sampleProject, stage: null });
+
+    expect(screen.getByText(/Projeto criado: context-cockpit/i)).toBeTruthy();
+    const cta = screen.getByRole("button", { name: /Criar Primeira Etapa/i });
+    fireEvent.click(cta);
+
+    expect(screen.getByPlaceholderText(/Nome da etapa/i)).toBeTruthy();
+  });
+
+  it("abre o formulário de novo projeto automaticamente quando acionado pelo atalho global", () => {
+    renderOverview({ openNewProjectNonce: 1 });
+
+    expect(screen.getByPlaceholderText(/Nome do projeto/i)).toBeTruthy();
+  });
 });

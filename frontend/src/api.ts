@@ -185,15 +185,23 @@ export const api = {
       title?: string;
       payload?: Record<string, unknown>;
       mandatory?: boolean;
+      review_duration_seconds?: number | null;
     }
   ) =>
-    request<{ status: string; message: string; data: unknown; details?: { was_edited?: boolean } }>(
-      `/candidates/${candidateId}/promote`,
-      { method: "POST", body: JSON.stringify(body) }
-    ),
-  dismissCandidate: (candidateId: string) =>
+    request<{
+      status: string;
+      message: string;
+      data: unknown;
+      details?: { was_edited?: boolean; payload_edited?: boolean; evidence_relation?: string };
+    }>(`/candidates/${candidateId}/promote`, { method: "POST", body: JSON.stringify(body) }),
+  dismissCandidate: (candidateId: string, reviewDurationSeconds?: number | null) =>
     request<{ status: string; message: string; data: DiscoveredCandidateRecord | null }>(
       `/candidates/${candidateId}/dismiss`,
-      { method: "POST" }
+      {
+        method: "POST",
+        body: JSON.stringify({
+          review_duration_seconds: reviewDurationSeconds ?? null,
+        }),
+      }
     ),
 };

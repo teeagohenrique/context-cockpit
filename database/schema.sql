@@ -2,7 +2,7 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -246,6 +246,8 @@ CREATE TABLE IF NOT EXISTS discovered_candidates (
     status TEXT NOT NULL DEFAULT 'suggested'
         CHECK (status IN ('suggested', 'promoted', 'dismissed')),
     was_edited INTEGER NOT NULL DEFAULT 0,
+    payload_edited INTEGER NOT NULL DEFAULT 0,
+    review_duration_seconds REAL NULL,
     promoted_item_id TEXT NULL REFERENCES context_items(id) ON DELETE SET NULL,
     evidence_id TEXT NULL REFERENCES evidence(id) ON DELETE SET NULL,
     discovered_at TEXT NOT NULL,

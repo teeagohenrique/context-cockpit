@@ -922,10 +922,11 @@ class CockpitRepository:
                     INSERT INTO discovered_candidates (
                         id, project_id, source_root, relative_path, source_hash,
                         excerpt, excerpt_hash, candidate_type, title, payload_json,
-                        scope_json, status, was_edited, promoted_item_id, evidence_id,
+                        scope_json, status, was_edited, payload_edited,
+                        review_duration_seconds, promoted_item_id, evidence_id,
                         discovered_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         candidate.id,
@@ -941,6 +942,8 @@ class CockpitRepository:
                         json.dumps(candidate.scope, ensure_ascii=False),
                         candidate.status.value,
                         int(candidate.was_edited),
+                        int(candidate.payload_edited),
+                        candidate.review_duration_seconds,
                         candidate.promoted_item_id,
                         candidate.evidence_id,
                         candidate.discovered_at,
@@ -1022,6 +1025,8 @@ class CockpitRepository:
         *,
         status: CandidateStatus,
         was_edited: bool | None = None,
+        payload_edited: bool | None = None,
+        review_duration_seconds: float | None = None,
         promoted_item_id: str | None = None,
         evidence_id: str | None = None,
     ) -> DiscoveredCandidate | None:
@@ -1033,6 +1038,14 @@ class CockpitRepository:
             if existing is None:
                 return None
             new_edited = int(was_edited) if was_edited is not None else existing["was_edited"]
+            new_payload_edited = (
+                int(payload_edited) if payload_edited is not None else existing["payload_edited"]
+            )
+            new_duration = (
+                review_duration_seconds
+                if review_duration_seconds is not None
+                else existing["review_duration_seconds"]
+            )
             new_item_id = (
                 promoted_item_id if promoted_item_id is not None else existing["promoted_item_id"]
             )
@@ -1040,10 +1053,20 @@ class CockpitRepository:
             conn.execute(
                 """
                 UPDATE discovered_candidates
-                SET status = ?, was_edited = ?, promoted_item_id = ?, evidence_id = ?, updated_at = ?
+                SET status = ?, was_edited = ?, payload_edited = ?, review_duration_seconds = ?,
+                    promoted_item_id = ?, evidence_id = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (status.value, new_edited, new_item_id, new_ev_id, now, candidate_id),
+                (
+                    status.value,
+                    new_edited,
+                    new_payload_edited,
+                    new_duration,
+                    new_item_id,
+                    new_ev_id,
+                    now,
+                    candidate_id,
+                ),
             )
             row = conn.execute(
                 "SELECT * FROM discovered_candidates WHERE id = ?", (candidate_id,)
@@ -1066,6 +1089,8 @@ class CockpitRepository:
             scope=json.loads(row["scope_json"]),
             status=CandidateStatus(row["status"]),
             was_edited=bool(row["was_edited"]),
+            payload_edited=bool(row["payload_edited"]),
+            review_duration_seconds=row["review_duration_seconds"],
             promoted_item_id=row["promoted_item_id"],
             evidence_id=row["evidence_id"],
             discovered_at=row["discovered_at"],

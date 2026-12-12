@@ -305,3 +305,69 @@ def test_repromoting_updated_candidate_supersedes_previous_item(tmp_path: Path) 
     assert old_item is not None
     assert old_item.lifecycle_state == LifecycleState.SUPERSEDED
 
+
+def test_project_level_promotion_payload_edit_derived_from_and_persisted_review_duration(
+    tmp_path: Path,
+) -> None:
+    from cockpit.domain.enums import EvidenceRelationType, RouteType, SelectionDecision
+    from cockpit.domain.models import Stage
+    from cockpit.services.compiler import ContextCompiler
+
+    repo_root = tmp_path / "three_fixes_repo"
+    _create_sample_repo(repo_root)
+
+    db = Database(tmp_path / "cockpit.db")
+    store = CockpitRepository(db)
+    gov = GovernanceService(store)
+    compiler = ContextCompiler(store)
+
+    project = store.create_project(Project(name="ThreeFixes", north_star="Validar 3 correções"))
+    store.create_stage(
+        Stage(project_id=project.id, title="Etapa 1", objective="Obj 1", scope=["python"])
+    )
+    stg2 = store.create_stage(
+        Stage(project_id=project.id, title="Etapa 2", objective="Obj 2", scope=["python"])
+    )
+
+    cands = gov.scan_project_manifests(project.id, repo_root).data or []
+    py_cand = next(c for c in cands if "Restrição de runtime Python" in c.title)
+    deps_cand = next(c for c in cands if "Dependências principais Python" in c.title)
+
+    # 1) Promover com stage_id=None -> deve aparecer na compilação da Etapa 2!
+    prom_ok = gov.promote_candidate(py_cand.id, stage_id=None, review_duration_seconds=12.5)
+    assert prom_ok.status == ServiceStatus.OK and prom_ok.data is not None
+    assert prom_ok.data.stage_id is None
+    assert prom_ok.details["evidence_relation"] == EvidenceRelationType.SUPPORTS.value
+    assert prom_ok.details["counts_toward_provenance_goal"] is True
+
+    compiled_stg2 = compiler.compile_route(stg2.id, route=RouteType.FOCUS, budget_limit=1200)
+    included_ids = {
+        c.entity_id for c in compiled_stg2.candidates if c.decision == SelectionDecision.INCLUDED
+    }
+    assert prom_ok.data.id in included_ids
+
+    # 2) Editar o PAYLOAD -> relação deve ser DERIVED_FROM (não SUPPORTS) e fora da meta
+    prom_edited = gov.promote_candidate(
+        deps_cand.id,
+        stage_id=None,
+        payload={"dependencies": ["outra-lib-divergente"]},
+        review_duration_seconds=27.5,
+    )
+    assert prom_edited.status == ServiceStatus.OK and prom_edited.data is not None
+    assert prom_edited.details["payload_edited"] is True
+    assert prom_edited.details["evidence_relation"] == EvidenceRelationType.DERIVED_FROM.value
+    assert prom_edited.details["counts_toward_provenance_goal"] is False
+
+    links = store.list_evidence_links_for_evidence(prom_edited.details["evidence_id"])
+    assert len(links) == 1
+    assert links[0].relation_type == EvidenceRelationType.DERIVED_FROM
+
+    # 3) Resumo persistido no banco: avg_review_seconds = (12.5 + 27.5)/2 = 20.0 e só 1 conta como SUPPORTS
+    review_res = gov.list_candidates_for_review(project.id)
+    assert review_res.data is not None
+    summary = review_res.data["summary"]
+    assert summary["promoted"] == 2
+    assert summary["promoted_with_supporting_evidence"] == 1
+    assert summary["avg_review_seconds"] == 20.0
+
+

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ShieldCheck,
   RefreshCw,
@@ -49,6 +49,9 @@ interface Props {
   onCreateDecision: (statement: string, rationale: string) => Promise<void>;
   onToggleSkill: (skillId: string, enabled: boolean) => Promise<void>;
   onVerifySources: () => Promise<void>;
+  onCandidatesChanged?: () => Promise<void> | void;
+  openNewProjectNonce?: number;
+  openNewStageNonce?: number;
   verifyMessage: string | null;
 }
 
@@ -68,11 +71,28 @@ export function ProjectOverview({
   onCreateDecision,
   onToggleSkill,
   onVerifySources,
+  onCandidatesChanged,
+  openNewProjectNonce = 0,
+  openNewStageNonce = 0,
   verifyMessage,
 }: Props) {
   const { t, locale } = useI18n();
   const [showNewProject, setShowNewProject] = useState(false);
   const [showNewStage, setShowNewStage] = useState(false);
+
+  useEffect(() => {
+    if (openNewProjectNonce > 0) {
+      setShowNewProject(true);
+      setShowNewStage(false);
+    }
+  }, [openNewProjectNonce]);
+
+  useEffect(() => {
+    if (openNewStageNonce > 0) {
+      setShowNewStage(true);
+      setShowNewProject(false);
+    }
+  }, [openNewStageNonce]);
 
   const [newPrjName, setNewPrjName] = useState("");
   const [newPrjStar, setNewPrjStar] = useState("");
@@ -242,6 +262,112 @@ export function ProjectOverview({
           </button>
         </div>
       </div>
+
+      {/* Painel de Início Rápido orientado à ação (estilo VS Code) quando falta projeto ou etapa */}
+      {(!project || !stage) && (
+        <section
+          aria-labelledby="quick-start-heading"
+          className="rounded-xl border border-brand-500/40 bg-panel p-5 shadow-card"
+        >
+          <div className="mb-4">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-600/15 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-brand-600 dark:text-brand-400">
+              <Compass className="h-3.5 w-3.5" /> {t.overview.quickStartTitle}
+            </span>
+            <h2
+              id="quick-start-heading"
+              className="mt-2 font-display text-base font-bold text-ink-primary"
+            >
+              {t.overview.quickStartSubtitle}
+            </h2>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            {/* Passo 1: Projeto */}
+            <div
+              className={`flex flex-col justify-between gap-3 rounded-lg border p-4 text-xs ${
+                !project
+                  ? "border-brand-500/60 bg-canvas ring-1 ring-brand-500/20"
+                  : "border-emerald-500/40 bg-emerald-500/5"
+              }`}
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5 font-semibold text-ink-primary">
+                  {project ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <FolderPlus className="h-4 w-4 shrink-0 text-brand-600 dark:text-brand-400" />
+                  )}
+                  <span>{t.overview.quickStartStep1Title}</span>
+                </div>
+                <p className="leading-relaxed text-ink-secondary">
+                  {project
+                    ? `${t.overview.quickStartStep1Done}: ${project.name}`
+                    : t.overview.quickStartStep1Desc}
+                </p>
+              </div>
+              {!project && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowNewProject(true);
+                    setShowNewStage(false);
+                  }}
+                  className="flex items-center justify-center gap-1.5 rounded-lg bg-brand-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500 focus:ring-offset-1"
+                >
+                  <FolderPlus className="h-3.5 w-3.5" /> {t.overview.quickStartStep1Cta}
+                </button>
+              )}
+            </div>
+
+            {/* Passo 2: Primeira Etapa */}
+            <div
+              className={`flex flex-col justify-between gap-3 rounded-lg border p-4 text-xs ${
+                project && !stage
+                  ? "border-brand-500/60 bg-canvas ring-1 ring-brand-500/20"
+                  : "border-borderSubtle bg-canvas/60"
+              }`}
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5 font-semibold text-ink-primary">
+                  <ListPlus className="h-4 w-4 shrink-0 text-brand-600 dark:text-brand-400" />
+                  <span>{t.overview.quickStartStep2Title}</span>
+                </div>
+                <p className="leading-relaxed text-ink-secondary">
+                  {project ? t.overview.quickStartStep2Desc : t.overview.quickStartStep2Waiting}
+                </p>
+              </div>
+              {project && !stage && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowNewStage(true);
+                    setShowNewProject(false);
+                  }}
+                  className="flex items-center justify-center gap-1.5 rounded-lg bg-brand-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500 focus:ring-offset-1"
+                >
+                  <ListPlus className="h-3.5 w-3.5" /> {t.overview.quickStartStep2Cta}
+                </button>
+              )}
+            </div>
+
+            {/* Passo 3: Pasta local opcional */}
+            <div className="flex flex-col justify-between gap-3 rounded-lg border border-borderSubtle bg-canvas/60 p-4 text-xs">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5 font-semibold text-ink-primary">
+                  <ShieldCheck className="h-4 w-4 shrink-0 text-ink-muted" />
+                  <span>{t.overview.quickStartStep3Title}</span>
+                </div>
+                <p className="leading-relaxed text-ink-secondary">
+                  {t.overview.quickStartStep3Desc}
+                </p>
+              </div>
+              <span className="text-[11px] font-medium text-ink-muted">
+                {t.overview.quickStartStep3Ready}
+              </span>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Formulários expansíveis */}
       {showNewProject && (
@@ -541,9 +667,16 @@ export function ProjectOverview({
       )}
 
       {/* Descoberta de Contexto Read-only (Marco 4A — opcional, sem funil obrigatório) */}
-      {project && <BootstrapReviewPanel project={project} stage={stage} />}
+      {project && (
+        <BootstrapReviewPanel
+          project={project}
+          stage={stage}
+          onChanged={onCandidatesChanged}
+        />
+      )}
 
       {/* Skills */}
+      {project && (
       <div className="rounded-xl border border-borderSubtle bg-panel p-5 shadow-card">
         <h2 className="mb-1 flex items-center gap-2 font-display text-sm font-semibold text-ink-primary">
           <ShieldCheck className="h-4 w-4 text-brand-600 dark:text-brand-400" />{" "}
@@ -579,6 +712,7 @@ export function ProjectOverview({
           ))}
         </div>
       </div>
+      )}
 
       {graph && graph.warnings.length > 0 && (
         <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-800 dark:text-amber-200">

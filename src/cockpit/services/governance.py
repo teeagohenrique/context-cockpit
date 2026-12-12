@@ -718,12 +718,23 @@ class GovernanceService:
                 message=f"Projeto não encontrado: {project_id}",
             )
         all_candidates = self.repo.list_discovered_candidates(project_id)
+        durations = [
+            c.review_duration_seconds
+            for c in all_candidates
+            if c.review_duration_seconds is not None
+        ]
         summary = {
             "total": len(all_candidates),
             "suggested": sum(1 for c in all_candidates if c.status == CandidateStatus.SUGGESTED),
             "promoted": sum(1 for c in all_candidates if c.status == CandidateStatus.PROMOTED),
+            "promoted_with_supporting_evidence": sum(
+                1
+                for c in all_candidates
+                if c.status == CandidateStatus.PROMOTED and not c.payload_edited
+            ),
             "dismissed": sum(1 for c in all_candidates if c.status == CandidateStatus.DISMISSED),
             "edited_count": sum(1 for c in all_candidates if c.was_edited),
+            "avg_review_seconds": round(sum(durations) / len(durations), 1) if durations else None,
         }
 
         filtered = [c for c in all_candidates if c.status == status]
@@ -789,6 +800,7 @@ class GovernanceService:
         scope: list[str] | None = None,
         mandatory: bool = False,
         author: str = "human",
+        review_duration_seconds: float | None = None,
     ) -> ServiceResult[ContextItem]:
         """Promove um candidato individual para context_items (approved + unverified) com Evidence vinculada."""
         cand = self.repo.get_discovered_candidate(candidate_id)
@@ -810,9 +822,10 @@ class GovernanceService:
         final_title = title.strip() if title is not None else cand.title
         final_payload = payload if payload is not None else cand.payload
         final_scope = scope if scope is not None else cand.scope
+        payload_edited = final_payload != cand.payload
         was_edited = (
             final_title != cand.title
-            or final_payload != cand.payload
+            or payload_edited
             or final_scope != cand.scope
         )
         previous_item_id = cand.promoted_item_id
@@ -839,6 +852,14 @@ class GovernanceService:
                 previous_item_id, lifecycle_state=LifecycleState.SUPERSEDED
             )
 
+        ev_relation = (
+            EvidenceRelationType.DERIVED_FROM if payload_edited else EvidenceRelationType.SUPPORTS
+        )
+        ev_notes = (
+            f"Derivado com edição de conteúdo pelo humano (não conta como SUPPORTS). Trecho original: {cand.excerpt}"
+            if payload_edited
+            else f"Trecho extraído: {cand.excerpt}"
+        )
         ev = self.repo.create_evidence(
             Evidence(
                 project_id=cand.project_id,
@@ -847,31 +868,45 @@ class GovernanceService:
                 source_root=cand.source_root,
                 content_hash=cand.source_hash,
                 verification_method="manifest_scanner_v1",
-                notes=f"Trecho extraído: {cand.excerpt}",
+                notes=ev_notes,
             )
         )
         self.repo.link_evidence(
             ContextItemEvidence(
                 evidence_id=ev.id,
                 context_item_id=reg_res.data.id,
-                relation_type=EvidenceRelationType.SUPPORTS,
+                relation_type=ev_relation,
             )
         )
         self.repo.update_discovered_candidate(
             cand.id,
             status=CandidateStatus.PROMOTED,
             was_edited=was_edited,
+            payload_edited=payload_edited,
+            review_duration_seconds=review_duration_seconds,
             promoted_item_id=reg_res.data.id,
             evidence_id=ev.id,
         )
         return ServiceResult(
             status=ServiceStatus.OK,
-            message="Candidato promovido com evidência vinculada (verification_state = unverified).",
+            message=(
+                "Candidato promovido com conteúdo editado (relação DERIVED_FROM; fora da meta SUPPORTS)."
+                if payload_edited
+                else "Candidato promovido com evidência vinculada (verification_state = unverified)."
+            ),
             data=reg_res.data,
-            details={"evidence_id": ev.id, "was_edited": was_edited},
+            details={
+                "evidence_id": ev.id,
+                "was_edited": was_edited,
+                "payload_edited": payload_edited,
+                "evidence_relation": ev_relation.value,
+                "counts_toward_provenance_goal": not payload_edited,
+            },
         )
 
-    def dismiss_candidate(self, candidate_id: str) -> ServiceResult[DiscoveredCandidate]:
+    def dismiss_candidate(
+        self, candidate_id: str, *, review_duration_seconds: float | None = None
+    ) -> ServiceResult[DiscoveredCandidate]:
         """Descarta um candidato sugerido; ele só reaparece se o excerpt_hash do trecho mudar (ADR-013)."""
         cand = self.repo.get_discovered_candidate(candidate_id)
         if not cand:
@@ -886,7 +921,9 @@ class GovernanceService:
                 data=cand,
             )
         updated = self.repo.update_discovered_candidate(
-            candidate_id, status=CandidateStatus.DISMISSED
+            candidate_id,
+            status=CandidateStatus.DISMISSED,
+            review_duration_seconds=review_duration_seconds,
         )
         return ServiceResult(
             status=ServiceStatus.OK,

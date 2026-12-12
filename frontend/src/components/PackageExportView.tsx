@@ -1,5 +1,14 @@
 import { useState } from "react";
-import { Copy, Check, FileJson, FileText, Download } from "lucide-react";
+import {
+  Copy,
+  Check,
+  FileJson,
+  FileText,
+  Download,
+  ArrowRight,
+  ClipboardList,
+  ListPlus,
+} from "lucide-react";
 import type { PackageDiff, PackageRecord } from "../types";
 import { useI18n } from "../contexts/I18nContext";
 
@@ -8,10 +17,19 @@ interface Props {
   activePackage: PackageRecord | null;
   diff: PackageDiff | null;
   onSelectPackage: (pkg: PackageRecord) => void;
+  onGoToOutcomes?: () => void;
+  onGoToNextStage?: () => void;
 }
 
-export function PackageExportView({ packages, activePackage, diff, onSelectPackage }: Props) {
-  const { t } = useI18n();
+export function PackageExportView({
+  packages,
+  activePackage,
+  diff,
+  onSelectPackage,
+  onGoToOutcomes,
+  onGoToNextStage,
+}: Props) {
+  const { t, locale } = useI18n();
   const [format, setFormat] = useState<"markdown" | "json">("markdown");
   const [copied, setCopied] = useState(false);
   const [hashCopied, setHashCopied] = useState(false);
@@ -129,6 +147,47 @@ export function PackageExportView({ packages, activePackage, diff, onSelectPacka
           </button>
         </div>
       </div>
+
+      {/* Próximo passo do ciclo contínuo (evita sensação de beco sem saída em Pacotes) */}
+      {(onGoToOutcomes || onGoToNextStage) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brand-500/40 bg-panel p-4 shadow-card">
+          <div className="space-y-0.5 text-xs">
+            <p className="font-semibold text-ink-primary">
+              {locale === "en"
+                ? "Next step in the continuous cycle"
+                : "Próximo passo do ciclo contínuo"}
+            </p>
+            <p className="text-ink-secondary">
+              {locale === "en"
+                ? "Copy the Markdown above, run it in your AI assistant, then log the outcome or open the next stage."
+                : "Copie o Markdown acima, execute na sua IA e depois registre o retorno em Resultados ou abra a próxima etapa."}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {onGoToOutcomes && (
+              <button
+                type="button"
+                onClick={onGoToOutcomes}
+                className="flex items-center gap-1.5 rounded-lg bg-brand-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500"
+              >
+                <ClipboardList className="h-3.5 w-3.5" />
+                {locale === "en" ? "Log in Outcomes" : "Registrar em Resultados"}
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {onGoToNextStage && (
+              <button
+                type="button"
+                onClick={onGoToNextStage}
+                className="flex items-center gap-1.5 rounded-lg border border-borderSubtle bg-canvas px-3.5 py-2 text-xs font-semibold text-ink-primary transition hover:border-brand-500 focus:outline-none focus:ring-2 focus:ring-brand-500"
+              >
+                <ListPlus className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />
+                {locale === "en" ? "Create Next Stage" : "Criar próxima etapa"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {diff && (
         <div className="rounded-xl border border-borderSubtle bg-panel p-4 text-xs shadow-card">

@@ -93,4 +93,28 @@ describe("PackageExportView (exportação imutável, hash e diff)", () => {
     fireEvent.change(screen.getByRole("combobox"), { target: { value: "pkg_v1" } });
     expect(onSelectPackage).toHaveBeenCalledWith(pkgV1);
   });
+
+  it("exibe botões de continuação do ciclo contínuo (Resultados e Próxima Etapa)", () => {
+    window.localStorage.removeItem("cockpit_locale");
+    const onGoToOutcomes = vi.fn();
+    const onGoToNextStage = vi.fn();
+    render(
+      <I18nProvider>
+        <PackageExportView
+          packages={[pkgV1]}
+          activePackage={pkgV1}
+          diff={null}
+          onSelectPackage={vi.fn()}
+          onGoToOutcomes={onGoToOutcomes}
+          onGoToNextStage={onGoToNextStage}
+        />
+      </I18nProvider>
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Registrar em Resultados/i }));
+    expect(onGoToOutcomes).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Criar próxima etapa/i }));
+    expect(onGoToNextStage).toHaveBeenCalledTimes(1);
+  });
 });

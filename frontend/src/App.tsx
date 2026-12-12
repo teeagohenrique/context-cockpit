@@ -10,6 +10,7 @@ import {
   Moon,
   HardDrive,
   Languages,
+  FolderPlus,
 } from "lucide-react";
 import { BrandLogo } from "./components/BrandLogo";
 import { useTheme } from "./contexts/ThemeContext";
@@ -60,9 +61,11 @@ export default function App() {
   const [verifyMessage, setVerifyMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
+  const [openNewProjectNonce, setOpenNewProjectNonce] = useState(0);
+  const [openNewStageNonce, setOpenNewStageNonce] = useState(0);
   const [guideOpen, setGuideOpen] = useState<boolean>(() => {
     try {
-      return window.localStorage.getItem("cockpit_guide_seen") !== "1";
+      return window.localStorage.getItem("cockpit_guide_seen_v2") !== "1";
     } catch {
       return false;
     }
@@ -71,7 +74,7 @@ export default function App() {
   const closeGuide = () => {
     setGuideOpen(false);
     try {
-      window.localStorage.setItem("cockpit_guide_seen", "1");
+      window.localStorage.setItem("cockpit_guide_seen_v2", "1");
     } catch {
       // Ignora indisponibilidade de localStorage
     }
@@ -139,6 +142,7 @@ export default function App() {
         setGraph(null);
         setCompiled(null);
         setPackages([]);
+        setTab("overview");
       }
     },
     [projects, budgetLimit, route, loadStageData]
@@ -151,6 +155,8 @@ export default function App() {
         setProjects(list);
         if (list.length > 0) {
           await selectProjectById(list[0].id, list);
+        } else {
+          setTab("overview");
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : "Não foi possível conectar à API local.");
@@ -359,6 +365,18 @@ export default function App() {
                 </select>
               </div>
             )}
+            <button
+              type="button"
+              onClick={() => {
+                setTab("overview");
+                setOpenNewProjectNonce((n) => n + 1);
+              }}
+              aria-label={t.overview.createProjectTitle}
+              className="flex items-center gap-1.5 rounded-lg border border-brand-500/60 bg-brand-600/15 px-2.5 py-1.5 text-xs font-semibold text-ink-primary transition hover:bg-brand-600 hover:text-white focus:outline-none focus:ring-2 focus:ring-brand-500"
+            >
+              <FolderPlus className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />
+              <span>{t.overview.newProjectBtn}</span>
+            </button>
             {stages.length > 0 && (
               <div className="flex items-center gap-1.5">
                 <span className="hidden text-[11px] font-medium text-ink-muted sm:inline">
@@ -471,6 +489,12 @@ export default function App() {
             setVerifyMessage(res.message);
             await loadStageData(project, stage, budgetLimit, route, overrides);
           }}
+          onCandidatesChanged={async () => {
+            if (!project || !stage) return;
+            await loadStageData(project, stage, budgetLimit, route, overrides);
+          }}
+          openNewProjectNonce={openNewProjectNonce}
+          openNewStageNonce={openNewStageNonce}
         />
       )}
 
@@ -517,6 +541,11 @@ export default function App() {
           onSelectPackage={async (pkg) => {
             setActivePackage(pkg);
             setOutcomes(await api.listOutcomes(pkg.id));
+          }}
+          onGoToOutcomes={() => setTab("outcomes")}
+          onGoToNextStage={() => {
+            setTab("overview");
+            setOpenNewStageNonce((n) => n + 1);
           }}
         />
       )}

@@ -270,6 +270,23 @@ export const ptBR = {
     skillsEmpty: "Nenhuma skill cadastrada ainda.",
     skillEnabled: "Ativa",
     skillDisabled: "Inativa",
+    quickStartTitle: "Comece por aqui",
+    quickStartSubtitle:
+      "A descrição do projeto e da primeira etapa são a base de tudo no Cockpit.",
+    quickStartStep1Title: "1. Criar novo projeto",
+    quickStartStep1Desc:
+      "Defina o nome e a Estrela Norte (o objetivo principal que guia todas as decisões).",
+    quickStartStep1Done: "Projeto criado",
+    quickStartStep1Cta: "Criar Novo Projeto",
+    quickStartStep2Title: "2. Definir primeira etapa",
+    quickStartStep2Desc:
+      "Descreva o que você vai resolver agora e as palavras-chave de escopo.",
+    quickStartStep2Waiting: "Disponível logo após criar o projeto.",
+    quickStartStep2Cta: "Criar Primeira Etapa",
+    quickStartStep3Title: "3. Conectar pasta local (opcional)",
+    quickStartStep3Desc:
+      "Se quiser, autorize a leitura read-only de manifestos no cartão de Descoberta abaixo.",
+    quickStartStep3Ready: "Opcional — sem funil obrigatório.",
   },
   packageExport: {
     emptyState: "Nenhum pacote aprovado ainda. Vá até a Sala de decisão para aprovar e congelar o primeiro snapshot.",

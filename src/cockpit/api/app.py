@@ -134,6 +134,11 @@ class CandidatePromoteRequest(BaseModel):
     scope: list[str] | None = None
     mandatory: bool = False
     author: str = "human"
+    review_duration_seconds: float | None = Field(default=None, ge=0)
+
+
+class CandidateDismissRequest(BaseModel):
+    review_duration_seconds: float | None = Field(default=None, ge=0)
 
 
 def create_app(db_path: str | Path | None = None) -> FastAPI:
@@ -638,6 +643,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             scope=body.scope,
             mandatory=body.mandatory,
             author=body.author,
+            review_duration_seconds=body.review_duration_seconds,
         )
         if res.status.value == "not_found":
             raise HTTPException(status_code=404, detail=res.message)
@@ -648,8 +654,13 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         return res.model_dump()
 
     @app.post("/api/candidates/{candidate_id}/dismiss")
-    def dismiss_candidate(candidate_id: str) -> dict[str, Any]:
-        res = gov.dismiss_candidate(candidate_id)
+    def dismiss_candidate(
+        candidate_id: str, body: CandidateDismissRequest | None = None
+    ) -> dict[str, Any]:
+        res = gov.dismiss_candidate(
+            candidate_id,
+            review_duration_seconds=body.review_duration_seconds if body else None,
+        )
         if res.status.value == "not_found":
             raise HTTPException(status_code=404, detail=res.message)
         if res.status.value == "conflict":

@@ -210,6 +210,8 @@ export interface DiscoveredCandidateRecord {
   scope: string[];
   status: "suggested" | "promoted" | "dismissed";
   was_edited: boolean;
+  payload_edited?: boolean;
+  review_duration_seconds?: number | null;
   promoted_item_id: string | null;
   evidence_id: string | null;
   discovered_at: string;
@@ -223,7 +225,9 @@ export interface CandidateBatchResponse {
     total: number;
     suggested: number;
     promoted: number;
+    promoted_with_supporting_evidence?: number;
     dismissed: number;
     edited_count: number;
+    avg_review_seconds?: number | null;
   };
 }

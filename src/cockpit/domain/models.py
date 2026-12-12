@@ -385,6 +385,8 @@ class DiscoveredCandidate(BaseModel):
     scope: list[str] = Field(default_factory=list)
     status: CandidateStatus = CandidateStatus.SUGGESTED
     was_edited: bool = False
+    payload_edited: bool = False
+    review_duration_seconds: float | None = Field(default=None, ge=0)
     promoted_item_id: str | None = None
     evidence_id: str | None = None
     discovered_at: str = Field(default_factory=utc_now_iso)

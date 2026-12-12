@@ -107,11 +107,15 @@ describe("BootstrapReviewPanel (Marco 4A — revisão sem 'Aprovar tudo')", () =
     fireEvent.click(screen.getByRole("button", { name: /Salvar e promover/i }));
 
     await waitFor(() =>
-      expect(api.promoteCandidate).toHaveBeenCalledWith("cnd_1", {
-        stage_id: "stg_1",
-        title: "Python >= 3.11 obrigatório",
-        payload: { requires_python: ">=3.11" },
-      })
+      expect(api.promoteCandidate).toHaveBeenCalledWith(
+        "cnd_1",
+        expect.objectContaining({
+          stage_id: null,
+          title: "Python >= 3.11 obrigatório",
+          payload: { requires_python: ">=3.11" },
+          review_duration_seconds: expect.any(Number),
+        })
+      )
     );
   });
 
@@ -122,6 +126,8 @@ describe("BootstrapReviewPanel (Marco 4A — revisão sem 'Aprovar tudo')", () =
     fireEvent.click(screen.getByRole("button", { name: /Ver sugestão/i }));
     fireEvent.click(screen.getByRole("button", { name: /Descartar/i }));
 
-    await waitFor(() => expect(api.dismissCandidate).toHaveBeenCalledWith("cnd_1"));
+    await waitFor(() =>
+      expect(api.dismissCandidate).toHaveBeenCalledWith("cnd_1", expect.any(Number))
+    );
   });
 });

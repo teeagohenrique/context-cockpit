@@ -270,6 +270,23 @@ export const en = {
     skillsEmpty: "No skills registered yet.",
     skillEnabled: "Enabled",
     skillDisabled: "Disabled",
+    quickStartTitle: "Start here",
+    quickStartSubtitle:
+      "Your project description and first stage are the foundation of everything in Cockpit.",
+    quickStartStep1Title: "1. Create a new project",
+    quickStartStep1Desc:
+      "Set the project name and North Star (the main goal guiding every decision).",
+    quickStartStep1Done: "Project created",
+    quickStartStep1Cta: "Create New Project",
+    quickStartStep2Title: "2. Define the first stage",
+    quickStartStep2Desc:
+      "Describe what you are solving right now and its scope keywords.",
+    quickStartStep2Waiting: "Available right after creating the project.",
+    quickStartStep2Cta: "Create First Stage",
+    quickStartStep3Title: "3. Connect local folder (optional)",
+    quickStartStep3Desc:
+      "Optionally authorize read-only manifest inspection in the Discovery card below.",
+    quickStartStep3Ready: "Optional — no mandatory funnel.",
   },
   packageExport: {
     emptyState: "No approved package yet. Go to the Decision Room to approve and freeze your first snapshot.",
