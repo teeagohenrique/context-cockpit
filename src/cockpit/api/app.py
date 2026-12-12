@@ -106,6 +106,9 @@ class OutcomeCreateRequest(BaseModel):
     tests_summary: str = ""
     actual_tokens: int | None = Field(default=None, ge=0)
     measurement_source: str | None = None
+    prep_time_minutes: float | None = Field(default=None, ge=0)
+    task_label: str = ""
+    alternative_route_note: str = ""
     missing_context: str = ""
     unnecessary_context: str = ""
     rework_notes: str = ""
@@ -520,6 +523,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 tests_summary=body.tests_summary,
                 actual_tokens=body.actual_tokens,
                 measurement_source=body.measurement_source,
+                prep_time_minutes=body.prep_time_minutes,
+                task_label=body.task_label,
+                alternative_route_note=body.alternative_route_note,
                 missing_context=body.missing_context,
                 unnecessary_context=body.unnecessary_context,
                 rework_notes=body.rework_notes,

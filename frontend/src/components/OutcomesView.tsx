@@ -11,6 +11,9 @@ interface Props {
     tests_summary: string;
     actual_tokens: number | null;
     measurement_source: string | null;
+    prep_time_minutes?: number | null;
+    task_label?: string;
+    alternative_route_note?: string;
     missing_context: string;
     unnecessary_context: string;
     rework_notes: string;
@@ -20,6 +23,9 @@ interface Props {
 export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome }: Props) {
   const [harness, setHarness] = useState("claude-code");
   const [result, setResult] = useState<"success" | "partial" | "failed" | "aborted">("success");
+  const [taskLabel, setTaskLabel] = useState("");
+  const [prepTime, setPrepTime] = useState("");
+  const [altRouteNote, setAltRouteNote] = useState("");
   const [testsSummary, setTestsSummary] = useState("");
   const [actualTokens, setActualTokens] = useState("");
   const [source, setSource] = useState("");
@@ -30,7 +36,7 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
   if (!activePackage) {
     return (
       <div className="mx-auto max-w-4xl p-8 text-center text-sm text-slate-400">
-        Aprove um pacote primeiro para registrar o resultado da execução no harness.
+        Aprove um pacote primeiro para registrar o resultado da execução na IA.
       </div>
     );
   }
@@ -38,17 +44,24 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      const parsedTokens = actualTokens ? Number(actualTokens) : null;
       const ok = await onRecordOutcome({
         harness,
         result,
         tests_summary: testsSummary,
-        actual_tokens: actualTokens ? Number(actualTokens) : null,
-        measurement_source: source || null,
+        actual_tokens: parsedTokens,
+        measurement_source: parsedTokens !== null ? (source.trim() || "manual_log") : (source.trim() || null),
+        prep_time_minutes: prepTime ? Number(prepTime) : null,
+        task_label: taskLabel.trim(),
+        alternative_route_note: altRouteNote.trim(),
         missing_context: missing,
         unnecessary_context: unnecessary,
         rework_notes: rework,
       });
       if (ok) {
+        setTaskLabel("");
+        setPrepTime("");
+        setAltRouteNote("");
         setTestsSummary("");
         setActualTokens("");
         setMissing("");
@@ -73,9 +86,14 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
               Média estimada (Cockpit): <strong>{metrics.efficiency.avg_package_estimated_tokens} tok</strong>
             </p>
             <p className="text-slate-300">
-              Média real (Harness):{" "}
+              Média real (IA):{" "}
               <strong>{metrics.efficiency.avg_harness_actual_tokens ?? "sem medição"}</strong>
             </p>
+            {metrics.efficiency.avg_prep_time_minutes != null && (
+              <p className="text-slate-300">
+                Tempo médio de preparo: <strong>{metrics.efficiency.avg_prep_time_minutes} min</strong>
+              </p>
+            )}
           </div>
           <div className="rounded-xl border border-borderSubtle bg-panel p-4 text-xs">
             <p className="font-semibold uppercase tracking-wider text-emerald-400">Suficiência</p>
@@ -140,6 +158,21 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
 
         <form onSubmit={handleSubmit} className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
           <input
+            value={taskLabel}
+            onChange={(e) => setTaskLabel(e.target.value)}
+            placeholder="Nome curto da tarefa (ex.: Tarefa #2 — Corrigir login)"
+            className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+          />
+          <input
+            value={prepTime}
+            onChange={(e) => setPrepTime(e.target.value)}
+            type="number"
+            step="0.5"
+            min="0"
+            placeholder="Tempo que você levou preparando (em minutos)"
+            className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+          />
+          <input
             value={harness}
             onChange={(e) => setHarness(e.target.value)}
             placeholder="Qual IA você usou? (ex.: ChatGPT, Claude, Cursor, Gemini)"
@@ -185,6 +218,12 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
             onChange={(e) => setUnnecessary(e.target.value)}
             placeholder="Conteúdo enviado que se mostrou desnecessário"
             className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+          />
+          <input
+            value={altRouteNote}
+            onChange={(e) => setAltRouteNote(e.target.value)}
+            placeholder="A outra rota (Foco ou Cobertura) teria mudado o resultado? (opcional)"
+            className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100 md:col-span-2"
           />
           <textarea
             value={rework}

@@ -644,10 +644,10 @@ class CockpitRepository:
                 """
                 INSERT INTO outcomes (
                     id, package_id, harness, result, tests_summary, actual_tokens,
-                    measurement_source, missing_context, unnecessary_context,
-                    rework_notes, recorded_at
+                    measurement_source, prep_time_minutes, task_label, alternative_route_note,
+                    missing_context, unnecessary_context, rework_notes, recorded_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     outcome.id,
@@ -657,6 +657,9 @@ class CockpitRepository:
                     outcome.tests_summary,
                     outcome.actual_tokens,
                     outcome.measurement_source,
+                    outcome.prep_time_minutes,
+                    outcome.task_label,
+                    outcome.alternative_route_note,
                     outcome.missing_context,
                     outcome.unnecessary_context,
                     outcome.rework_notes,
@@ -854,6 +857,9 @@ class CockpitRepository:
             tests_summary=row["tests_summary"],
             actual_tokens=row["actual_tokens"],
             measurement_source=row["measurement_source"],
+            prep_time_minutes=row["prep_time_minutes"],
+            task_label=row["task_label"],
+            alternative_route_note=row["alternative_route_note"],
             missing_context=row["missing_context"],
             unnecessary_context=row["unnecessary_context"],
             rework_notes=row["rework_notes"],

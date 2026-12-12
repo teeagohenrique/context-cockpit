@@ -402,6 +402,7 @@ class GovernanceService:
             for pkg in pkgs:
                 all_outcomes.extend(self.repo.list_outcomes(pkg.id))
 
+        pkg_by_id = {p.id: p for p in all_packages}
         avg_estimated = (
             round(sum(p.estimated_tokens for p in all_packages) / len(all_packages), 1)
             if all_packages
@@ -413,6 +414,27 @@ class GovernanceService:
                 sum(o.actual_tokens or 0 for o in measured_outcomes) / len(measured_outcomes), 1
             )
             if measured_outcomes
+            else None
+        )
+        paired_avg_estimated = (
+            round(
+                sum(
+                    pkg_by_id[o.package_id].estimated_tokens
+                    for o in measured_outcomes
+                    if o.package_id in pkg_by_id
+                )
+                / len(measured_outcomes),
+                1,
+            )
+            if measured_outcomes
+            else None
+        )
+        timed_outcomes = [o for o in all_outcomes if o.prep_time_minutes is not None]
+        avg_prep_time = (
+            round(
+                sum(o.prep_time_minutes or 0.0 for o in timed_outcomes) / len(timed_outcomes), 2
+            )
+            if timed_outcomes
             else None
         )
         success_count = sum(1 for o in all_outcomes if o.result.value == "success")
@@ -428,8 +450,10 @@ class GovernanceService:
             "efficiency": {
                 "packages_approved": len(all_packages),
                 "avg_package_estimated_tokens": avg_estimated,
+                "paired_avg_estimated_tokens": paired_avg_estimated,
                 "measured_outcomes_count": len(measured_outcomes),
                 "avg_harness_actual_tokens": avg_actual,
+                "avg_prep_time_minutes": avg_prep_time,
                 "total_human_overrides": overrides_total,
             },
             "sufficiency": {

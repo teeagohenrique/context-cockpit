@@ -2,7 +2,7 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -205,6 +205,9 @@ CREATE TABLE IF NOT EXISTS outcomes (
     tests_summary TEXT NOT NULL DEFAULT '',
     actual_tokens INTEGER NULL,
     measurement_source TEXT NULL,
+    prep_time_minutes REAL NULL,
+    task_label TEXT NOT NULL DEFAULT '',
+    alternative_route_note TEXT NOT NULL DEFAULT '',
     missing_context TEXT NOT NULL DEFAULT '',
     unnecessary_context TEXT NOT NULL DEFAULT '',
     rework_notes TEXT NOT NULL DEFAULT '',

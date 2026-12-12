@@ -1035,3 +1035,70 @@ def test_29_secret_in_stage_objective_is_blocked_on_markdown_scan(env) -> None:
     compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
     assert compiled.status == ServiceStatus.INVALID_INPUT
     assert compiled.can_approve is False
+
+
+def test_30_migration_runner_upgrades_v2_db_to_v3(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "legacy_v2.db"
+    # Simula um banco v2 antigo sem as colunas do Marco 3 em outcomes
+    conn = sqlite3.connect(db_file)
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, north_star TEXT, description TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE stages (id TEXT PRIMARY KEY, project_id TEXT, parent_stage_id TEXT, title TEXT, objective TEXT, scope_json TEXT, done_criteria_json TEXT, status TEXT, created_at TEXT, updated_at TEXT);
+        CREATE TABLE packages (id TEXT PRIMARY KEY, stage_id TEXT, version INTEGER, route TEXT, schema_version TEXT, compiler_version TEXT, budget_limit INTEGER, fixed_tokens INTEGER, required_tokens INTEGER, estimated_tokens INTEGER, estimator TEXT, precision TEXT, status TEXT, snapshot_json TEXT, markdown_render TEXT, content_hash TEXT, approved_by TEXT, approved_at TEXT, approval_rationale TEXT, overrides_json TEXT, created_at TEXT);
+        CREATE TABLE outcomes (id TEXT PRIMARY KEY, package_id TEXT, harness TEXT, result TEXT, tests_summary TEXT, actual_tokens INTEGER, measurement_source TEXT, missing_context TEXT, unnecessary_context TEXT, rework_notes TEXT, recorded_at TEXT);
+        PRAGMA user_version = 2;
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(db_file)
+    with db.transaction() as c:
+        version = c.execute("PRAGMA user_version;").fetchone()[0]
+        cols = {row["name"] for row in c.execute("PRAGMA table_info(outcomes);").fetchall()}
+    assert version == 3
+    assert {"prep_time_minutes", "task_label", "alternative_route_note"} <= cols
+
+
+def test_31_outcome_requires_measurement_source_and_computes_paired_metrics(env) -> None:
+    from pydantic import ValidationError
+
+    repo, _, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    approved = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Pacote para teste pareado",
+    )
+    assert approved.data is not None
+
+    with pytest.raises(ValidationError):
+        Outcome(
+            package_id=approved.data.id,
+            harness="claude-code",
+            result=OutcomeResult.SUCCESS,
+            actual_tokens=1500,
+            measurement_source=None,
+        )
+
+    gov.record_outcome(
+        Outcome(
+            package_id=approved.data.id,
+            harness="claude-code",
+            result=OutcomeResult.SUCCESS,
+            actual_tokens=1500,
+            measurement_source="claude_code_status",
+            prep_time_minutes=2.5,
+            task_label="Tarefa #2",
+            alternative_route_note="Foco foi suficiente.",
+        )
+    )
+    metrics = gov.get_project_metrics(project.id)
+    assert metrics.status == ServiceStatus.OK and metrics.data is not None
+    assert metrics.data["efficiency"]["paired_avg_estimated_tokens"] == float(approved.data.estimated_tokens)
+    assert metrics.data["efficiency"]["avg_prep_time_minutes"] == 2.5

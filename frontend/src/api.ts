@@ -140,6 +140,9 @@ export const api = {
       tests_summary: string;
       actual_tokens: number | null;
       measurement_source: string | null;
+      prep_time_minutes?: number | null;
+      task_label?: string;
+      alternative_route_note?: string;
       missing_context: string;
       unnecessary_context: string;
       rework_notes: string;

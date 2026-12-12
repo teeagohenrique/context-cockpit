@@ -274,10 +274,21 @@ class Outcome(BaseModel):
     tests_summary: str = ""
     actual_tokens: int | None = Field(default=None, ge=0)
     measurement_source: str | None = None
+    prep_time_minutes: float | None = Field(default=None, ge=0)
+    task_label: str = ""
+    alternative_route_note: str = ""
     missing_context: str = ""
     unnecessary_context: str = ""
     rework_notes: str = ""
     recorded_at: str = Field(default_factory=utc_now_iso)
+
+    @model_validator(mode="after")
+    def _require_measurement_source_for_actual_tokens(self) -> Outcome:
+        if self.actual_tokens is not None and not (self.measurement_source or "").strip():
+            raise ValueError(
+                "Informe measurement_source sempre que registrar actual_tokens."
+            )
+        return self
 
 
 class CompilationCandidate(BaseModel):

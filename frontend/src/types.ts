@@ -139,6 +139,9 @@ export interface OutcomeRecord {
   tests_summary: string;
   actual_tokens: number | null;
   measurement_source: string | null;
+  prep_time_minutes?: number | null;
+  task_label?: string;
+  alternative_route_note?: string;
   missing_context: string;
   unnecessary_context: string;
   rework_notes: string;
@@ -160,8 +163,10 @@ export interface ProjectMetrics {
   efficiency: {
     packages_approved: number;
     avg_package_estimated_tokens: number;
+    paired_avg_estimated_tokens?: number | null;
     measured_outcomes_count: number;
     avg_harness_actual_tokens: number | null;
+    avg_prep_time_minutes?: number | null;
     total_human_overrides: number;
   };
   sufficiency: {
