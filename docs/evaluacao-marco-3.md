@@ -263,6 +263,30 @@ O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparaç
 | **Contexto ausente** | Nenhum |
 | **Retrabalho** | Sem retrabalho. |
 
+### Tarefa Real #5 — Testes Vitest para `ProjectOverview.tsx` (Governança de Skills ativa + Rota de Cobertura)
+
+| Campo | Valor |
+| :--- | :--- |
+| **Data** | 12 de dezembro de 2026 |
+| **Projeto** | `context-cockpit` |
+| **Etapa** | Testes Vitest para ProjectOverview e Central de Próximas Ações (`stg_74b186e09fdc`) |
+| **Versão do compilador** | `0.2.0` |
+| **Pacote aprovado** | `pkg_151ce1e846ec` (v1) |
+| **Rota escolhida** | `coverage` (`estimated_tokens = 705` vs `focus = 1183` sob `budget_limit = 1200`) |
+| **Skills avaliadas** | Habilitadas 4 skills no projeto (ADR-009): `test-driven-development` (`directly_relevant`), `frontend-design`, `verification-before-completion`, `security-audit-checklist`. Em `coverage`, todas rebaixadas para `N1` (`downgraded_for_coverage`, economizando `478` tok vs `focus`). |
+| **content_hash** | `sha256:16f696a3f9f5ce0d7db090decc9ec770605b5c4ee1d2c336347ceb90c6344c45` |
+| **compilation_fingerprint** | `sha256:58569276e4b99866116860a307fcc9278f49d71b36f413de10191597f89acbdb` |
+| **Tempo de preparação** | `2,5 min` |
+| **Outcome ID** | `out_84b45ae0db7b` |
+| **Harness** | `antigravity-ide` |
+| **Resultado** | `success` |
+| **Testes executados** | `vitest run`: 18 passed (7 files); `tsc && vite build`: `2.58s` com 0 warnings |
+| **actual_tokens** | Não informado pelo harness (`null`, `not_reported_by_harness`) |
+| **Suficiência contextual** | `sufficient` |
+| **Contexto ausente** | Nenhum |
+| **Contexto desnecessário** | Skills sem match de tag (`frontend-design`, `verification-before-completion`, `security-audit-checklist`) entraram em `N1` na Rota de Cobertura — achado real para calibrar o tier de skills após o Marco 3. |
+| **Retrabalho** | Ajuste menor de rótulos `pt-BR.ts` e campos `created_at`/`updated_at` no fixture `Project`. |
+
 ---
 
 ## 10. Perguntas de Análise Pós-Coleta (Obrigatório antes do Marco 4)

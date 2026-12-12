@@ -1,0 +1,220 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "../contexts/I18nContext";
+import { ThemeProvider } from "../contexts/ThemeContext";
+import { ProjectOverview } from "./ProjectOverview";
+import type {
+  CompiledRouteResult,
+  OutcomeRecord,
+  PackageRecord,
+  Project,
+  Stage,
+  StageGraphResponse,
+} from "../types";
+
+const sampleProject: Project = {
+  id: "prj_1",
+  name: "context-cockpit",
+  north_star: "Governar contexto de forma determinística antes de gastar tokens.",
+  description: "",
+  created_at: "2026-12-12T12:00:00Z",
+  updated_at: "2026-12-12T12:00:00Z",
+};
+
+const sampleStage: Stage = {
+  id: "stg_1",
+  project_id: "prj_1",
+  parent_stage_id: null,
+  title: "Etapa ativa",
+  objective: "Validar Central de Próximas Ações",
+  scope: ["frontend", "testing"],
+  done_criteria: ["Testes passando"],
+  status: "active",
+};
+
+const makeCompiled = (hasBlocker: boolean): { focus: CompiledRouteResult; coverage: CompiledRouteResult } => {
+  const base: CompiledRouteResult = {
+    route: "focus",
+    status: hasBlocker ? "conflict" : "ok",
+    can_approve: !hasBlocker,
+    budget_limit: 1200,
+    fixed_tokens: 100,
+    required_tokens: 100,
+    available_tokens: 1000,
+    estimated_tokens: 300,
+    estimator: "heuristic_v1",
+    precision: "estimated",
+    candidates: [],
+    warnings: [],
+    blocking_reasons: hasBlocker ? ["Conflito ativo"] : [],
+    blockers: hasBlocker
+      ? [{ code: "conflict_unresolved", entity_type: "context_item", entity_id: "ctx_1", message: "Conflito ativo" }]
+      : [],
+    snapshot: {},
+    markdown_render: "",
+    content_hash: "sha256:abc",
+    compilation_fingerprint: "sha256:fp",
+  };
+  return { focus: base, coverage: { ...base, route: "coverage" } };
+};
+
+const sampleGraphWithPending: StageGraphResponse = {
+  stage: sampleStage,
+  route: "focus",
+  budgetLimit: 1200,
+  estimatedTokens: 300,
+  status: "needs_review",
+  warnings: [],
+  blockingReasons: [],
+  nodes: [
+    {
+      id: "ctx_pending_1",
+      label: "Fato pendente",
+      nodeType: "hard_fact",
+      lifecycleState: "review_required",
+      verificationState: "unverified",
+      mandatory: false,
+      selected: false,
+      reasonCode: "review_required",
+      reasonText: "Precisa revisar",
+      estimatedTokens: 40,
+      details: {},
+    },
+  ],
+  edges: [],
+  stats: { nodes: 1, edges: 0 },
+};
+
+const samplePackage: PackageRecord = {
+  id: "pkg_1",
+  stage_id: "stg_1",
+  version: 1,
+  route: "coverage",
+  budget_limit: 1200,
+  estimated_tokens: 705,
+  estimator: "heuristic_v1",
+  precision: "estimated",
+  status: "approved",
+  snapshot: {},
+  markdown_render: "# Snapshot",
+  content_hash: "sha256:pkg",
+  approved_by: "human",
+  approved_at: "2026-12-12T12:00:00Z",
+  approval_rationale: "OK",
+  overrides: [],
+  created_at: "2026-12-12T12:00:00Z",
+};
+
+const sampleOutcome: OutcomeRecord = {
+  id: "out_1",
+  package_id: "pkg_1",
+  harness: "antigravity-ide",
+  result: "success",
+  tests_summary: "16 passed",
+  actual_tokens: null,
+  measurement_source: "not_reported_by_harness",
+  missing_context: "",
+  unnecessary_context: "",
+  rework_notes: "",
+  recorded_at: "2026-12-12T12:10:00Z",
+};
+
+function renderOverview(overrides: Partial<React.ComponentProps<typeof ProjectOverview>> = {}) {
+  window.localStorage.removeItem("cockpit_locale");
+  const defaults: React.ComponentProps<typeof ProjectOverview> = {
+    project: sampleProject,
+    stage: sampleStage,
+    graph: null,
+    skills: [],
+    compiled: null,
+    packages: [],
+    outcomes: [],
+    onNavigate: vi.fn(),
+    onCreateProject: vi.fn().mockResolvedValue(undefined),
+    onCreateStage: vi.fn().mockResolvedValue(undefined),
+    onCreateItem: vi.fn().mockResolvedValue({ createdId: "ctx_new" }),
+    onJumpToNode: vi.fn(),
+    onCreateDecision: vi.fn().mockResolvedValue(undefined),
+    onToggleSkill: vi.fn().mockResolvedValue(undefined),
+    onVerifySources: vi.fn().mockResolvedValue(undefined),
+    verifyMessage: null,
+  };
+  const props = { ...defaults, ...overrides };
+  render(
+    <ThemeProvider>
+      <I18nProvider>
+        <ProjectOverview {...props} />
+      </I18nProvider>
+    </ThemeProvider>
+  );
+  return props;
+}
+
+describe("ProjectOverview e Central de Próximas Ações", () => {
+  it("prioriza bloqueios, itens pendentes e registro de resultado na Central de Próximas Ações", () => {
+    const props = renderOverview({
+      compiled: makeCompiled(true),
+      graph: sampleGraphWithPending,
+      packages: [samplePackage],
+      outcomes: [],
+    });
+
+    // 1. Bloqueio -> navega para Sala de Decisão
+    fireEvent.click(screen.getByRole("button", { name: /Ver na Sala de Decisão/i }));
+    expect(props.onNavigate).toHaveBeenCalledWith("decision");
+
+    // 2. Item pendente -> salta direto para o nó no Mapa Vivo
+    fireEvent.click(screen.getByRole("button", { name: /Revisar no Mapa Vivo/i }));
+    expect(props.onJumpToNode).toHaveBeenCalledWith("ctx_pending_1");
+
+    // 3. Pacote aprovado sem resultado -> navega para Resultados
+    fireEvent.click(screen.getByRole("button", { name: /Registrar em Resultados/i }));
+    expect(props.onNavigate).toHaveBeenCalledWith("outcomes");
+  });
+
+  it("permite criar novo projeto e nova etapa pelos formulários expansíveis", async () => {
+    const props = renderOverview({
+      packages: [samplePackage],
+      outcomes: [sampleOutcome],
+    });
+
+    // Abre formulário de Novo Projeto e envia
+    fireEvent.click(screen.getByRole("button", { name: /Novo projeto/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Nome do projeto/i), {
+      target: { value: "Projeto Piloto" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/Objetivo principal/i), {
+      target: { value: "Validar governança determinística" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Salvar projeto/i }));
+
+    await waitFor(() =>
+      expect(props.onCreateProject).toHaveBeenCalledWith(
+        "Projeto Piloto",
+        "Validar governança determinística"
+      )
+    );
+
+    // Quando já existem pacote e resultado, CTA de próxima etapa abre o formulário de etapa
+    fireEvent.click(screen.getByRole("button", { name: /Criar Nova Etapa/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Nome da etapa/i), {
+      target: { value: "Etapa 2" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/O que você quer resolver agora/i), {
+      target: { value: "Aumentar cobertura" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/Assuntos/i), {
+      target: { value: "frontend, testing" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Salvar etapa/i }));
+
+    await waitFor(() =>
+      expect(props.onCreateStage).toHaveBeenCalledWith(
+        "Etapa 2",
+        "Aumentar cobertura",
+        ["frontend", "testing"],
+        []
+      )
+    );
+  });
+});
