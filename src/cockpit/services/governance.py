@@ -646,6 +646,110 @@ class GovernanceService:
 
     # --- Marco 4A: Bootstrap Determinístico (ADR-013 e ADR-014) ---
 
+    def set_project_source_root(self, project_id: str, root_dir: str | Path) -> ServiceResult[Project]:
+        """Registra a pasta raiz autorizada do projeto após validar existência e ausência de segredos."""
+        if not self.repo.get_project(project_id):
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Projeto não encontrado: {project_id}",
+            )
+        raw_str = str(root_dir).strip()
+        if not raw_str:
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Informe um diretório raiz válido.",
+            )
+        findings = detect_secrets(raw_str, "project.source_root")
+        if findings:
+            rules = [f"{f.rule_name} ({f.field_path})" for f in findings]
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Possível segredo detectado no caminho informado.",
+                details={"findings": rules},
+            )
+        try:
+            resolved = Path(raw_str).resolve(strict=True)
+        except OSError:
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message=f"Diretório não encontrado: {raw_str}",
+            )
+        if not resolved.is_dir():
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message=f"O caminho informado não é um diretório: {raw_str}",
+            )
+        updated = self.repo.update_project_source_root(project_id, str(resolved))
+        return ServiceResult(
+            status=ServiceStatus.OK,
+            message="Pasta raiz autorizada registrada com sucesso.",
+            data=updated,
+        )
+
+    def scan_registered_project_manifests(
+        self, project_id: str
+    ) -> ServiceResult[list[DiscoveredCandidate]]:
+        """Executa leitura read-only usando exclusivamente a pasta raiz autorizada do projeto."""
+        project = self.repo.get_project(project_id)
+        if not project:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Projeto não encontrado: {project_id}",
+            )
+        if not project.source_root:
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Nenhuma pasta autorizada registrada para este projeto. Defina source_root primeiro.",
+            )
+        return self.scan_project_manifests(project_id, project.source_root)
+
+    def list_candidates_for_review(
+        self,
+        project_id: str,
+        *,
+        stage_id: str | None = None,
+        status: CandidateStatus = CandidateStatus.SUGGESTED,
+        limit: int = 5,
+    ) -> ServiceResult[dict]:
+        """Lista até `limit` candidatos priorizando os ligados à etapa ativa, mais resumo para meta do 4A."""
+        if not self.repo.get_project(project_id):
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Projeto não encontrado: {project_id}",
+            )
+        all_candidates = self.repo.list_discovered_candidates(project_id)
+        summary = {
+            "total": len(all_candidates),
+            "suggested": sum(1 for c in all_candidates if c.status == CandidateStatus.SUGGESTED),
+            "promoted": sum(1 for c in all_candidates if c.status == CandidateStatus.PROMOTED),
+            "dismissed": sum(1 for c in all_candidates if c.status == CandidateStatus.DISMISSED),
+            "edited_count": sum(1 for c in all_candidates if c.was_edited),
+        }
+
+        filtered = [c for c in all_candidates if c.status == status]
+        stage_scope: set[str] = set()
+        if stage_id:
+            stage = self.repo.get_stage(stage_id)
+            if stage and stage.project_id == project_id:
+                stage_scope = {s.lower() for s in stage.scope}
+
+        def _priority_key(cand: DiscoveredCandidate) -> tuple[int, str, str]:
+            cand_scope = {s.lower() for s in cand.scope}
+            matches_stage = 0 if (stage_scope and bool(stage_scope & cand_scope)) else 1
+            return (matches_stage, cand.relative_path, cand.title)
+
+        filtered.sort(key=_priority_key)
+        batch = filtered[: max(1, min(limit, 5))]
+        return ServiceResult(
+            status=ServiceStatus.OK,
+            message=f"{len(batch)} candidato(s) no lote de revisão.",
+            data={
+                "items": [c.model_dump() for c in batch],
+                "remaining_in_status": max(0, len(filtered) - len(batch)),
+                "summary": summary,
+            },
+        )
+
     def scan_project_manifests(
         self, project_id: str, root_dir: str | Path
     ) -> ServiceResult[list[DiscoveredCandidate]]:
@@ -693,11 +797,13 @@ class GovernanceService:
                 status=ServiceStatus.NOT_FOUND,
                 message=f"Candidato não encontrado: {candidate_id}",
             )
-        if cand.status == CandidateStatus.PROMOTED and cand.promoted_item_id:
-            existing_item = self.repo.get_context_item(cand.promoted_item_id)
+        if cand.status != CandidateStatus.SUGGESTED:
+            existing_item = (
+                self.repo.get_context_item(cand.promoted_item_id) if cand.promoted_item_id else None
+            )
             return ServiceResult(
                 status=ServiceStatus.CONFLICT,
-                message="Este candidato já foi promovido anteriormente.",
+                message=f"Somente candidatos com status 'suggested' podem ser promovidos (atual: {cand.status.value}).",
                 data=existing_item,
             )
 
@@ -709,6 +815,7 @@ class GovernanceService:
             or final_payload != cand.payload
             or final_scope != cand.scope
         )
+        previous_item_id = cand.promoted_item_id
 
         item = ContextItem(
             project_id=cand.project_id,
@@ -721,10 +828,16 @@ class GovernanceService:
             verification_state=VerificationState.UNVERIFIED,
             mandatory=mandatory,
             author=author,
+            supersedes_id=previous_item_id,
         )
         reg_res = self.register_context_item(item)
         if reg_res.status != ServiceStatus.OK or reg_res.data is None:
             return reg_res
+
+        if previous_item_id:
+            self.repo.update_context_item_state(
+                previous_item_id, lifecycle_state=LifecycleState.SUPERSEDED
+            )
 
         ev = self.repo.create_evidence(
             Evidence(
@@ -759,15 +872,22 @@ class GovernanceService:
         )
 
     def dismiss_candidate(self, candidate_id: str) -> ServiceResult[DiscoveredCandidate]:
-        """Descarta um candidato; ele só reaparece se o excerpt_hash do trecho mudar (ADR-013)."""
-        updated = self.repo.update_discovered_candidate(
-            candidate_id, status=CandidateStatus.DISMISSED
-        )
-        if not updated:
+        """Descarta um candidato sugerido; ele só reaparece se o excerpt_hash do trecho mudar (ADR-013)."""
+        cand = self.repo.get_discovered_candidate(candidate_id)
+        if not cand:
             return ServiceResult(
                 status=ServiceStatus.NOT_FOUND,
                 message=f"Candidato não encontrado: {candidate_id}",
             )
+        if cand.status != CandidateStatus.SUGGESTED:
+            return ServiceResult(
+                status=ServiceStatus.CONFLICT,
+                message=f"Somente candidatos com status 'suggested' podem ser descartados (atual: {cand.status.value}).",
+                data=cand,
+            )
+        updated = self.repo.update_discovered_candidate(
+            candidate_id, status=CandidateStatus.DISMISSED
+        )
         return ServiceResult(
             status=ServiceStatus.OK,
             message="Candidato descartado (não reaparecerá enquanto o trecho não mudar).",

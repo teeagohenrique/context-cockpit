@@ -20,6 +20,7 @@ import type {
   StageGraphResponse,
 } from "../types";
 import { useI18n } from "../contexts/I18nContext";
+import { BootstrapReviewPanel } from "./BootstrapReviewPanel";
 
 interface Props {
   project: Project | null;
@@ -538,6 +539,9 @@ export function ProjectOverview({
           </form>
         </div>
       )}
+
+      {/* Descoberta de Contexto Read-only (Marco 4A — opcional, sem funil obrigatório) */}
+      {project && <BootstrapReviewPanel project={project} stage={stage} />}
 
       {/* Skills */}
       <div className="rounded-xl border border-borderSubtle bg-panel p-5 shadow-card">

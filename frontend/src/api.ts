@@ -1,5 +1,7 @@
 import type {
+  CandidateBatchResponse,
   CompiledRouteResult,
+  DiscoveredCandidateRecord,
   OutcomeRecord,
   PackageDiff,
   PackageRecord,
@@ -158,5 +160,40 @@ export const api = {
     request<{ status: string; message: string; data: OutcomeRecord | null }>(
       `/packages/${packageId}/outcomes`,
       { method: "POST", body: JSON.stringify(body) }
+    ),
+  setProjectSourceRoot: (projectId: string, sourceRoot: string) =>
+    request<Project>(`/projects/${projectId}/source-root`, {
+      method: "PATCH",
+      body: JSON.stringify({ source_root: sourceRoot }),
+    }),
+  scanProjectCandidates: (projectId: string) =>
+    request<{ status: string; message: string; data: DiscoveredCandidateRecord[] | null }>(
+      `/projects/${projectId}/candidates/scan`,
+      { method: "POST" }
+    ),
+  listProjectCandidates: (projectId: string, stageId?: string | null, limit = 5) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (stageId) qs.set("stage_id", stageId);
+    return request<{ status: string; message: string; data: CandidateBatchResponse | null }>(
+      `/projects/${projectId}/candidates?${qs.toString()}`
+    );
+  },
+  promoteCandidate: (
+    candidateId: string,
+    body: {
+      stage_id?: string | null;
+      title?: string;
+      payload?: Record<string, unknown>;
+      mandatory?: boolean;
+    }
+  ) =>
+    request<{ status: string; message: string; data: unknown; details?: { was_edited?: boolean } }>(
+      `/candidates/${candidateId}/promote`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  dismissCandidate: (candidateId: string) =>
+    request<{ status: string; message: string; data: DiscoveredCandidateRecord | null }>(
+      `/candidates/${candidateId}/dismiss`,
+      { method: "POST" }
     ),
 };

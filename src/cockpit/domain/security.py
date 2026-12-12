@@ -34,6 +34,10 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     ("bearer_token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9_\-.=]{20,}\b")),
+    (
+        "url_credentials",
+        re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:@/]+:[^\s@/]+@[^\s/]+"),
+    ),
 )
 
 

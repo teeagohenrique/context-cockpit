@@ -3,6 +3,7 @@ export interface Project {
   name: string;
   north_star: string;
   description: string;
+  source_root?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -192,5 +193,37 @@ export interface ProjectMetrics {
     conflicts_count?: number;
     total_decisions: number;
     total_evidence: number;
+  };
+}
+
+export interface DiscoveredCandidateRecord {
+  id: string;
+  project_id: string;
+  source_root: string;
+  relative_path: string;
+  source_hash: string;
+  excerpt: string;
+  excerpt_hash: string;
+  candidate_type: "hard_fact" | "narrative_summary" | "constraint" | "acceptance_criterion";
+  title: string;
+  payload: Record<string, unknown>;
+  scope: string[];
+  status: "suggested" | "promoted" | "dismissed";
+  was_edited: boolean;
+  promoted_item_id: string | null;
+  evidence_id: string | null;
+  discovered_at: string;
+  updated_at: string;
+}
+
+export interface CandidateBatchResponse {
+  items: DiscoveredCandidateRecord[];
+  remaining_in_status: number;
+  summary: {
+    total: number;
+    suggested: number;
+    promoted: number;
+    dismissed: number;
+    edited_count: number;
   };
 }

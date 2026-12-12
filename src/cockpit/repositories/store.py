@@ -55,19 +55,29 @@ class CockpitRepository:
         with self.db.transaction() as conn:
             conn.execute(
                 """
-                INSERT INTO projects (id, name, north_star, description, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO projects (id, name, north_star, description, source_root, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     project.id,
                     project.name,
                     project.north_star,
                     project.description,
+                    project.source_root,
                     project.created_at,
                     project.updated_at,
                 ),
             )
         return project
+
+    def update_project_source_root(self, project_id: str, source_root: str) -> Project | None:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE projects SET source_root = ?, updated_at = ? WHERE id = ?",
+                (source_root, now, project_id),
+            )
+        return self.get_project(project_id)
 
     def get_project(self, project_id: str) -> Project | None:
         with self.db.transaction() as conn:
@@ -705,6 +715,7 @@ class CockpitRepository:
             name=row["name"],
             north_star=row["north_star"],
             description=row["description"],
+            source_root=row["source_root"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )

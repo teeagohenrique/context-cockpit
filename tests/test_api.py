@@ -436,3 +436,81 @@ def test_api_decision_missing_project_and_cross_project_stage_validation(tmp_pat
     assert client.get(f"/api/projects/{prj_a['id']}/items").json() == []
 
 
+def test_api_bootstrap_candidates_scan_review_promote_and_dismiss(tmp_path: Path) -> None:
+    import json
+
+    repo_root = tmp_path / "sample_repo"
+    repo_root.mkdir()
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nrequires-python = ">=3.11"\ndependencies = ["fastapi"]\n',
+        encoding="utf-8",
+    )
+    fe_dir = repo_root / "frontend"
+    fe_dir.mkdir()
+    (fe_dir / "package.json").write_text(
+        json.dumps({"name": "fe", "scripts": {"test": "vitest run", "build": "vite build"}}),
+        encoding="utf-8",
+    )
+
+    app = create_app(tmp_path / "bootstrap_api.db")
+    client = TestClient(app)
+
+    prj = client.post(
+        "/api/projects",
+        json={"name": "Demo 4A", "north_star": "Revisar candidatos sem aprovação em massa"},
+    ).json()
+    stg = client.post(
+        f"/api/projects/{prj['id']}/stages",
+        json={"title": "Etapa Frontend", "objective": "Testes UI", "scope": ["frontend"]},
+    ).json()
+
+    # Tentar escanear antes de registrar source_root -> 422
+    assert client.post(f"/api/projects/{prj['id']}/candidates/scan").status_code == 422
+
+    # Registra pasta autorizada uma vez
+    root_resp = client.patch(
+        f"/api/projects/{prj['id']}/source-root",
+        json={"source_root": str(repo_root)},
+    )
+    assert root_resp.status_code == 200
+    assert root_resp.json()["source_root"] == str(repo_root.resolve())
+
+    # Escaneia usando a pasta registrada (sem path no body)
+    scan_resp = client.post(f"/api/projects/{prj['id']}/candidates/scan")
+    assert scan_resp.status_code == 200
+    assert scan_resp.json()["status"] == "ok"
+
+    # Lista até 5 priorizando a etapa ativa (escopo frontend vem primeiro!)
+    list_resp = client.get(f"/api/projects/{prj['id']}/candidates?stage_id={stg['id']}&limit=5")
+    assert list_resp.status_code == 200
+    data = list_resp.json()["data"]
+    assert len(data["items"]) <= 5
+    assert data["items"][0]["relative_path"] == "frontend/package.json"
+    assert data["summary"]["suggested"] == 3
+
+    # Nada entrou em context_items antes do clique humano
+    assert client.get(f"/api/projects/{prj['id']}/items").json() == []
+
+    # Promove com edição o 1º candidato e descarta o 2º
+    c0, c1 = data["items"][0], data["items"][1]
+    prom = client.post(
+        f"/api/candidates/{c0['id']}/promote",
+        json={"stage_id": stg["id"], "title": "Scripts oficiais frontend"},
+    )
+    assert prom.status_code == 200
+    assert prom.json()["details"]["was_edited"] is True
+    assert prom.json()["data"]["verification_state"] == "unverified"
+
+    dism = client.post(f"/api/candidates/{c1['id']}/dismiss")
+    assert dism.status_code == 200
+    assert dism.json()["data"]["status"] == "dismissed"
+
+    # Resumo atualizado mede promovidos, editados e descartados
+    after = client.get(f"/api/projects/{prj['id']}/candidates?stage_id={stg['id']}").json()["data"]
+    assert after["summary"]["promoted"] == 1
+    assert after["summary"]["edited_count"] == 1
+    assert after["summary"]["dismissed"] == 1
+    assert after["summary"]["suggested"] == 1
+
+
+

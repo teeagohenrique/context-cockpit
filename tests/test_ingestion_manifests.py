@@ -194,3 +194,114 @@ def test_scan_blocks_secrets_inside_manifest(tmp_path: Path) -> None:
     assert res.data == []
     assert len(res.details["secret_blocked"]) == 1
     assert store.list_discovered_candidates(project.id) == []
+
+
+def test_promote_and_dismiss_only_allowed_from_suggested(tmp_path: Path) -> None:
+    repo_root = tmp_path / "state_guard_repo"
+    _create_sample_repo(repo_root)
+
+    db = Database(tmp_path / "cockpit.db")
+    store = CockpitRepository(db)
+    gov = GovernanceService(store)
+    project = store.create_project(Project(name="Guard", north_star="Sem duplicata"))
+
+    cands = gov.scan_project_manifests(project.id, repo_root).data or []
+    c0, c1 = cands[0], cands[1]
+
+    # Promove c0 -> tentar descartar ou promover de novo deve retornar CONFLICT
+    assert gov.promote_candidate(c0.id).status == ServiceStatus.OK
+    assert gov.dismiss_candidate(c0.id).status == ServiceStatus.CONFLICT
+    assert gov.promote_candidate(c0.id).status == ServiceStatus.CONFLICT
+    assert len(store.list_context_items(project.id)) == 1
+
+    # Descarta c1 -> tentar promover ou descartar de novo deve retornar CONFLICT
+    assert gov.dismiss_candidate(c1.id).status == ServiceStatus.OK
+    assert gov.promote_candidate(c1.id).status == ServiceStatus.CONFLICT
+    assert gov.dismiss_candidate(c1.id).status == ServiceStatus.CONFLICT
+    assert len(store.list_context_items(project.id)) == 1
+
+
+def test_scan_blocks_url_credentials_in_dependencies(tmp_path: Path) -> None:
+    repo_root = tmp_path / "url_cred_repo"
+    repo_root.mkdir()
+    cred_url = "https://" + "deploy_user" + ":" + "fakePass999" + "@git.example.com/pkg.git"
+    (repo_root / "pyproject.toml").write_text(
+        f'[project]\nname = "url-test"\ndependencies = ["pkg @ {cred_url}"]\n',
+        encoding="utf-8",
+    )
+
+    db = Database(tmp_path / "cockpit.db")
+    store = CockpitRepository(db)
+    gov = GovernanceService(store)
+    project = store.create_project(Project(name="URLCred", north_star="Segurança"))
+
+    res = gov.scan_project_manifests(project.id, repo_root)
+    assert res.status == ServiceStatus.OK
+    assert res.data == []
+    assert any("url_credentials" in entry for entry in res.details["secret_blocked"])
+
+
+def test_broken_or_non_object_package_json_is_skipped_without_aborting_pyproject(
+    tmp_path: Path,
+) -> None:
+    repo_root = tmp_path / "partial_broken_repo"
+    repo_root.mkdir()
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "good-py"\nrequires-python = ">=3.11"\n',
+        encoding="utf-8",
+    )
+    fe_broken = repo_root / "broken_fe"
+    fe_broken.mkdir()
+    (fe_broken / "package.json").write_text("{ invalid json", encoding="utf-8")
+
+    fe_list = repo_root / "list_fe"
+    fe_list.mkdir()
+    (fe_list / "package.json").write_text('["not", "an", "object"]', encoding="utf-8")
+
+    db = Database(tmp_path / "cockpit.db")
+    store = CockpitRepository(db)
+    gov = GovernanceService(store)
+    project = store.create_project(Project(name="Partial", north_star="Resiliência"))
+
+    res = gov.scan_project_manifests(project.id, repo_root)
+    assert res.status == ServiceStatus.OK
+    assert res.data is not None and len(res.data) == 1
+    assert res.data[0].relative_path == "pyproject.toml"
+    assert len(res.details["skipped_files"]) == 2
+    assert any("broken_fe/package.json" in s for s in res.details["skipped_files"])
+    assert any("list_fe/package.json" in s for s in res.details["skipped_files"])
+
+
+def test_repromoting_updated_candidate_supersedes_previous_item(tmp_path: Path) -> None:
+    repo_root = tmp_path / "supersede_repo"
+    _create_sample_repo(repo_root)
+
+    db = Database(tmp_path / "cockpit.db")
+    store = CockpitRepository(db)
+    gov = GovernanceService(store)
+    project = store.create_project(Project(name="Supersede", north_star="Evolução limpa"))
+
+    cands = gov.scan_project_manifests(project.id, repo_root).data or []
+    py_cand = next(c for c in cands if "Restrição de runtime Python" in c.title)
+
+    v1_res = gov.promote_candidate(py_cand.id)
+    assert v1_res.status == ServiceStatus.OK and v1_res.data is not None
+    v1_id = v1_res.data.id
+
+    # Arquivo muda -> trecho muda -> candidato volta a suggested
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "sample-app"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    gov.scan_project_manifests(project.id, repo_root)
+
+    v2_res = gov.promote_candidate(py_cand.id)
+    assert v2_res.status == ServiceStatus.OK and v2_res.data is not None
+    assert v2_res.data.id != v1_id
+    assert v2_res.data.supersedes_id == v1_id
+    assert v2_res.data.lifecycle_state == LifecycleState.APPROVED
+
+    old_item = store.get_context_item(v1_id)
+    assert old_item is not None
+    assert old_item.lifecycle_state == LifecycleState.SUPERSEDED
+

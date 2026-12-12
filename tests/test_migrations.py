@@ -21,7 +21,7 @@ def test_fresh_database_initializes_at_v4_and_is_idempotent(tmp_path: Path) -> N
             ).fetchall()
         }
 
-    assert version == 5
+    assert version == 6
     assert {
         "projects",
         "stages",
@@ -39,10 +39,10 @@ def test_fresh_database_initializes_at_v4_and_is_idempotent(tmp_path: Path) -> N
         "discovered_candidates",
     } <= tables
 
-    # Reabrir o banco já em v5 deve ser idempotente
+    # Reabrir o banco já em v6 deve ser idempotente
     db_reopened = Database(db_file)
     with db_reopened.transaction() as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 5
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 6
 
 
 def test_migration_v3_to_v4_preserves_historical_outcomes_as_not_assessed(
@@ -88,10 +88,10 @@ def test_migration_v3_to_v4_preserves_historical_outcomes_as_not_assessed(
     raw.commit()
     raw.close()
 
-    # Abrir via Database deve rodar 004 e 005 até user_version = 5
+    # Abrir via Database deve rodar 004, 005 e 006 até user_version = 6
     db = Database(db_file)
     with db.transaction() as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 5
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 6
         row = conn.execute(
             "SELECT context_sufficiency, missing_context_categories FROM outcomes WHERE id = 'out_legacy_1';"
         ).fetchone()

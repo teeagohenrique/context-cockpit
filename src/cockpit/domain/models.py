@@ -48,6 +48,7 @@ class Project(BaseModel):
     name: str = Field(min_length=1)
     north_star: str = Field(min_length=1)
     description: str = ""
+    source_root: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
 

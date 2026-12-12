@@ -193,7 +193,10 @@ def _extract_from_pyproject(
 def _extract_from_package_json(
     project_id: str, source_root: str, file_path: Path, relative_path: str
 ) -> tuple[list[DiscoveredCandidate], list[str]]:
-    data: dict[str, Any] = json.loads(file_path.read_text(encoding="utf-8"))
+    raw_loaded = json.loads(file_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_loaded, dict):
+        raise ValueError("package.json deve conter um objeto JSON na raiz.")
+    data: dict[str, Any] = raw_loaded
     file_hash = compute_file_sha256(str(file_path))
 
     candidates: list[DiscoveredCandidate] = []
@@ -258,11 +261,15 @@ def scan_project_manifests(project_id: str, root_dir: str | Path) -> ScanReport:
     report.skipped_files.extend(skipped)
 
     for file_path, rel_path in manifest_files:
-        if file_path.name == "pyproject.toml":
-            cands, blocked = _extract_from_pyproject(project_id, str(root), file_path, rel_path)
-        elif file_path.name == "package.json":
-            cands, blocked = _extract_from_package_json(project_id, str(root), file_path, rel_path)
-        else:
+        try:
+            if file_path.name == "pyproject.toml":
+                cands, blocked = _extract_from_pyproject(project_id, str(root), file_path, rel_path)
+            elif file_path.name == "package.json":
+                cands, blocked = _extract_from_package_json(project_id, str(root), file_path, rel_path)
+            else:
+                continue
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, json.JSONDecodeError, ValueError) as exc:
+            report.skipped_files.append(f"{rel_path} (manifesto inválido: {exc})")
             continue
         report.candidates.extend(cands)
         report.secret_blocked.extend(blocked)

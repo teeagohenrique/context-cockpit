@@ -2,13 +2,14 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 5;
+PRAGMA user_version = 6;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     north_star TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    source_root TEXT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

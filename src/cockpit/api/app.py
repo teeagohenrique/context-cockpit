@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from cockpit import __version__
 from cockpit.domain.enums import (
+    CandidateStatus,
     ContextItemType,
     ContextSufficiency,
     LifecycleState,
@@ -120,6 +121,19 @@ class OutcomeCreateRequest(BaseModel):
 
 class DecisionRevokeRequest(BaseModel):
     rationale: str = Field(min_length=1)
+
+
+class ProjectSourceRootRequest(BaseModel):
+    source_root: str = Field(min_length=1)
+
+
+class CandidatePromoteRequest(BaseModel):
+    stage_id: str | None = None
+    title: str | None = None
+    payload: dict[str, Any] | None = None
+    scope: list[str] | None = None
+    mandatory: bool = False
+    author: str = "human"
 
 
 def create_app(db_path: str | Path | None = None) -> FastAPI:
@@ -573,6 +587,73 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         )
         if res.status.value == "invalid_input":
             raise HTTPException(status_code=422, detail=res.message)
+        return res.model_dump()
+
+    # --- Marco 4A: Bootstrap Determinístico e Revisão Humana (ADR-013/014) ---
+
+    @app.patch("/api/projects/{project_id}/source-root")
+    def set_project_source_root(
+        project_id: str, body: ProjectSourceRootRequest
+    ) -> dict[str, Any]:
+        res = gov.set_project_source_root(project_id, body.source_root)
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        if res.status.value == "invalid_input":
+            raise HTTPException(status_code=422, detail=res.message)
+        assert res.data is not None
+        return res.data.model_dump()
+
+    @app.post("/api/projects/{project_id}/candidates/scan")
+    def scan_project_candidates(project_id: str) -> dict[str, Any]:
+        res = gov.scan_registered_project_manifests(project_id)
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        if res.status.value == "invalid_input":
+            raise HTTPException(status_code=422, detail=res.message)
+        return res.model_dump()
+
+    @app.get("/api/projects/{project_id}/candidates")
+    def list_project_candidates(
+        project_id: str,
+        stage_id: Annotated[str | None, Query()] = None,
+        status: Annotated[CandidateStatus, Query()] = CandidateStatus.SUGGESTED,
+        limit: Annotated[int, Query(ge=1, le=5)] = 5,
+    ) -> dict[str, Any]:
+        res = gov.list_candidates_for_review(
+            project_id, stage_id=stage_id, status=status, limit=limit
+        )
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        return res.model_dump()
+
+    @app.post("/api/candidates/{candidate_id}/promote")
+    def promote_candidate(
+        candidate_id: str, body: CandidatePromoteRequest
+    ) -> dict[str, Any]:
+        res = gov.promote_candidate(
+            candidate_id,
+            stage_id=body.stage_id,
+            title=body.title,
+            payload=body.payload,
+            scope=body.scope,
+            mandatory=body.mandatory,
+            author=body.author,
+        )
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        if res.status.value == "conflict":
+            raise HTTPException(status_code=409, detail=res.message)
+        if res.status.value == "invalid_input":
+            raise HTTPException(status_code=422, detail=res.message)
+        return res.model_dump()
+
+    @app.post("/api/candidates/{candidate_id}/dismiss")
+    def dismiss_candidate(candidate_id: str) -> dict[str, Any]:
+        res = gov.dismiss_candidate(candidate_id)
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        if res.status.value == "conflict":
+            raise HTTPException(status_code=409, detail=res.message)
         return res.model_dump()
 
     if FRONTEND_DIST_DIR.exists():
