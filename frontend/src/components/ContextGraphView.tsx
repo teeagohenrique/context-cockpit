@@ -12,6 +12,9 @@ import {
   PanelLeft,
   PanelRight,
   ArrowRight,
+  HelpCircle,
+  ChevronDown,
+  ChevronRight,
 } from "lucide-react";
 import type { GraphNode, StageGraphResponse } from "../types";
 import { humanLifecycle, humanReason, humanStatus, humanVerification } from "../utils/labels";
@@ -84,6 +87,7 @@ export function ContextGraphView({
   const [revokingOpen, setRevokingOpen] = useState(false);
   const [revokeRationale, setRevokeRationale] = useState("");
   const [revokingBusy, setRevokingBusy] = useState(false);
+  const [showLegendGuide, setShowLegendGuide] = useState(false);
 
   useEffect(() => {
     setRevokingOpen(false);
@@ -652,12 +656,31 @@ export function ContextGraphView({
             )}
           </div>
 
-          <div className="rounded-lg border border-borderSubtle bg-canvas/70 p-2.5 text-[11px] leading-relaxed text-slate-400">
-            <span className="text-slate-200">Brilhante</span> = vai para a IA
-            <br />
-            <span className="text-slate-500">Apagado</span> = ficou de fora
-            <br />
-            <span className="text-amber-300">Borda amarela</span> = precisa revisar
+          <div className="rounded-lg border border-borderSubtle bg-canvas/70 p-2.5 text-[11px] leading-relaxed text-ink-secondary">
+            <p className="text-ink-primary">{t.graph.legendBright}</p>
+            <p className="text-ink-muted">{t.graph.legendDim}</p>
+            <p className="text-amber-600 dark:text-amber-300">{t.graph.legendAmber}</p>
+            <button
+              type="button"
+              aria-expanded={showLegendGuide}
+              onClick={() => setShowLegendGuide((v) => !v)}
+              className="mt-2 flex w-full items-center gap-1 border-t border-borderSubtle pt-2 text-left text-[10px] font-medium text-brand-600 hover:underline dark:text-brand-400"
+            >
+              <HelpCircle className="h-3 w-3 shrink-0" />
+              <span className="flex-1">{t.graph.legendGuideBtn}</span>
+              {showLegendGuide ? (
+                <ChevronDown className="h-3 w-3 shrink-0" />
+              ) : (
+                <ChevronRight className="h-3 w-3 shrink-0" />
+              )}
+            </button>
+            {showLegendGuide && (
+              <ul className="mt-1.5 space-y-1 text-[10px] leading-relaxed text-ink-muted">
+                <li>{t.graph.legendGuideBright}</li>
+                <li>{t.graph.legendGuideDim}</li>
+                <li>{t.graph.legendGuideAmber}</li>
+              </ul>
+            )}
           </div>
 
           {onGoToDecisionRoom && (
@@ -773,11 +796,23 @@ export function ContextGraphView({
                     <span className="block font-mono text-[9px] text-ink-muted">
                       {selectedNode.lifecycleState}
                     </span>
+                    <span className="mt-1 block text-[10px] leading-snug text-ink-muted">
+                      {t.graph.situationHint}
+                    </span>
+                    <span className="mt-1 block text-[9px] leading-snug text-ink-muted">
+                      {t.graph.situationChangesOnlyByHuman}
+                    </span>
                   </div>
                   <div className="rounded-md border border-borderSubtle bg-canvas p-2">
                     <span className="block text-[10px] text-ink-muted">{t.graph.verification}</span>
                     <span className="font-medium text-ink-primary">
                       {humanVerification(selectedNode.verificationState)}
+                    </span>
+                    <span className="mt-1 block text-[10px] leading-snug text-ink-muted">
+                      {t.graph.verificationHint}
+                    </span>
+                    <span className="mt-1 block text-[9px] leading-snug text-ink-muted">
+                      {t.graph.verificationIndependentOfApproval}
                     </span>
                   </div>
                 </div>

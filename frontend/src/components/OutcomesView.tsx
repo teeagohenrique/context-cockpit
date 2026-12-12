@@ -41,6 +41,7 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
   const [sufficiency, setSufficiency] = useState<ContextSufficiency>("not_assessed");
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showMetricsGuide, setShowMetricsGuide] = useState(false);
 
   const [taskLabel, setTaskLabel] = useState("");
   const [prepTime, setPrepTime] = useState("");
@@ -111,6 +112,7 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
   return (
     <div className="mx-auto max-w-5xl space-y-6 p-6">
       {metrics && (
+        <div className="space-y-3">
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           {/* Cartão 1: Tamanho dos pacotes */}
           <div className="rounded-xl border border-borderSubtle bg-panel p-5 shadow-card">
@@ -237,6 +239,31 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
               </p>
             </div>
           </div>
+        </div>
+        <div className="rounded-xl border border-borderSubtle bg-panel px-4 py-2.5 shadow-card">
+          <button
+            type="button"
+            aria-expanded={showMetricsGuide}
+            onClick={() => setShowMetricsGuide((v) => !v)}
+            className="flex w-full items-center gap-1.5 text-left text-xs font-medium text-brand-600 hover:underline dark:text-brand-400"
+          >
+            <HelpCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="flex-1">{t.outcomes.metricsGuideBtn}</span>
+            {showMetricsGuide ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+            )}
+          </button>
+          {showMetricsGuide && (
+            <ul className="mt-2.5 space-y-1.5 border-t border-borderSubtle pt-2.5 text-[11px] leading-relaxed text-ink-secondary">
+              <li>{t.outcomes.metricsGuideEstimated}</li>
+              <li>{t.outcomes.metricsGuideReal}</li>
+              <li>{t.outcomes.metricsGuideSufficiency}</li>
+              <li>{t.outcomes.metricsGuideOrg}</li>
+            </ul>
+          )}
+        </div>
         </div>
       )}
 

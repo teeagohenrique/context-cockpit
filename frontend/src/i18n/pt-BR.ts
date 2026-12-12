@@ -67,11 +67,34 @@ export const ptBR = {
     legendBright: "Brilhante = vai para a IA",
     legendDim: "Apagado = ficou fora",
     legendAmber: "Borda amarela = precisa revisar",
+    legendGuideBtn: "Como ler os indicadores do mapa",
+    legendGuideBright:
+      "Nós brilhantes foram selecionados pelo compilador para entrar no pacote desta rota.",
+    legendGuideDim:
+      "Nós apagados ficaram fora por limite de tokens, baixa relevância ou estado não aprovado.",
+    legendGuideAmber:
+      "Borda amarela indica item pendente ou marcado como review_required (fonte alterada).",
+    legendGuideSectionState: "Situação e Conferência",
+    legendGuideSituation:
+      "Situação é a autorização humana. Aprovar, revisar ou revogar altera este eixo.",
+    legendGuideVerification:
+      "Conferência é a comprovação técnica por evidência ou teste. É independente da aprovação.",
+    legendGuideSectionVisual: "Sinais visuais do mapa",
+    legendGuideVisualBright:
+      "Nó brilhante foi selecionado pelo compilador para entrar no pacote desta rota.",
+    legendGuideVisualDim:
+      "Nó apagado ficou fora por limite de tokens, baixa relevância ou estado não aprovado.",
+    legendGuideVisualAmber:
+      "Borda amarela indica item pendente ou marcado como review_required (fonte alterada).",
     pendingBanner: "aguardando aprovação",
     detailsTitle: "Detalhes (Nível 3)",
     selectNodeHint: "Clique em qualquer nó do mapa para inspecionar conteúdo, origem e ações.",
     situation: "Situação",
+    situationHint: "Autorização humana — muda ao clicar em Aprovar, Revisar ou Revogar.",
     verification: "Conferência",
+    verificationHint: "Comprovação técnica por evidência ou teste — não muda ao aprovar.",
+    situationChangesOnlyByHuman: "Muda apenas quando você aprova, revisa ou revoga o item.",
+    verificationIndependentOfApproval: "Não muda ao aprovar. Só muda com evidência ou teste vinculado.",
     reasonLabel: "Por que entrou ou saiu",
     contentLabel: "Conteúdo",
     rawJson: "Dados brutos (JSON)",
@@ -144,6 +167,15 @@ export const ptBR = {
     reviewItems: "Fontes em revisão",
     conflictsItems: "Conflitos ativos",
     decisionsTotal: "Decisões registradas",
+    metricsGuideBtn: "Como esses indicadores são calculados",
+    metricsGuideEstimated:
+      "Média estimada (Cockpit): calculada pelo compilador sobre os itens incluídos nos pacotes aprovados (estimated_tokens).",
+    metricsGuideReal:
+      "Média real (IA): preenchida apenas quando o harness informa o consumo real (actual_tokens); nunca misturada com a estimativa.",
+    metricsGuideSufficiency:
+      "Qualidade do contexto: percentual de execuções marcadas como suficientes sobre o total avaliado (itens 'não avaliados' ficam fora do cálculo).",
+    metricsGuideOrg:
+      "Organização do projeto: contagem direta no banco local de itens pendentes, fontes em revisão, conflitos (contradicts) e decisões ativas.",
     formTitle: "Registrar resultado da Versão",
     formSubtitle: "Tamanho estimado pelo Cockpit:",
     step1Question: "1. Como foi a execução?",
