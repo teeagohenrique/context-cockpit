@@ -544,7 +544,7 @@ class ContextCompiler:
 
         for skl in eligible_skills.values():
             skill_tags = {t.lower() for t in skl.tags}
-            tier = 1 if (stage_scope and bool(stage_scope & skill_tags)) else 2
+            tier = 1 if (stage_scope and bool(stage_scope & skill_tags)) else 3
             optional_entries.append(
                 _OptionalEntry(
                     entity_type="skill",
