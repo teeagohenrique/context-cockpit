@@ -311,6 +311,30 @@ O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparaç
 | **Contexto desnecessário** | `frontend-design` e `verification-before-completion` entraram em `N2` por sobra de orçamento (confirma o padrão observado na Tarefa #5). |
 | **Retrabalho** | Sem retrabalho; passou na primeira tentativa. |
 
+### Tarefa Real #7 — Testes unitários do detector preventivo de segredos (`security.py`)
+
+| Campo | Valor |
+| :--- | :--- |
+| **Data** | 12 de dezembro de 2026 |
+| **Projeto** | `context-cockpit` |
+| **Etapa** | Testes unitários do detector preventivo de segredos (`stg_d2d972ae984f`) |
+| **Versão do compilador** | `0.2.0` |
+| **Pacote aprovado** | `pkg_c242a46c7777` (v1) |
+| **Rota escolhida** | `coverage` (`estimated_tokens = 701` sob `budget_limit = 1200`) |
+| **Skills avaliadas** | `security-audit-checklist` (`N2`, `directly_relevant`), `test-driven-development` (`N1`, `downgraded_for_coverage`), `frontend-design` e `verification-before-completion` (`N1`, `downgraded_for_coverage`). |
+| **content_hash** | `sha256:5853924dd8ed35b5fddd9ad62b57b4a9e722a1d0f2a69982486621a2977537a9` |
+| **compilation_fingerprint** | `sha256:30bede005f86302b5adb94d43bc17834904ae9288445a4ed602fb5a9a6f95f4b` |
+| **Tempo de preparação** | `1,5 min` |
+| **Outcome ID** | `out_0239d92dc52e` |
+| **Harness** | `antigravity-ide` |
+| **Resultado** | `success` |
+| **Testes executados** | `pytest --cov=cockpit --cov-fail-under=80`: 60 passed (`92,76%` cobertura; `security.py` `100%`); `ruff check src tests`: `All checks passed!` |
+| **actual_tokens** | Não informado pelo harness (`null`, `not_reported_by_harness`) |
+| **Suficiência contextual** | `sufficient` |
+| **Contexto ausente** | Nenhum |
+| **Contexto desnecessário** | `frontend-design` e `verification-before-completion` entraram em `N1` sem match de tag. |
+| **Retrabalho** | Ajuste mínimo de import local de `compute_content_hash` no novo teste. |
+
 ---
 
 ## 10. Perguntas de Análise Pós-Coleta (Obrigatório antes do Marco 4)

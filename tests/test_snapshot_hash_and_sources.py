@@ -317,3 +317,58 @@ def test_versioned_snapshot_integrity_handles_v01_valid_legacy_and_v02_tampering
     legacy_unverifiable = copy.deepcopy(legacy_valid)
     legacy_unverifiable["budget"]["estimated_tokens"] += 17
     assert verify_snapshot_integrity(legacy_unverifiable) == SnapshotHashStatus.LEGACY_UNVERIFIABLE
+
+
+def test_detect_secrets_flags_credential_patterns_in_nested_payloads() -> None:
+    from cockpit.domain.security import detect_secrets
+
+    # Tokens sintéticos montados em tempo de execução para não acionar scanners estáticos
+    payload = {
+        "headers": ["Bearer " + "x" * 24],
+        "keys": {
+            "openai": "sk-" + "A1b2C3d4E5" * 3,
+            "github": "ghp_" + "9z8y7x6w5v" * 4,
+            "aws": "AKIA" + "0123456789ABCDEF",
+            "pem": "-----BEGIN " + "RSA PRIVATE KEY-----",
+            "cfg": "api_key = " + "notRealSecret123456",
+        },
+    }
+
+    findings = detect_secrets(payload, field_path="payload")
+    rules = {f.rule_name for f in findings}
+    paths = {f.field_path for f in findings}
+
+    assert {
+        "bearer_token",
+        "openai_api_key",
+        "github_pat",
+        "aws_access_key",
+        "private_key_block",
+        "generic_secret_assignment",
+    } <= rules
+    assert "payload.headers[0]" in paths
+    assert "payload.keys.openai" in paths
+    assert "payload.keys.github" in paths
+    assert "payload.keys.aws" in paths
+
+
+def test_detect_secrets_ignores_safe_technical_text() -> None:
+    from cockpit.domain.security import detect_secrets
+
+    safe_payload = {
+        "endpoint": "POST /v1/auth/password-reset",
+        "content_hash": "sha256:87f6125ade1046d6bfb53f1c64982ddefaca6958af59b8dbc3b2c4f09828fc54",
+        "notes": ["Não alterar contrato público", "TTL de 15 minutos em UTC"],
+        "env_var_name": "OPENAI_API_KEY",
+    }
+    assert detect_secrets(safe_payload) == []
+
+
+def test_canonical_json_hash_is_key_order_independent() -> None:
+    from cockpit.domain.security import compute_content_hash
+
+    h1 = compute_content_hash({"b": 2, "a": 1, "nested": {"z": True, "m": "ok"}})
+    h2 = compute_content_hash({"nested": {"m": "ok", "z": True}, "a": 1, "b": 2})
+    assert h1 == h2
+    assert h1.startswith("sha256:")
+
