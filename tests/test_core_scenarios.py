@@ -1102,3 +1102,85 @@ def test_31_outcome_requires_measurement_source_and_computes_paired_metrics(env)
     assert metrics.status == ServiceStatus.OK and metrics.data is not None
     assert metrics.data["efficiency"]["paired_avg_estimated_tokens"] == float(approved.data.estimated_tokens)
     assert metrics.data["efficiency"]["avg_prep_time_minutes"] == 2.5
+
+
+def test_32_fingerprint_changes_on_north_star_and_decision_verification_change(env) -> None:
+    repo, compiler, _, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    dec = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Manter compatibilidade v1.",
+            rationale="Clientes ativos.",
+            verification_state=VerificationState.UNVERIFIED,
+        )
+    )
+    fp1 = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000).compilation_fingerprint
+
+    # Altera Estrela Norte no banco
+    with repo.db.transaction() as conn:
+        conn.execute(
+            "UPDATE projects SET north_star = ? WHERE id = ?",
+            ("Nova Estrela Norte alterada.", project.id),
+        )
+    fp2 = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000).compilation_fingerprint
+    assert fp2 != fp1
+
+    # Altera verification_state da decisão
+    with repo.db.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET verification_state = ? WHERE id = ?",
+            (VerificationState.VERIFIED.value, dec.id),
+        )
+    fp3 = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000).compilation_fingerprint
+    assert fp3 != fp2
+
+
+def test_33_concurrent_idempotency_integrity_error_returns_replay(env, monkeypatch) -> None:
+    import sqlite3
+
+    repo, compiler, gov, _ = env
+    _, stage = _seed_project_and_stage(repo)
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+
+    first = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Aprovação concorrente",
+        expected_compilation_fingerprint=compiled.compilation_fingerprint,
+        idempotency_key="race-key-1",
+    )
+    assert first.status == ServiceStatus.OK and first.data is not None
+
+    # Simula corrida real: duas requisições checam idempotência e compilam antes do commit,
+    # mas a segunda bate em IntegrityError no INSERT de approval_idempotency.
+    original_get = repo.get_approval_idempotency
+    calls = {"n": 0}
+
+    def racy_get(key: str):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return original_get(key)
+
+    def raise_integrity(*args, **kwargs):
+        raise sqlite3.IntegrityError("UNIQUE constraint failed: approval_idempotency.idempotency_key")
+
+    monkeypatch.setattr(repo, "get_approval_idempotency", racy_get)
+    monkeypatch.setattr(compiler, "compile_route", lambda *a, **kw: compiled)
+    monkeypatch.setattr(repo, "save_approved_package_with_decision", raise_integrity)
+
+    second = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Aprovação concorrente",
+        expected_compilation_fingerprint=compiled.compilation_fingerprint,
+        idempotency_key="race-key-1",
+    )
+    assert second.status == ServiceStatus.OK
+    assert second.data is not None
+    assert second.data.id == first.data.id
+    assert second.details.get("idempotent_replay") is True

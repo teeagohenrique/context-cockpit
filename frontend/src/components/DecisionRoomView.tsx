@@ -34,11 +34,14 @@ export function DecisionRoomView({
   const activeRouteData = selectedRoute === "focus" ? focus : coverage;
   const canApproveActive = Boolean(activeRouteData?.can_approve);
 
-  // Chave estável por intenção de aprovação (reutilizada em retries da mesma escolha)
+  // UUID único por intenção de aprovação (mantido em retries da mesma intenção; renovado ao mudar rota/fingerprint/justificativa)
   const idempotencyKey = useMemo(() => {
-    const fp = activeRouteData?.compilation_fingerprint ?? "none";
-    const cleanRationale = rationale.trim().slice(0, 40).replace(/\s+/g, "_");
-    return `apr_${selectedRoute}_${fp.slice(0, 20)}_${cleanRationale}`;
+    const uid =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    return `apr_${uid}`;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedRoute, activeRouteData?.compilation_fingerprint, rationale]);
 
   const handleApprove = async () => {

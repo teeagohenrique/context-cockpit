@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 from cockpit import COMPILER_VERSION, SCHEMA_VERSION
@@ -309,13 +310,34 @@ class GovernanceService:
             lifecycle_state=LifecycleState.APPROVED,
             package_id=package.id,
         )
-        saved_pkg, _ = self.repo.save_approved_package_with_decision(
-            package,
-            pkg_items,
-            mini_adr,
-            idempotency_key=idempotency_key,
-            request_fingerprint=request_fingerprint,
-        )
+        try:
+            saved_pkg, _ = self.repo.save_approved_package_with_decision(
+                package,
+                pkg_items,
+                mini_adr,
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
+            )
+        except sqlite3.IntegrityError:
+            if idempotency_key:
+                existing = self.repo.get_approval_idempotency(idempotency_key)
+                if existing is not None:
+                    prev_fp, prev_pkg_id = existing
+                    if prev_fp == request_fingerprint:
+                        prev_pkg = self.repo.get_package(prev_pkg_id)
+                        if prev_pkg:
+                            return ServiceResult(
+                                status=ServiceStatus.OK,
+                                message=f"Aprovação idempotente concorrente: retornando pacote existente v{prev_pkg.version}.",
+                                data=prev_pkg,
+                                details={"idempotent_replay": True},
+                            )
+                    return ServiceResult(
+                        status=ServiceStatus.CONFLICT,
+                        message="Idempotency-Key já utilizada concorrentemente com conteúdo diferente.",
+                        details={"idempotency_key": idempotency_key},
+                    )
+            raise
 
         return ServiceResult(
             status=ServiceStatus.OK,

@@ -155,6 +155,11 @@ class ContextCompiler:
                 "budget_limit": budget_limit,
                 "target_harness": target_harness,
                 "overrides": {k: v.value for k, v in sorted(overrides.items())},
+                "project": {
+                    "id": project.id,
+                    "name": project.name,
+                    "north_star": project.north_star,
+                },
                 "stage": {
                     "id": stage.id,
                     "title": stage.title,
@@ -167,6 +172,8 @@ class ContextCompiler:
                     {
                         "id": i.id,
                         "stage_id": i.stage_id,
+                        "title": i.title,
+                        "scope": i.scope,
                         "type": i.item_type.value,
                         "state": i.lifecycle_state.value,
                         "verif": i.verification_state.value,
@@ -182,7 +189,9 @@ class ContextCompiler:
                         "stage_id": d.stage_id,
                         "statement": d.statement,
                         "rationale": d.rationale,
+                        "scope": d.scope,
                         "state": d.lifecycle_state.value,
+                        "verif": d.verification_state.value,
                         "mandatory": d.mandatory,
                     }
                     for d in all_decisions
@@ -196,7 +205,7 @@ class ContextCompiler:
                     for e in all_evidence
                 ],
                 "skills": [
-                    (s.id, s.review_state.value, s.content_hash)
+                    (s.id, s.name, s.tags, s.compatible_harnesses, s.review_state.value, s.content_hash)
                     for s in enabled_skills
                 ],
             }

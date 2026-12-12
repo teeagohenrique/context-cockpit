@@ -96,7 +96,7 @@ class ApproveRequest(BaseModel):
     actor: str = "human"
     target_harness: str | None = None
     optional_overrides: dict[str, SelectionDecision] = Field(default_factory=dict)
-    expected_compilation_fingerprint: str | None = None
+    expected_compilation_fingerprint: str = Field(min_length=1)
     idempotency_key: str | None = None
 
 
@@ -474,7 +474,12 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         body: ApproveRequest,
         idempotency_key_header: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> Any:
-        effective_key = idempotency_key_header or body.idempotency_key
+        effective_key = (idempotency_key_header or body.idempotency_key or "").strip()
+        if not effective_key:
+            raise HTTPException(
+                status_code=422,
+                detail="Idempotency-Key (header ou campo idempotency_key) é obrigatório na aprovação.",
+            )
         res = gov.approve_and_freeze_package(
             stage_id=stage_id,
             route=body.route,

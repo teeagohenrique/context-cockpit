@@ -65,7 +65,7 @@ describe("DecisionRoomView", () => {
       "coverage",
       "Rota validada pelo humano",
       "sha256:fp-coverage",
-      expect.stringContaining("apr_coverage_")
+      expect.stringMatching(/^apr_[0-9a-f-]+$/i)
     );
   });
 

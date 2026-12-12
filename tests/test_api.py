@@ -52,9 +52,34 @@ def test_api_end_to_end_with_demo_seed(tmp_path: Path) -> None:
     assert comp["coverage"]["status"] in ("ok", "needs_review")
     assert comp["focus"]["content_hash"] != comp["coverage"]["content_hash"]
 
+    # Aprovação sem Idempotency-Key retorna HTTP 422
+    no_key_resp = client.post(
+        f"/api/stages/{stage_id}/approve",
+        json={
+            "route": "coverage",
+            "budget_limit": 1200,
+            "rationale": "Sem chave de idempotência",
+            "expected_compilation_fingerprint": comp["coverage"]["compilation_fingerprint"],
+        },
+    )
+    assert no_key_resp.status_code == 422
+
+    # Aprovação sem expected_compilation_fingerprint retorna HTTP 422
+    no_fp_resp = client.post(
+        f"/api/stages/{stage_id}/approve",
+        headers={"Idempotency-Key": "api-idem-missing-fp"},
+        json={
+            "route": "coverage",
+            "budget_limit": 1200,
+            "rationale": "Sem fingerprint",
+        },
+    )
+    assert no_fp_resp.status_code == 422
+
     # Aprovação com fingerprint obsoleto retorna HTTP 409 Conflict
     stale_resp = client.post(
         f"/api/stages/{stage_id}/approve",
+        headers={"Idempotency-Key": "api-idem-stale"},
         json={
             "route": "coverage",
             "budget_limit": 1200,
