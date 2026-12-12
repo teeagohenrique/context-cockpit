@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import sqlite3
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from cockpit.domain.models import (
     utc_now_iso,
 )
 from cockpit.domain.security import compute_content_hash, compute_file_sha256, detect_secrets
-from cockpit.export.renderer import build_canonical_snapshot, render_package_markdown
+from cockpit.export.renderer import render_package_markdown
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.compiler import ContextCompiler
 
@@ -204,13 +205,6 @@ class GovernanceService:
                 },
             )
 
-        project = self.repo.get_project(stage.project_id)
-        if project is None:
-            return ServiceResult(
-                status=ServiceStatus.NOT_FOUND,
-                message=f"Projeto não encontrado: {stage.project_id}",
-            )
-
         approved_at = utc_now_iso()
         approval_meta = {
             "actor": actor,
@@ -218,48 +212,10 @@ class GovernanceService:
             "rationale": rationale,
         }
 
-        # Reconstrói snapshot com bloco de aprovação mantendo o mesmo content_hash canônico
-        included_item_ids = {
-            c.entity_id
-            for c in compiled.candidates
-            if c.entity_type == "context_item" and c.decision == SelectionDecision.INCLUDED
-        }
-        included_dec_ids = {
-            c.entity_id
-            for c in compiled.candidates
-            if c.entity_type == "decision" and c.decision == SelectionDecision.INCLUDED
-        }
-        included_skill_levels = {
-            c.entity_id: c.included_level
-            for c in compiled.candidates
-            if c.entity_type == "skill" and c.decision == SelectionDecision.INCLUDED and c.included_level
-        }
-
-        items_map = {i.id: i for i in self.repo.list_context_items(project.id)}
-        decs_map = {d.id: d for d in self.repo.list_decisions(project.id)}
-        skills_map = {s.id: s for s in self.repo.list_enabled_skills_for_project(project.id)}
-
-        included_items = [items_map[i] for i in sorted(included_item_ids) if i in items_map]
-        included_decisions = [decs_map[d] for d in sorted(included_dec_ids) if d in decs_map]
-        included_skills = [
-            (skills_map[sid], included_skill_levels[sid])
-            for sid in sorted(included_skill_levels)
-            if sid in skills_map
-        ]
-
-        snapshot, content_hash = build_canonical_snapshot(
-            project=project,
-            stage=stage,
-            route=route,
-            budget_limit=budget_limit,
-            estimated_tokens=compiled.estimated_tokens,
-            estimator=self.compiler.estimator,
-            included_items=included_items,
-            included_decisions=included_decisions,
-            included_skills=included_skills,
-            candidates=compiled.candidates,
-            approval=approval_meta,
-        )
+        # Congela diretamente a partir do snapshot já compilado (sem reler tabelas no SQLite)
+        snapshot = copy.deepcopy(compiled.snapshot)
+        snapshot["approval"] = approval_meta
+        content_hash = compiled.content_hash
         markdown_render = render_package_markdown(snapshot)
 
         overrides_list = [
@@ -301,7 +257,7 @@ class GovernanceService:
             for c in compiled.candidates
         ]
         mini_adr = Decision(
-            project_id=project.id,
+            project_id=stage.project_id,
             stage_id=stage.id,
             statement=f"Aprovado pacote v{version} ({route.value}) para etapa '{stage.title}'.",
             rationale=rationale,

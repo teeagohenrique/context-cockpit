@@ -190,6 +190,8 @@ class ContextCompiler:
                         "statement": d.statement,
                         "rationale": d.rationale,
                         "scope": d.scope,
+                        "author": d.author,
+                        "approved_at": d.approved_at,
                         "state": d.lifecycle_state.value,
                         "verif": d.verification_state.value,
                         "mandatory": d.mandatory,
@@ -205,7 +207,17 @@ class ContextCompiler:
                     for e in all_evidence
                 ],
                 "skills": [
-                    (s.id, s.name, s.tags, s.compatible_harnesses, s.review_state.value, s.content_hash)
+                    (
+                        s.id,
+                        s.name,
+                        s.tags,
+                        s.compatible_harnesses,
+                        s.repo_url,
+                        s.skill_path,
+                        s.commit_sha,
+                        s.review_state.value,
+                        s.content_hash,
+                    )
                     for s in enabled_skills
                 ],
             }

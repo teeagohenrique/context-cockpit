@@ -1184,3 +1184,112 @@ def test_33_concurrent_idempotency_integrity_error_returns_replay(env, monkeypat
     assert second.data is not None
     assert second.data.id == first.data.id
     assert second.details.get("idempotent_replay") is True
+
+
+@pytest.mark.parametrize(
+    "field_case",
+    ["decision.author", "decision.approved_at", "skill.repo_url", "skill.commit_sha"],
+)
+def test_34_fingerprint_changes_on_decision_and_skill_export_metadata(env, field_case: str) -> None:
+    repo, compiler, _, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    dec = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Usar PostgreSQL",
+            rationale="Consistência ACID.",
+            scope=["db"],
+            author="alice",
+            approved_at="2026-12-01T10:00:00+00:00",
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    skill = repo.create_skill(
+        Skill(
+            name="db-checklist",
+            description="Checklist de migrações.",
+            body_markdown="Verifique sempre migrações reversíveis e backup.",
+            tags=["db"],
+            compatible_harnesses=["codex"],
+            repo_url="https://example.com/skills/db",
+            skill_path="skills/db/SKILL.md",
+            commit_sha="aaa1111",
+            license="MIT",
+            review_state=LifecycleState.APPROVED,
+        )
+    )
+    repo.set_project_skill(ProjectSkill(project_id=project.id, skill_id=skill.id, enabled=True))
+
+    fp_before = compiler.compile_route(stage.id, RouteType.COVERAGE, budget_limit=2500).compilation_fingerprint
+
+    with repo.db.transaction() as conn:
+        if field_case == "decision.author":
+            conn.execute("UPDATE decisions SET author = ? WHERE id = ?", ("bob", dec.id))
+        elif field_case == "decision.approved_at":
+            conn.execute(
+                "UPDATE decisions SET approved_at = ? WHERE id = ?",
+                ("2026-12-10T18:30:00+00:00", dec.id),
+            )
+        elif field_case == "skill.repo_url":
+            conn.execute(
+                "UPDATE skills SET repo_url = ? WHERE id = ?",
+                ("https://example.com/skills/db-v2", skill.id),
+            )
+        elif field_case == "skill.commit_sha":
+            conn.execute("UPDATE skills SET commit_sha = ? WHERE id = ?", ("bbb2222", skill.id))
+
+    fp_after = compiler.compile_route(stage.id, RouteType.COVERAGE, budget_limit=2500).compilation_fingerprint
+    assert fp_after != fp_before
+
+
+def test_35_real_sqlite_concurrent_approval_returns_single_package_and_replay(tmp_path: Path) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_path = tmp_path / "concurrent_cockpit.db"
+    base_db = Database(db_path)
+    base_repo = CockpitRepository(base_db)
+    _, stage = _seed_project_and_stage(base_repo)
+    compiled = ContextCompiler(base_repo).compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+
+    barrier = threading.Barrier(2)
+
+    def run_worker():
+        worker_db = Database(db_path)
+        worker_repo = CockpitRepository(worker_db)
+        worker_compiler = ContextCompiler(worker_repo)
+        worker_gov = GovernanceService(worker_repo, worker_compiler)
+
+        # Sincroniza as duas threads após a compilação e imediatamente antes da persistência real
+        orig_save = worker_repo.save_approved_package_with_decision
+
+        def synced_save(*args, **kwargs):
+            barrier.wait(timeout=5)
+            return orig_save(*args, **kwargs)
+
+        worker_repo.save_approved_package_with_decision = synced_save  # type: ignore[method-assign]
+
+        return worker_gov.approve_and_freeze_package(
+            stage_id=stage.id,
+            route=RouteType.FOCUS,
+            budget_limit=2000,
+            rationale="Aprovação concorrente real em duas conexões SQLite",
+            expected_compilation_fingerprint=compiled.compilation_fingerprint,
+            idempotency_key="real-sqlite-race-key",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(run_worker)
+        f2 = pool.submit(run_worker)
+        r1, r2 = f1.result(timeout=10), f2.result(timeout=10)
+
+    assert r1.status == ServiceStatus.OK and r1.data is not None
+    assert r2.status == ServiceStatus.OK and r2.data is not None
+    assert r1.data.id == r2.data.id
+    assert sorted([bool(r1.details.get("idempotent_replay")), bool(r2.details.get("idempotent_replay"))]) == [
+        False,
+        True,
+    ]
+    assert len(base_repo.list_packages_for_stage(stage.id)) == 1
