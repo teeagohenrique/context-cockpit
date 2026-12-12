@@ -10,6 +10,7 @@ from cockpit.domain.enums import (
     BlockingCode,
     ContextItemType,
     ContextRelationType,
+    ContextSufficiency,
     EvidenceRelationType,
     EvidenceSourceType,
     IncludedLevel,
@@ -1049,6 +1050,7 @@ def test_30_migration_runner_upgrades_v2_db_to_v3(tmp_path: Path) -> None:
         CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, north_star TEXT, description TEXT, created_at TEXT, updated_at TEXT);
         CREATE TABLE stages (id TEXT PRIMARY KEY, project_id TEXT, parent_stage_id TEXT, title TEXT, objective TEXT, scope_json TEXT, done_criteria_json TEXT, status TEXT, created_at TEXT, updated_at TEXT);
         CREATE TABLE packages (id TEXT PRIMARY KEY, stage_id TEXT, version INTEGER, route TEXT, schema_version TEXT, compiler_version TEXT, budget_limit INTEGER, fixed_tokens INTEGER, required_tokens INTEGER, estimated_tokens INTEGER, estimator TEXT, precision TEXT, status TEXT, snapshot_json TEXT, markdown_render TEXT, content_hash TEXT, approved_by TEXT, approved_at TEXT, approval_rationale TEXT, overrides_json TEXT, created_at TEXT);
+        CREATE TABLE decisions (id TEXT PRIMARY KEY, project_id TEXT, stage_id TEXT, statement TEXT, rationale TEXT, scope_json TEXT, author TEXT, lifecycle_state TEXT, verification_state TEXT, mandatory INTEGER, approved_at TEXT, supersedes_id TEXT, package_id TEXT);
         CREATE TABLE outcomes (id TEXT PRIMARY KEY, package_id TEXT, harness TEXT, result TEXT, tests_summary TEXT, actual_tokens INTEGER, measurement_source TEXT, missing_context TEXT, unnecessary_context TEXT, rework_notes TEXT, recorded_at TEXT);
         PRAGMA user_version = 2;
         """
@@ -1060,8 +1062,8 @@ def test_30_migration_runner_upgrades_v2_db_to_v3(tmp_path: Path) -> None:
     with db.transaction() as c:
         version = c.execute("PRAGMA user_version;").fetchone()[0]
         cols = {row["name"] for row in c.execute("PRAGMA table_info(outcomes);").fetchall()}
-    assert version == 3
-    assert {"prep_time_minutes", "task_label", "alternative_route_note"} <= cols
+    assert version == 4
+    assert {"prep_time_minutes", "task_label", "alternative_route_note", "context_sufficiency"} <= cols
 
 
 def test_31_outcome_requires_measurement_source_and_computes_paired_metrics(env) -> None:
@@ -1293,3 +1295,121 @@ def test_35_real_sqlite_concurrent_approval_returns_single_package_and_replay(tm
         True,
     ]
     assert len(base_repo.list_packages_for_stage(stage.id)) == 1
+
+
+def test_36_migration_v3_to_v4_preserves_historical_outcomes_as_not_assessed(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy_v3.db"
+    # Simula banco existente em v3 sem as colunas da v4
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, north_star TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE stages (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_stage_id TEXT NULL, title TEXT NOT NULL, objective TEXT NOT NULL, scope_json TEXT NOT NULL DEFAULT '[]', done_criteria_json TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE packages (id TEXT PRIMARY KEY, stage_id TEXT NOT NULL, version INTEGER NOT NULL, route TEXT NOT NULL, schema_version TEXT NOT NULL, compiler_version TEXT NOT NULL, budget_limit INTEGER NOT NULL, fixed_tokens INTEGER NOT NULL, required_tokens INTEGER NOT NULL, estimated_tokens INTEGER NOT NULL, estimator TEXT NOT NULL, precision TEXT NOT NULL, status TEXT NOT NULL, snapshot_json TEXT NOT NULL, markdown_render TEXT NOT NULL, content_hash TEXT NOT NULL, approved_by TEXT NULL, approved_at TEXT NULL, approval_rationale TEXT NULL, overrides_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL);
+        CREATE TABLE decisions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, stage_id TEXT NULL, statement TEXT NOT NULL, rationale TEXT NOT NULL, scope_json TEXT NOT NULL DEFAULT '[]', author TEXT NOT NULL DEFAULT 'human', lifecycle_state TEXT NOT NULL DEFAULT 'approved', verification_state TEXT NOT NULL DEFAULT 'not_applicable', mandatory INTEGER NOT NULL DEFAULT 0, approved_at TEXT NOT NULL, supersedes_id TEXT NULL, package_id TEXT NULL);
+        CREATE TABLE outcomes (id TEXT PRIMARY KEY, package_id TEXT NOT NULL, harness TEXT NOT NULL, result TEXT NOT NULL, tests_summary TEXT NOT NULL DEFAULT '', actual_tokens INTEGER NULL, measurement_source TEXT NULL, prep_time_minutes REAL NULL, task_label TEXT NOT NULL DEFAULT '', alternative_route_note TEXT NOT NULL DEFAULT '', missing_context TEXT NOT NULL DEFAULT '', unnecessary_context TEXT NOT NULL DEFAULT '', rework_notes TEXT NOT NULL DEFAULT '', recorded_at TEXT NOT NULL);
+        CREATE TABLE context_items (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, stage_id TEXT NULL, item_type TEXT NOT NULL, title TEXT NOT NULL, payload_json TEXT NOT NULL, scope_json TEXT NOT NULL DEFAULT '[]', lifecycle_state TEXT NOT NULL DEFAULT 'captured', verification_state TEXT NOT NULL DEFAULT 'unverified', mandatory INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1, content_hash TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE evidence (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, source_type TEXT NOT NULL, locator TEXT NOT NULL, commit_sha TEXT NULL, content_hash TEXT NULL, observed_at TEXT NOT NULL, verification_method TEXT NOT NULL DEFAULT 'manual_inspection', notes TEXT NOT NULL DEFAULT '');
+        CREATE TABLE context_relations (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, from_entity_type TEXT NOT NULL, from_entity_id TEXT NOT NULL, to_entity_type TEXT NOT NULL, to_entity_id TEXT NOT NULL, relation_type TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT 'human', created_at TEXT NOT NULL);
+        INSERT INTO projects VALUES ('prj_1', 'Demo', 'Norte', '', '2026-12-01', '2026-12-01');
+        INSERT INTO stages VALUES ('stg_1', 'prj_1', NULL, 'Etapa 1', 'Obj', '[]', '[]', 'active', '2026-12-01', '2026-12-01');
+        INSERT INTO packages VALUES ('pkg_1', 'stg_1', 1, 'focus', '1.0', '0.2.0', 1200, 100, 100, 300, 'chars-div-4-v1', 'estimated', 'approved', '{}', '# pkg', 'sha256:x', 'human', '2026-12-01', 'ok', '[]', '2026-12-01');
+        INSERT INTO outcomes VALUES ('out_legacy', 'pkg_1', 'claude-code', 'success', '10 passed', NULL, NULL, NULL, 'T1', '', '', '', '', '2026-12-01');
+        PRAGMA user_version = 3;
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Inicializar Database aplica automaticamente a migration 004 (v3 -> v4)
+    db = Database(db_path)
+    repo = CockpitRepository(db)
+    gov = GovernanceService(repo)
+
+    with db.transaction() as c:
+        assert int(c.execute("PRAGMA user_version;").fetchone()[0]) == 4
+
+    outcomes = repo.list_outcomes("pkg_1")
+    assert len(outcomes) == 1
+    assert outcomes[0].context_sufficiency == ContextSufficiency.NOT_ASSESSED
+
+    metrics = gov.get_project_metrics("prj_1").data
+    assert metrics is not None
+    assert metrics["sufficiency"]["assessed_count"] == 0
+    assert metrics["sufficiency"]["not_assessed_count"] == 1
+    assert metrics["sufficiency"]["sufficiency_rate_pct"] is None
+
+
+def test_37_context_sufficiency_rate_formula_and_decision_revocation(env) -> None:
+    repo, compiler, gov, _ = env
+    project, stage = _seed_project_and_stage(repo)
+    dec = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Adotar cache local em memória",
+            rationale="Baixa latência.",
+            scope=["auth"],
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    approved = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        rationale="Aprovado v1 com decisão de cache",
+        expected_compilation_fingerprint=compiled.compilation_fingerprint,
+        idempotency_key="key-suff-1",
+    )
+    assert approved.status == ServiceStatus.OK and approved.data is not None
+    pkg_v1 = approved.data
+    original_hash = pkg_v1.content_hash
+
+    # Registra 2 suficientes, 1 insuficiente (com categoria) e 1 não avaliada -> 2/3 = 66.7%
+    for suff, cats in [
+        (ContextSufficiency.SUFFICIENT, []),
+        (ContextSufficiency.SUFFICIENT, []),
+        (ContextSufficiency.INSUFFICIENT, ["file_or_schema"]),
+        (ContextSufficiency.NOT_ASSESSED, []),
+    ]:
+        gov.record_outcome(
+            Outcome(
+                package_id=pkg_v1.id,
+                harness="claude-code",
+                result=OutcomeResult.SUCCESS,
+                context_sufficiency=suff,
+                missing_context_categories=cats,
+            )
+        )
+
+    metrics = gov.get_project_metrics(project.id).data
+    assert metrics is not None
+    assert metrics["sufficiency"]["sufficient_count"] == 2
+    assert metrics["sufficiency"]["insufficient_count"] == 1
+    assert metrics["sufficiency"]["not_assessed_count"] == 1
+    assert metrics["sufficiency"]["assessed_count"] == 3
+    assert metrics["sufficiency"]["sufficiency_rate_pct"] == 66.7
+
+    # Revogação sem justificativa é rejeitada
+    bad_revoke = gov.revoke_decision(dec.id, "   ")
+    assert bad_revoke.status == ServiceStatus.INVALID_INPUT
+
+    # Revogação com justificativa preserva histórico e snapshot antigo, mas exclui de novos pacotes
+    ok_revoke = gov.revoke_decision(dec.id, "Substituída por SQLite direto.")
+    assert ok_revoke.status == ServiceStatus.OK and ok_revoke.data is not None
+    assert ok_revoke.data.lifecycle_state == LifecycleState.REVOKED
+    assert ok_revoke.data.revocation_rationale == "Substituída por SQLite direto."
+    assert ok_revoke.data.revoked_at is not None
+
+    # Snapshot v1 permanece intacto
+    persisted_v1 = repo.get_package(pkg_v1.id)
+    assert persisted_v1 is not None and persisted_v1.content_hash == original_hash
+
+    # Nova compilação exclui a decisão revogada
+    recompiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+    dec_cand = next(c for c in recompiled.candidates if c.entity_id == dec.id)
+    assert dec_cand.decision == SelectionDecision.EXCLUDED

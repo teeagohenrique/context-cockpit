@@ -12,6 +12,7 @@ from cockpit.domain.enums import (
     BlockingCode,
     ContextItemType,
     ContextRelationType,
+    ContextSufficiency,
     EvidenceRelationType,
     EvidenceSourceType,
     IncludedLevel,
@@ -108,6 +109,8 @@ class Decision(BaseModel):
     approved_at: str = Field(default_factory=utc_now_iso)
     supersedes_id: str | None = None
     package_id: str | None = None
+    revocation_rationale: str | None = None
+    revoked_at: str | None = None
 
 
 class Evidence(BaseModel):
@@ -277,6 +280,8 @@ class Outcome(BaseModel):
     prep_time_minutes: float | None = Field(default=None, ge=0)
     task_label: str = ""
     alternative_route_note: str = ""
+    context_sufficiency: ContextSufficiency = ContextSufficiency.NOT_ASSESSED
+    missing_context_categories: list[str] = Field(default_factory=list)
     missing_context: str = ""
     unnecessary_context: str = ""
     rework_notes: str = ""

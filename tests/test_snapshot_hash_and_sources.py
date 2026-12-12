@@ -278,3 +278,42 @@ def test_verify_sources_unreadable_locator_does_not_crash(env) -> None:
 
     assert res.status == ServiceStatus.STALE_SOURCE
     assert res.data is not None and item.id in res.data
+
+
+def test_versioned_snapshot_integrity_handles_v01_valid_legacy_and_v02_tampering(env) -> None:
+    import copy
+
+    from cockpit.domain.enums import SnapshotHashStatus
+    from cockpit.domain.security import compute_content_hash
+    from cockpit.export.renderer import verify_snapshot_hash, verify_snapshot_integrity
+
+    repo, compiler, _, _ = env
+    project, stage = _seed(repo)
+    _add_mandatory_fact(repo, project, stage)
+    compiled = compiler.compile_route(stage.id, RouteType.FOCUS, budget_limit=2000)
+
+    # 1) Snapshot 0.2.0 íntegro -> VALID
+    snap_v02 = copy.deepcopy(compiled.snapshot)
+    assert verify_snapshot_integrity(snap_v02) == SnapshotHashStatus.VALID
+    assert verify_snapshot_hash(snap_v02) is True
+
+    # 2) Snapshot 0.2.0 adulterado -> TAMPERED
+    tampered_v02 = copy.deepcopy(snap_v02)
+    tampered_v02["stage"]["objective"] = "Objetivo adulterado"
+    assert verify_snapshot_integrity(tampered_v02) == SnapshotHashStatus.TAMPERED
+    assert verify_snapshot_hash(tampered_v02) is False
+
+    # 3) Snapshot legado 0.1.0 válido pela regra original 0.1.0 -> VALID
+    legacy_core = {
+        k: v for k, v in copy.deepcopy(snap_v02).items() if k not in ("approval", "content_hash")
+    }
+    legacy_core["compiler_version"] = "0.1.0"
+    legacy_hash = compute_content_hash(legacy_core)
+    legacy_valid = {**legacy_core, "approval": None, "content_hash": legacy_hash}
+    assert verify_snapshot_integrity(legacy_valid) == SnapshotHashStatus.VALID
+    assert verify_snapshot_hash(legacy_valid) is True
+
+    # 4) Snapshot legado 0.1.0 cujo estimated_tokens foi sobrescrito pós-hash -> LEGACY_UNVERIFIABLE (não TAMPERED)
+    legacy_unverifiable = copy.deepcopy(legacy_valid)
+    legacy_unverifiable["budget"]["estimated_tokens"] += 17
+    assert verify_snapshot_integrity(legacy_unverifiable) == SnapshotHashStatus.LEGACY_UNVERIFIABLE

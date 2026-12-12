@@ -9,6 +9,7 @@ from typing import Literal
 from cockpit.domain.enums import (
     ContextItemType,
     ContextRelationType,
+    ContextSufficiency,
     EvidenceRelationType,
     EvidenceSourceType,
     IncludedLevel,
@@ -243,6 +244,19 @@ class CockpitRepository:
             conn.execute(
                 "UPDATE decisions SET lifecycle_state = ? WHERE id = ?",
                 (lifecycle_state.value, decision_id),
+            )
+        return self.get_decision(decision_id)
+
+    def revoke_decision(self, decision_id: str, rationale: str, revoked_at: str) -> Decision | None:
+        """Revoga uma decisão preservando histórico, justificativa e snapshots antigos."""
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE decisions
+                SET lifecycle_state = ?, revocation_rationale = ?, revoked_at = ?
+                WHERE id = ?
+                """,
+                (LifecycleState.REVOKED.value, rationale, revoked_at, decision_id),
             )
         return self.get_decision(decision_id)
 
@@ -645,9 +659,10 @@ class CockpitRepository:
                 INSERT INTO outcomes (
                     id, package_id, harness, result, tests_summary, actual_tokens,
                     measurement_source, prep_time_minutes, task_label, alternative_route_note,
+                    context_sufficiency, missing_context_categories,
                     missing_context, unnecessary_context, rework_notes, recorded_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     outcome.id,
@@ -660,6 +675,8 @@ class CockpitRepository:
                     outcome.prep_time_minutes,
                     outcome.task_label,
                     outcome.alternative_route_note,
+                    outcome.context_sufficiency.value,
+                    json.dumps(outcome.missing_context_categories, ensure_ascii=False),
                     outcome.missing_context,
                     outcome.unnecessary_context,
                     outcome.rework_notes,
@@ -741,6 +758,8 @@ class CockpitRepository:
             approved_at=row["approved_at"],
             supersedes_id=row["supersedes_id"],
             package_id=row["package_id"],
+            revocation_rationale=row["revocation_rationale"],
+            revoked_at=row["revoked_at"],
         )
 
     @staticmethod
@@ -860,6 +879,8 @@ class CockpitRepository:
             prep_time_minutes=row["prep_time_minutes"],
             task_label=row["task_label"],
             alternative_route_note=row["alternative_route_note"],
+            context_sufficiency=ContextSufficiency(row["context_sufficiency"]),
+            missing_context_categories=json.loads(row["missing_context_categories"]),
             missing_context=row["missing_context"],
             unnecessary_context=row["unnecessary_context"],
             rework_notes=row["rework_notes"],

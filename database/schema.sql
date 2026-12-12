@@ -2,7 +2,7 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -97,7 +97,9 @@ CREATE TABLE IF NOT EXISTS decisions (
     mandatory INTEGER NOT NULL DEFAULT 0 CHECK (mandatory IN (0, 1)),
     approved_at TEXT NOT NULL,
     supersedes_id TEXT NULL REFERENCES decisions(id) ON DELETE SET NULL,
-    package_id TEXT NULL REFERENCES packages(id) ON DELETE SET NULL
+    package_id TEXT NULL REFERENCES packages(id) ON DELETE SET NULL,
+    revocation_rationale TEXT NULL,
+    revoked_at TEXT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_decisions_project ON decisions(project_id);
@@ -208,6 +210,9 @@ CREATE TABLE IF NOT EXISTS outcomes (
     prep_time_minutes REAL NULL,
     task_label TEXT NOT NULL DEFAULT '',
     alternative_route_note TEXT NOT NULL DEFAULT '',
+    context_sufficiency TEXT NOT NULL DEFAULT 'not_assessed'
+        CHECK (context_sufficiency IN ('sufficient', 'insufficient', 'not_assessed')),
+    missing_context_categories TEXT NOT NULL DEFAULT '[]',
     missing_context TEXT NOT NULL DEFAULT '',
     unnecessary_context TEXT NOT NULL DEFAULT '',
     rework_notes TEXT NOT NULL DEFAULT '',

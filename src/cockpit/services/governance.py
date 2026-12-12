@@ -8,6 +8,8 @@ from pathlib import Path
 
 from cockpit import COMPILER_VERSION, SCHEMA_VERSION
 from cockpit.domain.enums import (
+    ContextRelationType,
+    ContextSufficiency,
     EvidenceSourceType,
     LifecycleState,
     PackageStatus,
@@ -347,6 +349,27 @@ class GovernanceService:
             ),
         )
 
+    def revoke_decision(self, decision_id: str, rationale: str) -> ServiceResult[Decision]:
+        """Revoga uma decisão com justificativa obrigatória preservando histórico e snapshots."""
+        clean_rationale = rationale.strip()
+        if not clean_rationale:
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Justificativa é obrigatória para revogar uma decisão.",
+            )
+        existing = self.repo.get_decision(decision_id)
+        if not existing:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Decisão não encontrada: {decision_id}",
+            )
+        updated = self.repo.revoke_decision(decision_id, clean_rationale, utc_now_iso())
+        return ServiceResult(
+            status=ServiceStatus.OK,
+            message="Decisão revogada com histórico preservado.",
+            data=updated,
+        )
+
     def record_outcome(self, outcome: Outcome) -> ServiceResult[Outcome]:
         """Registra resultado pós-execução mantendo separação entre estimativa e consumo real."""
         pkg = self.repo.get_package(outcome.package_id)
@@ -419,8 +442,31 @@ class GovernanceService:
         partial_count = sum(1 for o in all_outcomes if o.result.value == "partial")
         missing_count = sum(1 for o in all_outcomes if o.missing_context.strip())
         unnecessary_count = sum(1 for o in all_outcomes if o.unnecessary_context.strip())
+        sufficient_count = sum(
+            1 for o in all_outcomes if o.context_sufficiency == ContextSufficiency.SUFFICIENT
+        )
+        insufficient_count = sum(
+            1 for o in all_outcomes if o.context_sufficiency == ContextSufficiency.INSUFFICIENT
+        )
+        not_assessed_count = sum(
+            1 for o in all_outcomes if o.context_sufficiency == ContextSufficiency.NOT_ASSESSED
+        )
+        assessed_count = sufficient_count + insufficient_count
+        sufficiency_rate_pct = (
+            round((sufficient_count / assessed_count) * 100, 1) if assessed_count > 0 else None
+        )
+
         review_required_items = sum(
             1 for i in items if i.lifecycle_state == LifecycleState.REVIEW_REQUIRED
+        )
+        pending_items = sum(
+            1
+            for i in items
+            if i.lifecycle_state in (LifecycleState.CAPTURED, LifecycleState.IN_REVIEW)
+        )
+        relations = self.repo.list_relations(project_id)
+        conflicts_count = sum(
+            1 for r in relations if r.relation_type == ContextRelationType.CONTRADICTS
         )
         overrides_total = sum(len(p.overrides) for p in all_packages)
 
@@ -440,10 +486,17 @@ class GovernanceService:
                 "partial_count": partial_count,
                 "missing_context_reports": missing_count,
                 "unnecessary_context_reports": unnecessary_count,
+                "sufficient_count": sufficient_count,
+                "insufficient_count": insufficient_count,
+                "not_assessed_count": not_assessed_count,
+                "assessed_count": assessed_count,
+                "sufficiency_rate_pct": sufficiency_rate_pct,
             },
             "governance": {
                 "total_context_items": len(items),
                 "review_required_items": review_required_items,
+                "pending_items": pending_items,
+                "conflicts_count": conflicts_count,
                 "total_decisions": len(decisions),
                 "total_evidence": len(evidences),
             },

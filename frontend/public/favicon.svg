@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none">
+  <defs>
+    <linearGradient id="cockpit-indigo" x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1" />
+      <stop offset="55%" stop-color="#4F46E5" />
+      <stop offset="100%" stop-color="#3730A3" />
+    </linearGradient>
+    <linearGradient id="cockpit-core" x1="15" y1="15" x2="25" y2="25" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8" />
+      <stop offset="100%" stop-color="#4F46E5" />
+    </linearGradient>
+  </defs>
+  <rect width="40" height="40" rx="10" fill="#090B18" />
+  <path
+    d="M20 4.5 L33.4 12.25 L33.4 27.75 L20 35.5 L6.6 27.75 L6.6 12.25 Z"
+    fill="#4F46E5"
+    fill-opacity="0.14"
+    stroke="url(#cockpit-indigo)"
+    stroke-width="1.8"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M20 20 L12.4 15.5 M20 20 L27.6 15.5 M20 20 L20 29.2"
+    stroke="#6366F1"
+    stroke-width="1.6"
+    stroke-linecap="round"
+  />
+  <path
+    d="M12.4 15.5 L20 11.2 L27.6 15.5"
+    stroke="#6366F1"
+    stroke-opacity="0.45"
+    stroke-width="1.15"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="12.4" cy="15.5" r="2.4" fill="#6366F1" />
+  <circle cx="27.6" cy="15.5" r="2.5" fill="#22D3EE" />
+  <circle cx="20" cy="29.2" r="2.4" fill="#A78BFA" />
+  <circle cx="20" cy="20" r="4.6" fill="url(#cockpit-core)" stroke="#090B18" stroke-width="1.4" />
+  <circle cx="20" cy="20" r="1.5" fill="#E0E7FF" />
+</svg>

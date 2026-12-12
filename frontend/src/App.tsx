@@ -1,5 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
-import { Compass, Network, Scale, PackageCheck, ClipboardList, HelpCircle } from "lucide-react";
+import {
+  Compass,
+  Network,
+  Scale,
+  PackageCheck,
+  ClipboardList,
+  HelpCircle,
+  Sun,
+  Moon,
+  HardDrive,
+  Languages,
+} from "lucide-react";
+import { BrandLogo } from "./components/BrandLogo";
+import { useTheme } from "./contexts/ThemeContext";
+import { useI18n } from "./contexts/I18nContext";
 import { api } from "./api";
 import type {
   CompiledRouteResult,
@@ -22,6 +36,8 @@ import { OnboardingGuide } from "./components/OnboardingGuide";
 type TabId = "overview" | "graph" | "decision" | "package" | "outcomes";
 
 export default function App() {
+  const { theme, toggleTheme } = useTheme();
+  const { locale, setLocale, t } = useI18n();
   const [tab, setTab] = useState<TabId>("graph");
   const [projects, setProjects] = useState<Project[]>([]);
   const [stages, setStages] = useState<Stage[]>([]);
@@ -183,103 +199,203 @@ export default function App() {
     }
   };
 
-  const navItems: Array<{ id: TabId; label: string; icon: typeof Compass }> = [
-    { id: "overview", label: "1. Visão", icon: Compass },
-    { id: "graph", label: "2. Mapa Vivo", icon: Network },
-    { id: "decision", label: "3. Sala de Decisão", icon: Scale },
-    { id: "package", label: "4. Pacote Aprovado", icon: PackageCheck },
-    { id: "outcomes", label: "5. Resultado", icon: ClipboardList },
+  const navGroups: Array<{
+    groupLabel: string;
+    items: Array<{ id: TabId; label: string; icon: typeof Compass }>;
+  }> = [
+    {
+      groupLabel: t.nav.groupProject,
+      items: [
+        { id: "overview", label: t.nav.overview, icon: Compass },
+        { id: "graph", label: t.nav.graph, icon: Network },
+      ],
+    },
+    {
+      groupLabel: t.nav.groupDev,
+      items: [
+        { id: "decision", label: t.nav.decision, icon: Scale },
+        { id: "package", label: t.nav.package, icon: PackageCheck },
+      ],
+    },
+    {
+      groupLabel: t.nav.groupTrack,
+      items: [{ id: "outcomes", label: t.nav.outcomes, icon: ClipboardList }],
+    },
   ];
 
   return (
-    <div className="min-h-screen bg-canvas text-slate-100">
-      <header className="flex h-14 items-center justify-between gap-2 border-b border-borderSubtle bg-panel px-4">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-cyan-500/20 font-mono text-xs font-bold text-cyan-400">
-            CC
+    <div className="flex min-h-screen flex-col bg-canvas text-ink-primary lg:flex-row">
+      {/* Sidebar principal com logomarca, navegação e alternância de tema */}
+      <aside className="flex shrink-0 flex-col border-b border-borderSubtle bg-sidebar lg:w-64 lg:border-b-0 lg:border-r">
+        <div className="flex h-16 items-center justify-between border-b border-borderSubtle px-4">
+          <BrandLogo variant="horizontal" size={34} />
+          <div className="flex items-center gap-1.5 lg:hidden">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === "dark" ? "Ativar modo claro" : "Ativar modo escuro"}
+              className="rounded-lg border border-borderSubtle bg-canvas p-1.5 text-ink-secondary hover:border-brand-500 hover:text-brand-600 dark:hover:text-brand-400"
+            >
+              {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setGuideOpen(true)}
+              className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-brand-600 hover:border-brand-500 dark:text-brand-400"
+            >
+              <HelpCircle className="h-3.5 w-3.5" /> Guia
+            </button>
           </div>
-          <span className="hidden text-sm font-semibold tracking-tight text-slate-100 xl:inline">
-            Cockpit
-          </span>
-          {projects.length > 0 && (
-            <select
-              aria-label="Projeto Ativo"
-              value={project?.id ?? ""}
-              onChange={(e) => void selectProjectById(e.target.value)}
-              className="max-w-[160px] rounded-md border border-borderSubtle bg-canvas px-2 py-1 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
-            >
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          )}
-          {stages.length > 0 && (
-            <select
-              aria-label="Etapa Ativa"
-              value={stage?.id ?? ""}
-              onChange={(e) => {
-                const stg = stages.find((s) => s.id === e.target.value) ?? null;
-                setOverrides({});
-                setStage(stg);
-                if (project && stg) void loadStageData(project, stg, budgetLimit, route, {});
-              }}
-              className="max-w-[190px] rounded-md border border-borderSubtle bg-canvas px-2 py-1 text-xs text-cyan-300 focus:border-cyan-500 focus:outline-none"
-            >
-              {stages.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.title}
-                </option>
-              ))}
-            </select>
-          )}
         </div>
 
-        <nav className="flex items-center gap-1">
-          {navItems.map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              onClick={() => setTab(id)}
-              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                tab === id
-                  ? "bg-cyan-500/20 text-cyan-300"
-                  : "text-slate-400 hover:bg-panelHover hover:text-slate-200"
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {label}
-            </button>
+        <nav
+          aria-label={t.nav.mainAria}
+          className="flex gap-2 overflow-x-auto px-3 py-2.5 lg:flex-1 lg:flex-col lg:gap-4 lg:overflow-visible lg:py-4"
+        >
+          {navGroups.map((group) => (
+            <div key={group.groupLabel} className="flex items-center gap-1 lg:block">
+              <p className="mb-1 hidden px-2.5 text-[10px] font-semibold uppercase tracking-wider text-ink-muted lg:block">
+                {group.groupLabel}
+              </p>
+              <div className="flex gap-1 lg:flex-col lg:space-y-0.5">
+                {group.items.map(({ id, label, icon: Icon }) => {
+                  const active = tab === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setTab(id)}
+                      className={`group flex shrink-0 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition ${
+                        active
+                          ? "bg-panelHover text-ink-primary ring-1 ring-borderStrong"
+                          : "text-ink-secondary hover:bg-panelHover/60 hover:text-ink-primary"
+                      }`}
+                    >
+                      <Icon
+                        className={`h-4 w-4 shrink-0 transition ${
+                          active
+                            ? "text-brand-600 dark:text-brand-400"
+                            : "text-ink-muted group-hover:text-ink-primary"
+                        }`}
+                      />
+                      <span>{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           ))}
         </nav>
 
-        <div className="flex items-center gap-2 font-mono text-[11px]">
-          {graph && (
-            <>
-              <span className="hidden rounded bg-canvas px-2 py-1 text-cyan-400 lg:inline">
-                {graph.stats.nodes} itens
-              </span>
-              <span className="hidden rounded bg-canvas px-2 py-1 text-slate-300 lg:inline">
-                {graph.stats.edges} ligações
-              </span>
-            </>
-          )}
+        <div className="hidden space-y-2 border-t border-borderSubtle p-3 lg:block">
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === "dark" ? t.nav.enableLightAria : t.nav.enableDarkAria}
+              className="flex items-center justify-center gap-1.5 rounded-lg border border-borderSubtle bg-canvas px-2 py-2 text-[11px] font-medium text-ink-secondary transition hover:border-brand-500/60 hover:text-ink-primary"
+            >
+              {theme === "dark" ? (
+                <Sun className="h-3.5 w-3.5 text-accent-cyan" />
+              ) : (
+                <Moon className="h-3.5 w-3.5 text-brand-600" />
+              )}
+              <span>{theme === "dark" ? "Light" : "Dark"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setLocale(locale === "pt-BR" ? "en" : "pt-BR")}
+              aria-label={t.common.language}
+              className="flex items-center justify-center gap-1.5 rounded-lg border border-borderSubtle bg-canvas px-2 py-2 text-[11px] font-medium text-ink-secondary transition hover:border-brand-500/60 hover:text-ink-primary"
+            >
+              <Languages className="h-3.5 w-3.5 text-brand-500" />
+              <span>{locale === "pt-BR" ? "EN" : "PT-BR"}</span>
+            </button>
+          </div>
+
           <button
+            type="button"
             onClick={() => setGuideOpen(true)}
-            className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1 font-sans text-xs font-medium text-cyan-300 hover:border-cyan-500"
+            className="flex w-full items-center gap-2 rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs font-medium text-brand-600 transition hover:border-brand-500/60 dark:text-brand-400"
           >
-            <HelpCircle className="h-3.5 w-3.5" /> Guia
+            <HelpCircle className="h-3.5 w-3.5" /> {t.common.quickGuide}
           </button>
-        </div>
-      </header>
 
-      <OnboardingGuide open={guideOpen} onClose={closeGuide} />
-
-      {error && (
-        <div className="border-b border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
-          {error}
+          <div className="flex items-center gap-2 rounded-lg bg-canvas/70 px-3 py-2 text-[11px] text-ink-muted">
+            <HardDrive className="h-3.5 w-3.5 shrink-0 text-brand-500" />
+            <span>{t.common.localBadge}</span>
+          </div>
         </div>
-      )}
+      </aside>
+
+      {/* Área principal */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        <header className="flex min-h-[3.5rem] flex-wrap items-center justify-between gap-2 border-b border-borderSubtle bg-panel/90 px-4 py-2 backdrop-blur">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {projects.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <span className="hidden text-[11px] font-medium text-ink-muted sm:inline">Projeto</span>
+                <select
+                  aria-label="Projeto Ativo"
+                  value={project?.id ?? ""}
+                  onChange={(e) => void selectProjectById(e.target.value)}
+                  className="max-w-[180px] rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink-primary focus:border-brand-500 focus:outline-none"
+                >
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            {stages.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <span className="hidden text-[11px] font-medium text-ink-muted sm:inline">Etapa</span>
+                <select
+                  aria-label="Etapa Ativa"
+                  value={stage?.id ?? ""}
+                  onChange={(e) => {
+                    const stg = stages.find((s) => s.id === e.target.value) ?? null;
+                    setOverrides({});
+                    setStage(stg);
+                    if (project && stg) void loadStageData(project, stg, budgetLimit, route, {});
+                  }}
+                  className="max-w-[260px] rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-brand-600 focus:border-brand-500 focus:outline-none dark:text-accent-cyan"
+                >
+                  {stages.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+            {graph && (
+              <>
+                <span className="rounded-md border border-borderSubtle bg-canvas px-2 py-1 text-brand-600 dark:text-accent-cyan">
+                  {graph.stats.nodes} itens
+                </span>
+                <span className="rounded-md border border-borderSubtle bg-canvas px-2 py-1 text-ink-secondary">
+                  {graph.stats.edges} ligações
+                </span>
+              </>
+            )}
+          </div>
+        </header>
+
+        <OnboardingGuide open={guideOpen} onClose={closeGuide} />
+
+        {error && (
+          <div className="border-b border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-200">
+            {error}
+          </div>
+        )}
+
+        <main className="flex-1">
 
       {tab === "overview" && (
         <ProjectOverview
@@ -287,6 +403,10 @@ export default function App() {
           stage={stage}
           graph={graph}
           skills={skills}
+          compiled={compiled}
+          packages={packages}
+          outcomes={outcomes}
+          onNavigate={setTab}
           verifyMessage={verifyMessage}
           onCreateProject={async (name, northStar) => {
             const created = await api.createProject({ name, north_star: northStar });
@@ -356,6 +476,11 @@ export default function App() {
             await api.updateItemState(itemId, state);
             await loadStageData(project, stage, budgetLimit, route, overrides);
           }}
+          onRevokeDecision={async (decisionId, rationale) => {
+            if (!project || !stage) return;
+            await api.revokeDecision(decisionId, rationale);
+            await loadStageData(project, stage, budgetLimit, route, overrides);
+          }}
         />
       )}
 
@@ -368,6 +493,7 @@ export default function App() {
           onBudgetChange={setBudgetLimit}
           onToggleOverride={handleToggleOverride}
           onApprove={handleApprove}
+          onGoToMap={() => setTab("graph")}
         />
       )}
 
@@ -405,6 +531,8 @@ export default function App() {
           }}
         />
       )}
+        </main>
+      </div>
     </div>
   );
 }

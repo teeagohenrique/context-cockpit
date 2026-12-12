@@ -138,3 +138,15 @@ class OutcomeResult(StrEnum):
     PARTIAL = "partial"
     FAILED = "failed"
     ABORTED = "aborted"
+
+
+class ContextSufficiency(StrEnum):
+    SUFFICIENT = "sufficient"
+    INSUFFICIENT = "insufficient"
+    NOT_ASSESSED = "not_assessed"
+
+
+class SnapshotHashStatus(StrEnum):
+    VALID = "valid"
+    TAMPERED = "tampered"
+    LEGACY_UNVERIFIABLE = "legacy_unverifiable"

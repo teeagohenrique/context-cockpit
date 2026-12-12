@@ -131,6 +131,11 @@ export const api = {
     request<{ status: string; message: string; data: PackageDiff | null }>(
       `/packages/diff?previous_id=${previousId}&current_id=${currentId}`
     ),
+  revokeDecision: (decisionId: string, rationale: string) =>
+    request<{ status: string; message: string; data: unknown }>(`/decisions/${decisionId}/revoke`, {
+      method: "PATCH",
+      body: JSON.stringify({ rationale }),
+    }),
   listOutcomes: (packageId: string) => request<OutcomeRecord[]>(`/packages/${packageId}/outcomes`),
   createOutcome: (
     packageId: string,
@@ -143,6 +148,8 @@ export const api = {
       prep_time_minutes?: number | null;
       task_label?: string;
       alternative_route_note?: string;
+      context_sufficiency?: "sufficient" | "insufficient" | "not_assessed";
+      missing_context_categories?: string[];
       missing_context: string;
       unnecessary_context: string;
       rework_notes: string;

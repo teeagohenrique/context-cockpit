@@ -13,6 +13,7 @@ from cockpit.domain.enums import (
     PrecisionType,
     RouteType,
     SelectionDecision,
+    SnapshotHashStatus,
 )
 from cockpit.domain.models import (
     CompilationCandidate,
@@ -211,12 +212,34 @@ def _hash_snapshot_core(snapshot: dict[str, Any]) -> str:
     return compute_content_hash(stable)
 
 
+def _hash_snapshot_v01(snapshot: dict[str, Any]) -> str:
+    """Regra legada 0.1.0: exclui apenas approval e content_hash (mantém budget integral)."""
+    legacy_core = {k: v for k, v in snapshot.items() if k not in ("approval", "content_hash")}
+    return compute_content_hash(legacy_core)
+
+
+def verify_snapshot_integrity(snapshot: dict[str, Any]) -> SnapshotHashStatus:
+    """Verifica integridade de snapshots versionados (0.1.0 vs 0.2.0+), sem mutar dados históricos."""
+    stored = snapshot.get("content_hash")
+    if not isinstance(stored, str) or not stored.startswith("sha256:"):
+        return SnapshotHashStatus.TAMPERED
+
+    compiler_version = str(snapshot.get("compiler_version") or "")
+    if compiler_version.startswith("0.1."):
+        if _hash_snapshot_v01(snapshot) == stored:
+            return SnapshotHashStatus.VALID
+        return SnapshotHashStatus.LEGACY_UNVERIFIABLE
+
+    return (
+        SnapshotHashStatus.VALID
+        if _hash_snapshot_core(snapshot) == stored
+        else SnapshotHashStatus.TAMPERED
+    )
+
+
 def verify_snapshot_hash(snapshot: dict[str, Any]) -> bool:
     """Reverifica se o content_hash armazenado bate com o conteúdo canônico do snapshot."""
-    stored = snapshot.get("content_hash")
-    if not isinstance(stored, str) or not stored:
-        return False
-    return _hash_snapshot_core(snapshot) == stored
+    return verify_snapshot_integrity(snapshot) == SnapshotHashStatus.VALID
 
 
 def render_package_markdown(snapshot: dict[str, Any]) -> str:

@@ -2,7 +2,151 @@
 @tailwind components;
 @tailwind utilities;
 
+/*
+ * Design Tokens v3 — Cockpit de Contexto (Design Refinement 02)
+ * Camadas:
+ *   1. Estrutura neutra pura sem excesso de azul nos fundos;
+ *   2. Identidade (Índigo #4F46E5 / #6366F1 e Violeta #A78BFA) restrita à marca, CTA e seleção;
+ *   3. Expressão funcional com papéis semânticos claros:
+ *      - Verde: sucesso e aprovação
+ *      - Âmbar: pendências e revisão
+ *      - Coral: bloqueios e revogação
+ *      - Ciano e violeta: diferenciação de categorias e elementos visuais
+ *      - Índigo: identidade, seleção principal e ações prioritárias
+ */
+:root {
+  /* Estrutura neutra */
+  --bg-canvas: 250 250 251;       /* #FAFAFB */
+  --bg-sidebar: 243 244 246;      /* #F3F4F6 */
+  --bg-panel: 255 255 255;        /* #FFFFFF */
+  --bg-panel-hover: 241 243 246;  /* #F1F3F6 */
+  --border-subtle: 227 230 238;   /* #E3E6EE */
+  --border-strong: 203 208 220;   /* #CBD0DC */
+
+  --text-primary: 17 19 24;       /* #111318 */
+  --text-secondary: 61 67 82;     /* #3D4352 */
+  --text-muted: 107 114 128;      /* #6B7280 */
+
+  --brand-deep: 55 48 163;        /* #3730A3 */
+  --brand-primary: 79 70 229;     /* #4F46E5 */
+  --brand-bright: 99 102 241;     /* #6366F1 */
+  --accent-cyan: 8 145 178;       /* #0891B2 */
+  --accent-violet: 124 58 237;    /* #7C3AED */
+
+  /* Cores funcionais (claro) */
+  --success: 22 163 74;           /* #10B981 */
+  --success-bg: 232 249 240;      /* #DCFCE7 */
+  --success-border: 134 239 172;  /* #86EFAC */
+  --warning: 245 158 11;          /* #F59E0B */
+  --warning-bg: 255 252 231;      /* #FFFAE7 */
+  --warning-border: 253 224 71;   /* #FDE047 */
+  --danger: 239 68 68;            /* #EF4444 */
+  --danger-bg: 254 242 242;       /* #FEF2F2 */
+  --danger-border: 254 205 205;   /* #FECACA */
+
+  --graph-dot: rgba(17, 19, 24, 0.07);
+  --shadow-card: 0 1px 2px rgba(17, 19, 24, 0.04), 0 4px 12px rgba(17, 19, 24, 0.03);
+}
+
+.dark {
+  --bg-canvas: 11 12 16;          /* #0B0C10 */
+  --bg-sidebar: 16 18 23;         /* #101217 */
+  --bg-panel: 21 23 30;           /* #15171E */
+  --bg-panel-hover: 28 31 40;     /* #1C1F28 */
+  --border-subtle: 37 41 54;      /* #252936 */
+  --border-strong: 53 59 77;      /* #353B4D */
+
+  --text-primary: 243 244 246;    /* #F3F4F6 */
+  --text-secondary: 182 188 203;  /* #B6BCCB */
+  --text-muted: 126 133 153;      /* #7E8599 */
+
+  --brand-deep: 55 48 163;        /* #3730A3 */
+  --brand-primary: 79 70 229;     /* #4F46E5 */
+  --brand-bright: 99 102 241;     /* #6366F1 */
+  --accent-cyan: 34 211 238;      /* #22D3EE */
+  --accent-violet: 167 139 250;   /* #A78BFA */
+
+  /* Cores funcionais (escuro) - ajustadas para contraste WCAG AA */
+  --success: 52 211 153;          /* #34D399 */
+  --success-bg: 20 83 62;         /* #14533E */
+  --success-border: 74 222 128;   /* #4ADE80 */
+  --warning: 253 224 71;          /* #FDE047 */
+  --warning-bg: 92 74 16;         /* #5C4A10 */
+  --warning-border: 254 238 172;  /* #FEEFAC */
+  --danger: 248 113 113;          /* #F87171 */
+  --danger-bg: 83 29 29;          /* #531D1D */
+  --danger-border: 254 202 202;   /* #FECDCA */
+
+  --graph-dot: rgba(255, 255, 255, 0.055);
+  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.35);
+}
+
+@layer base {
+  body {
+    background-color: rgb(var(--bg-canvas));
+    color: rgb(var(--text-primary));
+    font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: "Space Grotesk", "Inter", system-ui, sans-serif;
+  }
+
+  :focus-visible {
+    outline: 2px solid rgb(var(--brand-bright));
+    outline-offset: 2px;
+  }
+
+  /* Utilitários de cor funcional */
+  .text-success { color: rgb(var(--success)); }
+  .text-warning { color: rgb(var(--warning)); }
+  .text-danger { color: rgb(var(--danger)); }
+  .bg-success-bg { background-color: rgb(var(--success-bg)); }
+  .bg-warning-bg { background-color: rgb(var(--warning-bg)); }
+  .bg-danger-bg { background-color: rgb(var(--danger-bg)); }
+  .border-success { border-color: rgb(var(--success-border)); }
+  .border-warning { border-color: rgb(var(--warning-border)); }
+  .border-danger { border-color: rgb(var(--danger-border)); }
+}
+
+@layer base {
+  body {
+    background-color: rgb(var(--bg-canvas));
+    color: rgb(var(--text-primary));
+    font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: "Space Grotesk", "Inter", system-ui, sans-serif;
+  }
+
+  :focus-visible {
+    outline: 2px solid rgb(var(--brand-bright));
+    outline-offset: 2px;
+  }
+}
+
+.graph-dot-grid {
+  background-image: radial-gradient(var(--graph-dot) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 * {
   scrollbar-width: thin;
-  scrollbar-color: #2b324a #0b0d14;
+  scrollbar-color: rgb(var(--border-strong)) rgb(var(--bg-canvas));
 }

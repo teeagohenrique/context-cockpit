@@ -1,14 +1,42 @@
-import { useState } from "react";
-import { ShieldCheck, RefreshCw, Plus, ArrowRight, FolderPlus, ListPlus } from "lucide-react";
-import type { Project, ProjectSkillRecord, Stage, StageGraphResponse } from "../types";
+import { useMemo, useState } from "react";
+import {
+  ShieldCheck,
+  RefreshCw,
+  Plus,
+  ArrowRight,
+  FolderPlus,
+  ListPlus,
+  AlertTriangle,
+  CheckCircle2,
+  Compass,
+} from "lucide-react";
+import type {
+  CompiledRouteResult,
+  OutcomeRecord,
+  PackageRecord,
+  Project,
+  ProjectSkillRecord,
+  Stage,
+  StageGraphResponse,
+} from "../types";
+import { useI18n } from "../contexts/I18nContext";
 
 interface Props {
   project: Project | null;
   stage: Stage | null;
   graph: StageGraphResponse | null;
   skills: ProjectSkillRecord[];
+  compiled?: { focus: CompiledRouteResult; coverage: CompiledRouteResult } | null;
+  packages?: PackageRecord[];
+  outcomes?: OutcomeRecord[];
+  onNavigate?: (tab: "overview" | "graph" | "decision" | "package" | "outcomes") => void;
   onCreateProject: (name: string, northStar: string) => Promise<void>;
-  onCreateStage: (title: string, objective: string, scope: string[], doneCriteria: string[]) => Promise<void>;
+  onCreateStage: (
+    title: string,
+    objective: string,
+    scope: string[],
+    doneCriteria: string[]
+  ) => Promise<void>;
   onCreateItem: (body: {
     item_type: "hard_fact" | "narrative_summary" | "constraint" | "acceptance_criterion";
     title: string;
@@ -28,6 +56,10 @@ export function ProjectOverview({
   stage,
   graph,
   skills,
+  compiled = null,
+  packages = [],
+  outcomes = [],
+  onNavigate,
   onCreateProject,
   onCreateStage,
   onCreateItem,
@@ -37,6 +69,7 @@ export function ProjectOverview({
   onVerifySources,
   verifyMessage,
 }: Props) {
+  const { t, locale } = useI18n();
   const [showNewProject, setShowNewProject] = useState(false);
   const [showNewStage, setShowNewStage] = useState(false);
 
@@ -58,6 +91,80 @@ export function ProjectOverview({
   const [decStatement, setDecStatement] = useState("");
   const [decRationale, setDecRationale] = useState("");
 
+  // Central de Próximas Ações: determinística, máximo 3 prioridades
+  const nextActions = useMemo(() => {
+    const actions: Array<{
+      id: string;
+      tone: "danger" | "warn" | "brand" | "ok";
+      title: string;
+      reason: string;
+      cta: string;
+      onClick: () => void;
+    }> = [];
+
+    const blockersCount = compiled?.focus.blockers?.length ?? 0;
+    if (blockersCount > 0) {
+      actions.push({
+        id: "blockers",
+        tone: "danger",
+        title: `${t.nextActions.resolveBlockersTitle} (${blockersCount})`,
+        reason: t.nextActions.resolveBlockersReason,
+        cta: t.nextActions.resolveBlockersCta,
+        onClick: () => onNavigate?.("decision"),
+      });
+    }
+
+    const pending = (graph?.nodes ?? []).filter(
+      (n) =>
+        n.nodeType !== "evidence" &&
+        n.nodeType !== "stage" &&
+        (n.lifecycleState === "captured" ||
+          n.lifecycleState === "in_review" ||
+          n.lifecycleState === "review_required")
+    );
+    if (pending.length > 0) {
+      actions.push({
+        id: "pending",
+        tone: "warn",
+        title: `${t.nextActions.reviewPendingTitle} (${pending.length})`,
+        reason: t.nextActions.reviewPendingReason,
+        cta: t.nextActions.reviewPendingCta,
+        onClick: () => onJumpToNode(pending[0].id),
+      });
+    }
+
+    if (packages.length > 0 && outcomes.length === 0) {
+      actions.push({
+        id: "outcome",
+        tone: "brand",
+        title: t.nextActions.recordOutcomeTitle,
+        reason: t.nextActions.recordOutcomeReason,
+        cta: t.nextActions.recordOutcomeCta,
+        onClick: () => onNavigate?.("outcomes"),
+      });
+    } else if (packages.length === 0 && stage) {
+      actions.push({
+        id: "compare",
+        tone: "brand",
+        title: t.nextActions.compareRoutesTitle,
+        reason: t.nextActions.compareRoutesReason,
+        cta: t.nextActions.compareRoutesCta,
+        onClick: () => onNavigate?.("decision"),
+      });
+    } else if (packages.length > 0 && outcomes.length > 0) {
+      actions.push({
+        id: "next-stage",
+        tone: "ok",
+        title: t.nextActions.nextStageTitle,
+        reason: t.nextActions.nextStageReason,
+        cta: t.nextActions.nextStageCta,
+        onClick: () => setShowNewStage(true),
+      });
+    }
+
+    return actions.slice(0, 3);
+  }, [compiled, graph, packages, outcomes, stage, t, onNavigate, onJumpToNode]);
+
   const handleAddItem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!itemTitle.trim() || !itemBody.trim()) return;
@@ -65,7 +172,6 @@ export function ProjectOverview({
 
     let payload: Record<string, unknown>;
     if (itemType === "hard_fact") {
-      // Aceita texto comum (sem exigir JSON na mão); se o usuário colar JSON válido, preserva estruturado
       const raw = itemBody.trim();
       if (raw.startsWith("{") && raw.endsWith("}")) {
         try {
@@ -92,7 +198,11 @@ export function ProjectOverview({
       return;
     }
     setLastCreatedId(res.createdId ?? null);
-    setItemFeedback("Salvo como Rascunho! Clique ao lado para aprovar no Mapa Visual.");
+    setItemFeedback(
+      locale === "en"
+        ? "Saved as draft! Open on Live Map to approve."
+        : "Salvo como Rascunho! Clique ao lado para aprovar no Mapa Vivo."
+    );
     setItemTitle("");
     setItemBody("");
     setItemMandatory(false);
@@ -100,35 +210,39 @@ export function ProjectOverview({
 
   return (
     <div className="mx-auto max-w-5xl space-y-5 p-6">
-      {/* Faixa guia */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-cyan-500/30 bg-cyan-500/5 px-4 py-3 text-xs text-slate-200">
+      {/* Faixa superior discreta */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-borderSubtle bg-panel px-4 py-3 text-xs text-ink-secondary shadow-card">
         <span>
-          <strong className="text-cyan-300">Passo 1 — Meu Projeto:</strong> escreva aqui o que a IA
-          precisa saber nesta etapa (regras, limites e decisões), em linguagem normal.
+          <strong className="text-ink-primary">{t.nav.overview}:</strong>{" "}
+          {t.overview.captureSubtitle}
         </span>
         <div className="flex items-center gap-2">
           <button
+            type="button"
             onClick={() => {
               setShowNewProject((v) => !v);
               setShowNewStage(false);
             }}
-            className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 text-xs text-slate-200 hover:border-cyan-500"
+            className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink-primary hover:border-brand-500"
           >
-            <FolderPlus className="h-3.5 w-3.5 text-cyan-400" /> Novo Projeto
+            <FolderPlus className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />{" "}
+            {t.overview.newProjectBtn}
           </button>
           <button
+            type="button"
             onClick={() => {
               setShowNewStage((v) => !v);
               setShowNewProject(false);
             }}
-            className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 text-xs text-slate-200 hover:border-cyan-500"
+            className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink-primary hover:border-brand-500"
           >
-            <ListPlus className="h-3.5 w-3.5 text-cyan-400" /> Nova Etapa
+            <ListPlus className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />{" "}
+            {t.overview.newStageBtn}
           </button>
         </div>
       </div>
 
-      {/* Formulários expansíveis (só aparecem quando o usuário clica) */}
+      {/* Formulários expansíveis */}
       {showNewProject && (
         <form
           onSubmit={async (e) => {
@@ -139,30 +253,30 @@ export function ProjectOverview({
             setNewPrjStar("");
             setShowNewProject(false);
           }}
-          className="space-y-2.5 rounded-xl border border-cyan-500/40 bg-panel p-4"
+          className="space-y-2.5 rounded-xl border border-brand-500/40 bg-panel p-4 shadow-card"
         >
-          <h3 className="flex items-center gap-1.5 text-xs font-semibold text-cyan-300">
-            <Plus className="h-3.5 w-3.5" /> Criar Novo Projeto
+          <h3 className="flex items-center gap-1.5 text-xs font-semibold text-brand-600 dark:text-brand-400">
+            <Plus className="h-3.5 w-3.5" /> {t.overview.createProjectTitle}
           </h3>
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
             <input
               value={newPrjName}
               onChange={(e) => setNewPrjName(e.target.value)}
-              placeholder="Nome do projeto (ex.: Meu Site de Vendas)"
-              className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+              placeholder={t.overview.projectNamePlaceholder}
+              className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
             />
             <input
               value={newPrjStar}
               onChange={(e) => setNewPrjStar(e.target.value)}
-              placeholder="Objetivo principal do projeto (Estrela Norte)"
-              className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+              placeholder={t.overview.projectStarPlaceholder}
+              className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
             />
           </div>
           <button
             type="submit"
-            className="rounded-lg bg-cyan-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+            className="rounded-lg bg-brand-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-brand-500"
           >
-            Salvar Projeto
+            {t.overview.saveProjectBtn}
           </button>
         </form>
       )}
@@ -182,69 +296,126 @@ export function ProjectOverview({
             setNewStgScope("");
             setShowNewStage(false);
           }}
-          className="space-y-2.5 rounded-xl border border-cyan-500/40 bg-panel p-4"
+          className="space-y-2.5 rounded-xl border border-brand-500/40 bg-panel p-4 shadow-card"
         >
-          <h3 className="flex items-center gap-1.5 text-xs font-semibold text-cyan-300">
-            <Plus className="h-3.5 w-3.5" /> Criar Nova Etapa em {project?.name}
+          <h3 className="flex items-center gap-1.5 text-xs font-semibold text-brand-600 dark:text-brand-400">
+            <Plus className="h-3.5 w-3.5" /> {t.overview.createStageTitle} {project?.name}
           </h3>
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
             <input
               value={newStgTitle}
               onChange={(e) => setNewStgTitle(e.target.value)}
-              placeholder="Nome da etapa (ex.: Criar página de login)"
-              className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+              placeholder={t.overview.stageTitlePlaceholder}
+              className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
             />
             <input
               value={newStgObj}
               onChange={(e) => setNewStgObj(e.target.value)}
-              placeholder="O que você quer resolver agora?"
-              className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+              placeholder={t.overview.stageObjPlaceholder}
+              className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
             />
             <input
               value={newStgScope}
               onChange={(e) => setNewStgScope(e.target.value)}
-              placeholder="Assuntos/palavras-chave (ex.: login, senha)"
-              className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+              placeholder={t.overview.stageScopePlaceholder}
+              className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
             />
           </div>
           <button
             type="submit"
-            className="rounded-lg bg-cyan-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+            className="rounded-lg bg-brand-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-brand-500"
           >
-            Salvar Etapa
+            {t.overview.saveStageBtn}
           </button>
         </form>
       )}
 
       {/* Resumo do Projeto */}
       {project && (
-        <div className="rounded-xl border border-borderSubtle bg-panel p-5">
+        <div className="rounded-xl border border-borderSubtle bg-panel p-5 shadow-card">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div>
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-400">
-                Objetivo do Projeto (Estrela Norte)
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-brand-600 dark:text-brand-400">
+                {t.overview.northStarLabel}
               </span>
-              <h1 className="mt-1 text-xl font-bold text-slate-100">{project.name}</h1>
-              <p className="mt-1.5 max-w-3xl text-sm text-slate-300">{project.north_star}</p>
+              <h1 className="mt-1 font-display text-xl font-bold text-ink-primary">{project.name}</h1>
+              <p className="mt-1.5 max-w-3xl text-sm text-ink-secondary">{project.north_star}</p>
               {stage && (
-                <p className="mt-2 text-xs text-slate-400">
-                  <strong className="text-slate-200">Etapa atual:</strong> {stage.title} —{" "}
-                  {stage.objective}
+                <p className="mt-2 text-xs text-ink-muted">
+                  <strong className="text-ink-primary">{t.overview.activeStageBadge}:</strong>{" "}
+                  {stage.title} — {stage.objective}
                 </p>
               )}
             </div>
             <button
+              type="button"
               onClick={onVerifySources}
-              className="flex items-center gap-1.5 rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-200 hover:border-cyan-500"
+              className="flex items-center gap-1.5 rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs font-medium text-ink-primary hover:border-brand-500"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> Conferir arquivos vinculados
+              <RefreshCw className="h-3.5 w-3.5" /> {t.overview.verifySourcesBtn}
             </button>
           </div>
           {verifyMessage && (
-            <p className="mt-3 rounded-md bg-canvas px-3 py-2 text-xs text-cyan-300">
+            <p className="mt-3 rounded-md border border-borderSubtle bg-canvas px-3 py-2 text-xs text-brand-700 dark:text-accent-cyan">
               {verifyMessage}
             </p>
           )}
+        </div>
+      )}
+
+      {/* Central de Próximas Ações (determinística, até 3 prioridades) */}
+      {project && stage && nextActions.length > 0 && (
+        <div className="rounded-xl border border-borderSubtle bg-panel p-5 shadow-card">
+          <div className="mb-3">
+            <h2 className="flex items-center gap-2 font-display text-sm font-semibold text-ink-primary">
+              <Compass className="h-4 w-4 text-brand-600 dark:text-brand-400" />{" "}
+              {t.nextActions.title}
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-muted">{t.nextActions.subtitle}</p>
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            {nextActions.map((act) => (
+              <div
+                key={act.id}
+                className="flex flex-col justify-between gap-3 rounded-lg border border-borderSubtle bg-canvas p-3.5 text-xs"
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1.5 font-semibold text-ink-primary">
+                    {act.tone === "danger" || act.tone === "warn" ? (
+                      <AlertTriangle
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          act.tone === "danger"
+                            ? "text-rose-600 dark:text-rose-400"
+                            : "text-amber-600 dark:text-amber-400"
+                        }`}
+                      />
+                    ) : (
+                      <CheckCircle2
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          act.tone === "ok"
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-brand-600 dark:text-brand-400"
+                        }`}
+                      />
+                    )}
+                    <span>{act.title}</span>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-ink-muted">{act.reason}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={act.onClick}
+                  className={`flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-[11px] font-semibold transition ${
+                    act.tone === "brand"
+                      ? "bg-brand-600 text-white hover:bg-brand-500"
+                      : "border border-borderSubtle bg-panel text-ink-primary hover:border-brand-500"
+                  }`}
+                >
+                  {act.cta} <ArrowRight className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -253,64 +424,62 @@ export function ProjectOverview({
         <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
           <form
             onSubmit={handleAddItem}
-            className="space-y-3 rounded-xl border border-borderSubtle bg-panel p-5"
+            className="space-y-3 rounded-xl border border-borderSubtle bg-panel p-5 shadow-card"
           >
             <div>
-              <h3 className="text-sm font-semibold text-slate-100">
-                Adicionar informação para a IA
+              <h3 className="font-display text-sm font-semibold text-ink-primary">
+                {t.overview.captureTitle}
               </h3>
-              <p className="mt-0.5 text-xs text-slate-400">
-                Escreva em português normal. O item entra como Rascunho para você aprovar antes de enviar.
-              </p>
+              <p className="mt-0.5 text-xs text-ink-muted">{t.overview.captureSubtitle}</p>
             </div>
 
             <div className="grid grid-cols-2 gap-2">
               <select
                 value={itemType}
                 onChange={(e) => setItemType(e.target.value as typeof itemType)}
-                className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+                className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
               >
-                <option value="hard_fact">Regra exata / Dado fixo</option>
-                <option value="constraint">O que a IA NÃO pode fazer</option>
-                <option value="narrative_summary">História / Contexto</option>
-                <option value="acceptance_criterion">Como saber se ficou pronto</option>
+                <option value="hard_fact">{t.graph.types.hard_fact}</option>
+                <option value="constraint">{t.graph.types.constraint}</option>
+                <option value="narrative_summary">{t.graph.types.narrative_summary}</option>
+                <option value="acceptance_criterion">{t.graph.types.acceptance_criterion}</option>
               </select>
-              <label className="flex items-center gap-2 rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-300">
+              <label className="flex items-center gap-2 rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-secondary">
                 <input
                   type="checkbox"
                   checked={itemMandatory}
                   onChange={(e) => setItemMandatory(e.target.checked)}
                 />
-                Sempre obrigatório
+                {t.overview.mandatoryLabel}
               </label>
             </div>
 
             <input
               value={itemTitle}
               onChange={(e) => setItemTitle(e.target.value)}
-              placeholder="Título curto (ex.: Tempo de expiração da senha)"
-              className="w-full rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+              placeholder={t.overview.itemTitlePlaceholder}
+              className="w-full rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
             />
             <textarea
               value={itemBody}
               onChange={(e) => setItemBody(e.target.value)}
               rows={3}
-              placeholder="Escreva a informação em texto normal (ou cole um JSON se preferir)..."
-              className="w-full rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+              placeholder={t.overview.itemTextPlaceholder}
+              className="w-full rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
             />
             <button
               type="submit"
-              className="rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+              className="rounded-lg bg-brand-600 px-4 py-2 text-xs font-semibold text-white hover:bg-brand-500"
             >
-              Salvar Rascunho
+              {t.overview.saveItemBtn}
             </button>
 
             {itemFeedback && (
               <div
                 className={`mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border p-2.5 text-xs ${
                   lastCreatedId
-                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
-                    : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
                 }`}
               >
                 <span>{itemFeedback}</span>
@@ -318,9 +487,9 @@ export function ProjectOverview({
                   <button
                     type="button"
                     onClick={() => onJumpToNode(lastCreatedId)}
-                    className="flex items-center gap-1 rounded-md bg-emerald-400 px-2.5 py-1 font-semibold text-slate-950 hover:bg-emerald-300"
+                    className="flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 font-semibold text-white hover:bg-emerald-500"
                   >
-                    Abrir no Mapa e Aprovar <ArrowRight className="h-3.5 w-3.5" />
+                    {t.overview.inspectInMap} <ArrowRight className="h-3.5 w-3.5" />
                   </button>
                 )}
               </div>
@@ -335,46 +504,51 @@ export function ProjectOverview({
               setDecStatement("");
               setDecRationale("");
             }}
-            className="space-y-3 rounded-xl border border-borderSubtle bg-panel p-5"
+            className="space-y-3 rounded-xl border border-borderSubtle bg-panel p-5 shadow-card"
           >
             <div>
-              <h3 className="text-sm font-semibold text-slate-100">
-                Registrar uma decisão já tomada
+              <h3 className="font-display text-sm font-semibold text-ink-primary">
+                {t.overview.decisionTitle}
               </h3>
-              <p className="mt-0.5 text-xs text-slate-400">
-                Guarde combinados importantes para a IA nunca desfazer o que você já decidiu.
+              <p className="mt-0.5 text-xs text-ink-muted">
+                {locale === "en"
+                  ? "Record key choices so AI never undoes settled decisions."
+                  : "Guarde combinados importantes para a IA nunca desfazer o que você já decidiu."}
               </p>
             </div>
             <input
               value={decStatement}
               onChange={(e) => setDecStatement(e.target.value)}
-              placeholder="O que foi decidido? (ex.: Manter o visual escuro)"
-              className="w-full rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+              placeholder={t.overview.decisionStatementPlaceholder}
+              className="w-full rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
             />
             <textarea
               value={decRationale}
               onChange={(e) => setDecRationale(e.target.value)}
               rows={3}
-              placeholder="Por que tomamos essa decisão?"
-              className="w-full rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
+              placeholder={t.overview.decisionRationalePlaceholder}
+              className="w-full rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
             />
             <button
               type="submit"
-              className="rounded-lg bg-violet-500 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-400"
+              className="rounded-lg bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500"
             >
-              Guardar Decisão
+              {t.overview.saveDecisionBtn}
             </button>
           </form>
         </div>
       )}
 
       {/* Skills */}
-      <div className="rounded-xl border border-borderSubtle bg-panel p-5">
-        <h2 className="mb-1 flex items-center gap-2 text-sm font-semibold text-slate-100">
-          <ShieldCheck className="h-4 w-4 text-cyan-400" /> Manuais prontos para a IA (Skills)
+      <div className="rounded-xl border border-borderSubtle bg-panel p-5 shadow-card">
+        <h2 className="mb-1 flex items-center gap-2 font-display text-sm font-semibold text-ink-primary">
+          <ShieldCheck className="h-4 w-4 text-brand-600 dark:text-brand-400" />{" "}
+          {t.overview.skillsTitle}
         </h2>
-        <p className="mb-3 text-xs text-slate-400">
-          Ative apenas os manuais úteis para este projeto. O Cockpit só envia quando fizer sentido para a etapa.
+        <p className="mb-3 text-xs text-ink-muted">
+          {locale === "en"
+            ? "Enable only skills relevant to this project. Cockpit compiles them selectively per stage."
+            : "Ative apenas os manuais úteis para este projeto. O Cockpit só envia quando fizer sentido para a etapa."}
         </p>
         <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
           {skills.map((skl) => (
@@ -383,18 +557,19 @@ export function ProjectOverview({
               className="flex items-center justify-between rounded-lg border border-borderSubtle bg-canvas p-3"
             >
               <div className="pr-3">
-                <p className="font-mono text-xs font-semibold text-slate-100">{skl.name}</p>
-                <p className="mt-0.5 text-[11px] text-slate-400">{skl.description}</p>
+                <p className="font-mono text-xs font-semibold text-ink-primary">{skl.name}</p>
+                <p className="mt-0.5 text-[11px] text-ink-muted">{skl.description}</p>
               </div>
               <button
+                type="button"
                 onClick={() => onToggleSkill(skl.id, !skl.enabled)}
                 className={`shrink-0 rounded-md px-3 py-1 text-xs font-medium transition ${
                   skl.enabled
-                    ? "bg-cyan-500 text-slate-950"
-                    : "border border-borderSubtle bg-panel text-slate-300 hover:bg-panelHover"
+                    ? "bg-brand-600 text-white"
+                    : "border border-borderSubtle bg-panel text-ink-secondary hover:bg-panelHover"
                 }`}
               >
-                {skl.enabled ? "Ativado" : "Desligado"}
+                {skl.enabled ? t.overview.skillEnabled : t.overview.skillDisabled}
               </button>
             </div>
           ))}
@@ -402,8 +577,8 @@ export function ProjectOverview({
       </div>
 
       {graph && graph.warnings.length > 0 && (
-        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-200">
-          <p className="mb-1 font-semibold">Pontos que pedem sua atenção</p>
+        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-xs text-amber-800 dark:text-amber-200">
+          <p className="mb-1 font-semibold">{t.decisionRoom.warningsTitle}</p>
           {graph.warnings.map((w, i) => (
             <p key={i}>• {w}</p>
           ))}

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from cockpit import __version__
 from cockpit.domain.enums import (
     ContextItemType,
+    ContextSufficiency,
     LifecycleState,
     OutcomeResult,
     RouteType,
@@ -109,9 +110,15 @@ class OutcomeCreateRequest(BaseModel):
     prep_time_minutes: float | None = Field(default=None, ge=0)
     task_label: str = ""
     alternative_route_note: str = ""
+    context_sufficiency: ContextSufficiency = ContextSufficiency.NOT_ASSESSED
+    missing_context_categories: list[str] = Field(default_factory=list)
     missing_context: str = ""
     unnecessary_context: str = ""
     rework_notes: str = ""
+
+
+class DecisionRevokeRequest(BaseModel):
+    rationale: str = Field(min_length=1)
 
 
 def create_app(db_path: str | Path | None = None) -> FastAPI:
@@ -518,6 +525,15 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     def list_outcomes(package_id: str) -> list[dict[str, Any]]:
         return [o.model_dump() for o in repo.list_outcomes(package_id)]
 
+    @app.patch("/api/decisions/{decision_id}/revoke")
+    def revoke_decision(decision_id: str, body: DecisionRevokeRequest) -> dict[str, Any]:
+        res = gov.revoke_decision(decision_id, body.rationale)
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        if res.status.value == "invalid_input":
+            raise HTTPException(status_code=422, detail=res.message)
+        return res.model_dump()
+
     @app.post("/api/packages/{package_id}/outcomes")
     def create_outcome(package_id: str, body: OutcomeCreateRequest) -> dict[str, Any]:
         res = gov.record_outcome(
@@ -531,6 +547,8 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 prep_time_minutes=body.prep_time_minutes,
                 task_label=body.task_label,
                 alternative_route_note=body.alternative_route_note,
+                context_sufficiency=body.context_sufficiency,
+                missing_context_categories=body.missing_context_categories,
                 missing_context=body.missing_context,
                 unnecessary_context=body.unnecessary_context,
                 rework_notes=body.rework_notes,

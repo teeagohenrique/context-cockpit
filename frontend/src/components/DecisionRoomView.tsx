@@ -1,7 +1,8 @@
 import { useMemo, useState } from "react";
-import { Check, X, ShieldAlert, CheckCircle2 } from "lucide-react";
+import { Check, X, ShieldAlert, CheckCircle2, ShieldCheck, ArrowRight } from "lucide-react";
 import type { CompiledRouteResult } from "../types";
 import { humanReason, humanStatus } from "../utils/labels";
+import { useI18n } from "../contexts/I18nContext";
 
 interface Props {
   focus: CompiledRouteResult | null;
@@ -16,6 +17,7 @@ interface Props {
     expectedCompilationFingerprint: string,
     idempotencyKey: string
   ) => Promise<boolean>;
+  onGoToMap?: () => void;
 }
 
 export function DecisionRoomView({
@@ -26,13 +28,78 @@ export function DecisionRoomView({
   onBudgetChange,
   onToggleOverride,
   onApprove,
+  onGoToMap,
 }: Props) {
+  const { t } = useI18n();
   const [selectedRoute, setSelectedRoute] = useState<"focus" | "coverage">("focus");
   const [rationale, setRationale] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const activeRouteData = selectedRoute === "focus" ? focus : coverage;
   const canApproveActive = Boolean(activeRouteData?.can_approve);
+
+  // Context Preflight: deriva 100% de activeRouteData (blockers, orçamento, can_approve) sem duplicar regras
+  const preflightChecks = useMemo(() => {
+    if (!activeRouteData) return [];
+    const blockers = activeRouteData.blockers ?? [];
+    const findBlocker = (codes: string[]) => blockers.find((b) => codes.includes(b.code));
+
+    const bMandatory = findBlocker(["mandatory_not_approved", "mandatory_revoked"]);
+    const bDeps = findBlocker(["required_dependency_missing"]);
+    const bConflicts = findBlocker(["conflict_unresolved"]);
+    const bSources = findBlocker(["mandatory_review_required"]);
+    const bSecrets = findBlocker(["secret_detected"]);
+    const bBudget = findBlocker(["over_budget"]);
+    const budgetOk =
+      !bBudget &&
+      activeRouteData.available_tokens >= 0 &&
+      activeRouteData.estimated_tokens <= activeRouteData.budget_limit;
+
+    return [
+      {
+        key: "mandatory",
+        label: t.preflight.checks.mandatory.label,
+        ok: !bMandatory,
+        detail: bMandatory ? bMandatory.message : t.preflight.checks.mandatory.ok,
+      },
+      {
+        key: "dependencies",
+        label: t.preflight.checks.dependencies.label,
+        ok: !bDeps,
+        detail: bDeps ? bDeps.message : t.preflight.checks.dependencies.ok,
+      },
+      {
+        key: "conflicts",
+        label: t.preflight.checks.conflicts.label,
+        ok: !bConflicts,
+        detail: bConflicts ? bConflicts.message : t.preflight.checks.conflicts.ok,
+      },
+      {
+        key: "sources",
+        label: t.preflight.checks.sources.label,
+        ok: !bSources,
+        detail: bSources ? bSources.message : t.preflight.checks.sources.ok,
+      },
+      {
+        key: "secrets",
+        label: t.preflight.checks.secrets.label,
+        ok: !bSecrets,
+        detail: bSecrets ? bSecrets.message : t.preflight.checks.secrets.ok,
+      },
+      {
+        key: "budget",
+        label: t.preflight.checks.budget.label,
+        ok: budgetOk,
+        detail: bBudget
+          ? bBudget.message
+          : budgetOk
+          ? t.preflight.checks.budget.ok
+          : `${activeRouteData.estimated_tokens} / ${activeRouteData.budget_limit} tok`,
+      },
+    ];
+  }, [activeRouteData, t]);
+
+  const preflightPassed = preflightChecks.filter((c) => c.ok).length;
 
   // UUID único por intenção de aprovação (mantido em retries da mesma intenção; renovado ao mudar rota/fingerprint/justificativa)
   const idempotencyKey = useMemo(() => {
@@ -68,6 +135,7 @@ export function DecisionRoomView({
     if (!data) return null;
     const isSelected = selectedRoute === key;
     const pct = Math.min(100, Math.round((data.estimated_tokens / data.budget_limit) * 100));
+    const overBudget = data.available_tokens < 0;
 
     return (
       <div
@@ -103,24 +171,28 @@ export function DecisionRoomView({
             <span>
               Pacote estimado: <strong>{data.estimated_tokens}</strong> / {data.budget_limit} tok
             </span>
-            <span>
+            <span className="text-sm font-medium text-slate-500">
               Base fixa+obrigatória: {data.fixed_tokens + data.required_tokens} tok
             </span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-canvas">
             <div
               className={`h-full transition-all ${
-                data.available_tokens < 0 ? "bg-rose-500" : "bg-cyan-400"
+                overBudget ? "bg-rose-500" : "bg-cyan-400"
               }`}
               style={{ width: `${pct}%` }}
             />
+          </div>
+          <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">
+            <span>Estimado: {data.estimated_tokens} tok</span>
+            <span>{humanStatus(data.status)}</span>
           </div>
         </div>
 
         {data.blocking_reasons.length > 0 && (
           <div className="mb-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-xs text-rose-200">
             <div className="mb-1 flex items-center gap-1.5 font-semibold">
-              <ShieldAlert className="h-4 w-4" /> Bloqueios ativos
+              <ShieldAlert className="h-4 w-4" /> {t.decisionRoom.warningsTitle}
             </div>
             {data.blocking_reasons.map((b, i) => (
               <p key={i}>• {b}</p>
@@ -200,12 +272,12 @@ export function DecisionRoomView({
   };
 
   return (
-    <div className="mx-auto max-w-7xl space-y-5 p-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-borderSubtle bg-panel p-4">
+    <div className="mx-auto max-w-7xl space-y-6 p-6">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-borderSubtle bg-panel p-4 shadow-card">
         <div>
           <h2 className="text-lg font-semibold text-slate-100">Sala de Decisão — Foco vs Cobertura</h2>
           <p className="text-xs text-slate-400">
-            Compare as duas rotas sob o mesmo teto. Ajuste o simulador de orçamento ou aplique overrides em itens opcionais.
+            {t.decisionRoom.subtitle}
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -224,33 +296,113 @@ export function DecisionRoomView({
       </div>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        {renderRouteCard("Rota de Foco (Profundidade Direta)", focus, "focus")}
-        {renderRouteCard("Rota de Cobertura (Amplitude Adjacente)", coverage, "coverage")}
+        {renderRouteCard(t.decisionRoom.focusTitle, focus, "focus")}
+        {renderRouteCard(t.decisionRoom.coverageTitle, coverage, "coverage")}
       </div>
 
-      <div className="rounded-xl border border-borderSubtle bg-panel p-4">
-        <h3 className="mb-2 text-sm font-semibold text-slate-100">
-          Aprovação Humana e Mini-ADR (Rota selecionada:{" "}
-          <span className="text-cyan-400">{selectedRoute === "focus" ? "Foco" : "Cobertura"}</span>)
-        </h3>
-        <div className="flex flex-col gap-3 sm:flex-row">
+      {/* Context Preflight — inspeção determinística consumindo blockers/can_approve do compilador */}
+      {activeRouteData && (
+        <div className="rounded-xl border border-borderSubtle bg-panel p-4 shadow-card">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck
+                className={`h-4 w-4 ${
+                  canApproveActive
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-rose-600 dark:text-rose-400"
+                }`}
+              />
+              <div>
+                <h3 className="font-display text-sm font-semibold text-ink-primary">
+                  {t.preflight.title} —{" "}
+                  <span className="font-mono tabular-nums">{preflightPassed}/6</span>{" "}
+                  <span className="font-sans text-xs font-normal text-ink-muted">
+                    ({t.preflight.passedOf})
+                  </span>
+                </h3>
+                <p className="text-[11px] text-ink-muted">{t.preflight.subtitle}</p>
+              </div>
+            </div>
+            <span
+              className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                canApproveActive
+                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+              }`}
+            >
+              {canApproveActive ? t.preflight.readyBadge : t.preflight.blockedBadge}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {preflightChecks.map((chk) => (
+              <div
+                key={chk.key}
+                className={`rounded-lg border p-2.5 text-xs ${
+                  chk.ok
+                    ? "border-borderSubtle bg-canvas"
+                    : "border-rose-500/40 bg-rose-500/5"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-ink-primary">{chk.label}</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                      chk.ok
+                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                        : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                    }`}
+                  >
+                    {chk.ok ? "OK" : "FAIL"}
+                  </span>
+                </div>
+                <p className="mt-1 text-[11px] text-ink-muted">{chk.detail}</p>
+                {!chk.ok && onGoToMap && (
+                  <button
+                    type="button"
+                    onClick={onGoToMap}
+                    className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-brand-600 hover:underline dark:text-brand-400"
+                  >
+                    {t.preflight.fixInMap} <ArrowRight className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="rounded-xl border border-borderSubtle bg-panel p-4 shadow-card">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-display text-sm font-semibold text-ink-primary">
+              {t.decisionRoom.recordTitle}{" "}
+              <span className="font-sans text-xs font-medium text-brand-600 dark:text-accent-cyan">
+                ({t.decisionRoom.selectedRouteLabel}:{" "}
+                {selectedRoute === "focus" ? t.graph.focus : t.graph.coverage})
+              </span>
+            </h3>
+            <p className="mt-0.5 text-xs text-ink-muted">{t.decisionRoom.recordHelper}</p>
+          </div>
+        </div>
+        <div className="mt-3 flex flex-col gap-3 sm:flex-row">
           <input
             value={rationale}
             onChange={(e) => setRationale(e.target.value)}
-            placeholder="Justificativa curta da escolha (ex.: Cobertura inclui decisão mobile v1 mantendo o mesmo teto)..."
-            className="flex-1 rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
+            placeholder={t.decisionRoom.rationalePlaceholder}
+            className="flex-1 rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-sm text-ink-primary placeholder-ink-muted focus:border-brand-500 focus:outline-none"
           />
           <button
             disabled={!rationale.trim() || !canApproveActive || submitting}
             onClick={handleApprove}
-            className="flex items-center justify-center gap-2 rounded-lg bg-cyan-500 px-5 py-2 text-sm font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:opacity-40"
+            className="flex items-center justify-center gap-2 rounded-lg bg-brand-600 px-5 py-2 text-sm font-semibold text-white transition hover:bg-brand-500 disabled:opacity-40"
           >
             <CheckCircle2 className="h-4 w-4" />
             {!canApproveActive
-              ? "Aprovação bloqueada"
+              ? t.decisionRoom.approvalBlocked
               : submitting
-              ? "Congelando..."
-              : "Aprovar e Congelar Snapshot"}
+              ? t.decisionRoom.freezingBtn
+              : t.decisionRoom.approveBtn}
           </button>
         </div>
       </div>

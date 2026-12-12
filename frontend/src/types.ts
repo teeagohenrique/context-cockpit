@@ -131,6 +131,8 @@ export interface PackageDiff {
   level_changed: Array<{ entity_id: string; from_level: string; to_level: string }>;
 }
 
+export type ContextSufficiency = "sufficient" | "insufficient" | "not_assessed";
+
 export interface OutcomeRecord {
   id: string;
   package_id: string;
@@ -142,6 +144,8 @@ export interface OutcomeRecord {
   prep_time_minutes?: number | null;
   task_label?: string;
   alternative_route_note?: string;
+  context_sufficiency?: ContextSufficiency;
+  missing_context_categories?: string[];
   missing_context: string;
   unnecessary_context: string;
   rework_notes: string;
@@ -175,10 +179,17 @@ export interface ProjectMetrics {
     partial_count: number;
     missing_context_reports: number;
     unnecessary_context_reports: number;
+    sufficient_count?: number;
+    insufficient_count?: number;
+    not_assessed_count?: number;
+    assessed_count?: number;
+    sufficiency_rate_pct?: number | null;
   };
   governance: {
     total_context_items: number;
     review_required_items: number;
+    pending_items?: number;
+    conflicts_count?: number;
     total_decisions: number;
     total_evidence: number;
   };

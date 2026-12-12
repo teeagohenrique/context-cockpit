@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { Copy, Check, FileJson, FileText } from "lucide-react";
+import { Copy, Check, FileJson, FileText, Download } from "lucide-react";
 import type { PackageDiff, PackageRecord } from "../types";
+import { useI18n } from "../contexts/I18nContext";
 
 interface Props {
   packages: PackageRecord[];
@@ -10,14 +11,15 @@ interface Props {
 }
 
 export function PackageExportView({ packages, activePackage, diff, onSelectPackage }: Props) {
+  const { t } = useI18n();
   const [format, setFormat] = useState<"markdown" | "json">("markdown");
   const [copied, setCopied] = useState(false);
+  const [hashCopied, setHashCopied] = useState(false);
 
   if (packages.length === 0) {
     return (
-      <div className="mx-auto max-w-4xl p-8 text-center text-sm text-slate-400">
-        Nenhum pacote aprovado ainda para esta etapa. Vá até a <strong>Sala de Decisão</strong> para
-        aprovar e congelar o primeiro snapshot.
+      <div className="mx-auto max-w-4xl p-8 text-center text-sm text-ink-muted">
+        {t.packageExport.emptyState}
       </div>
     );
   }
@@ -32,85 +34,158 @@ export function PackageExportView({ packages, activePackage, diff, onSelectPacka
     setTimeout(() => setCopied(false), 1800);
   };
 
+  // Download direto do snapshot congelado e imutável (nunca recompila)
+  const handleDownload = (ext: "md" | "json") => {
+    const raw =
+      ext === "md" ? pkg.markdown_render : JSON.stringify(pkg.snapshot, null, 2);
+    const mime = ext === "md" ? "text/markdown;charset=utf-8" : "application/json;charset=utf-8";
+    const blob = new Blob([raw], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `cockpit-v${pkg.version}-${pkg.id}.${ext}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleCopyHash = async () => {
+    await navigator.clipboard.writeText(pkg.content_hash);
+    setHashCopied(true);
+    setTimeout(() => setHashCopied(false), 1800);
+  };
+
   return (
-    <div className="mx-auto max-w-6xl space-y-5 p-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-borderSubtle bg-panel p-4">
+    <div className="mx-auto max-w-6xl space-y-6 p-6">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-borderSubtle bg-panel p-4 shadow-card">
         <div>
           <h2 className="text-lg font-semibold text-slate-100">
-            Texto Pronto para a IA — Versão {pkg.version} ({pkg.route === "focus" ? "Foco" : "Cobertura"})
+            {t.packageExport.versionPrefix} {pkg.version} (
+            {pkg.route === "focus" ? t.graph.focus : t.graph.coverage})
           </h2>
-          <p className="mt-1 text-xs text-slate-300">
-            Clique em <strong>Copiar texto pronto</strong> e cole no início da conversa no ChatGPT,
-            Claude, Cursor ou Gemini.
-          </p>
-          <p className="mt-1 text-xs text-slate-400">
-            Motivo da escolha: <span className="text-slate-200">{pkg.approval_rationale}</span>
+          <p className="mt-0.5 text-xs text-ink-muted">
+            {t.packageExport.rationaleLabel}:{" "}
+            <span className="text-ink-primary">{pkg.approval_rationale}</span>
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <select
             value={pkg.id}
             onChange={(e) => {
               const found = packages.find((p) => p.id === e.target.value);
               if (found) onSelectPackage(found);
             }}
-            className="rounded-lg border border-borderSubtle bg-canvas px-3 py-1.5 text-xs text-slate-200"
+            className="rounded-lg border border-borderSubtle bg-canvas px-3 py-1.5 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
           >
             {packages.map((p) => (
               <option key={p.id} value={p.id}>
-                v{p.version} — {p.route} ({p.estimated_tokens} tok)
+                v{p.version} — {p.route === "focus" ? t.graph.focus : t.graph.coverage} (
+                {p.estimated_tokens} tok)
               </option>
             ))}
           </select>
           <button
+            type="button"
             onClick={() => setFormat("markdown")}
-            className={`flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium ${
-              format === "markdown" ? "bg-cyan-500 text-slate-950" : "bg-canvas text-slate-300"
+            className={`flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              format === "markdown"
+                ? "border-brand-500 bg-brand-600 text-white"
+                : "border-borderSubtle bg-canvas text-ink-secondary hover:text-ink-primary"
             }`}
           >
             <FileText className="h-3.5 w-3.5" /> Markdown
           </button>
           <button
+            type="button"
             onClick={() => setFormat("json")}
-            className={`flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-medium ${
-              format === "json" ? "bg-cyan-500 text-slate-950" : "bg-canvas text-slate-300"
+            className={`flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              format === "json"
+                ? "border-brand-500 bg-brand-600 text-white"
+                : "border-borderSubtle bg-canvas text-ink-secondary hover:text-ink-primary"
             }`}
           >
             <FileJson className="h-3.5 w-3.5" /> JSON
           </button>
           <button
+            type="button"
             onClick={handleCopy}
-            className="flex items-center gap-1.5 rounded-lg bg-cyan-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+            className="flex items-center gap-1.5 rounded-lg bg-brand-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-brand-500"
           >
             {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-            {copied ? "Copiado!" : "Copiar texto pronto"}
+            {copied ? t.packageExport.copied : t.packageExport.copyMarkdown}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleDownload("md")}
+            className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-3 py-1.5 text-xs font-medium text-ink-primary transition hover:border-brand-500"
+          >
+            <Download className="h-3.5 w-3.5" /> {t.packageExport.downloadMd}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleDownload("json")}
+            className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-3 py-1.5 text-xs font-medium text-ink-primary transition hover:border-brand-500"
+          >
+            <Download className="h-3.5 w-3.5" /> {t.packageExport.downloadJson}
           </button>
         </div>
       </div>
 
       {diff && (
-        <div className="rounded-xl border border-borderSubtle bg-panel p-4 text-xs">
-          <p className="mb-2 font-semibold text-slate-200">
-            Diff em relação ao pacote anterior
-          </p>
-          <div className="grid grid-cols-3 gap-3">
+        <div className="rounded-xl border border-borderSubtle bg-panel p-4 text-xs shadow-card">
+          <p className="mb-2 font-semibold text-ink-primary">{t.packageExport.diffTitle}</p>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             <div>
-              <span className="text-emerald-400">Adicionados ({diff.added.length}):</span>{" "}
-              {diff.added.join(", ") || "nenhum"}
+              <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                {t.packageExport.diffAdded} ({diff.added.length}):
+              </span>{" "}
+              <span className="text-ink-secondary">{diff.added.join(", ") || "—"}</span>
             </div>
             <div>
-              <span className="text-rose-400">Removidos ({diff.removed.length}):</span>{" "}
-              {diff.removed.join(", ") || "nenhum"}
+              <span className="font-medium text-rose-600 dark:text-rose-400">
+                {t.packageExport.diffRemoved} ({diff.removed.length}):
+              </span>{" "}
+              <span className="text-ink-secondary">{diff.removed.join(", ") || "—"}</span>
             </div>
             <div>
-              <span className="text-amber-400">Nível alterado ({diff.level_changed.length}):</span>{" "}
-              {diff.level_changed.map((x) => `${x.entity_id} (${x.from_level}->${x.to_level})`).join(", ") || "nenhum"}
+              <span className="font-medium text-amber-600 dark:text-amber-400">
+                {t.packageExport.diffChanged} ({diff.level_changed.length}):
+              </span>{" "}
+              <span className="text-ink-secondary">
+                {diff.level_changed
+                  .map((x) => `${x.entity_id} (${x.from_level}->${x.to_level})`)
+                  .join(", ") || "—"}
+              </span>
             </div>
           </div>
         </div>
       )}
 
-      <pre className="max-h-[65vh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-borderSubtle bg-panel p-5 font-mono text-xs leading-relaxed text-slate-200">
+      <div className="rounded-xl border border-borderSubtle bg-panel p-4 shadow-card">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-100">
+              {t.packageExport.versionPrefix} {pkg.version} ({pkg.route})
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-muted">
+              {t.packageExport.contentHashLabel}:
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span className="font-mono text-xs text-cyan-300 dark:text-accent-cyan">
+              {pkg.content_hash}
+            </span>
+            <button
+              type="button"
+              onClick={handleCopyHash}
+              className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1 text-xs text-ink-primary focus:border-brand-500 focus:outline-none hover:border-brand-500"
+            >
+              {hashCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <pre className="max-h-[65vh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-borderSubtle bg-panel p-5 font-mono text-xs leading-relaxed text-ink-primary shadow-card">
         {content}
       </pre>
     </div>
