@@ -201,6 +201,37 @@ O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparaç
 | **unnecessary_context** | Nenhum |
 | **rework_notes** | Sem retrabalho; pacote Rota de Foco (437 tokens estimados) foi suficiente na primeira tentativa. |
 
+### Tarefa Real #2 — Implementar taxa de suficiência contextual (`context_sufficiency`), Migration `v4` e revogação segura de decisões
+
+| Campo | Valor |
+| :--- | :--- |
+| **Data** | 12 de dezembro de 2026 |
+| **Projeto** | `context-cockpit` |
+| **Etapa** | Implementar taxa de suficiência contextual observada no painel Resultado (`stg_79053394b061`) |
+| **Versão do compilador** | `0.2.0` |
+| **Rota escolhida** | `focus` (`estimated_tokens = 278` sob `budget_limit = 1200`) |
+| **content_hash** | `sha256:87f6125ade1046d6bfb53f1c64982ddefaca6958af59b8dbc3b2c4f09828fc54` |
+| **Tempo de preparação** | Não cronometrado (sessão exploratória de familiarização com a UI) |
+| **Harness** | `antigravity-ide` |
+| **Resultado** | `success` (commit `b63f1c7`) |
+| **Suficiência contextual** | `sufficient` (escopo + objetivo + ADR-002 foram suficientes para implementar Migration `v4`, métricas e UI em cascata) |
+| **Contexto ausente** | Nenhum |
+| **Retrabalho** | Pequena rodada de consolidação de tipos no frontend após edições paralelas; zero regressão no backend (54 passed, 91,68% cobertura; 15 Vitest passed). |
+
+---
+
+## 10. Perguntas de Análise Pós-Coleta (Obrigatório antes do Marco 4)
+
+Após completar as 10–15 tarefas reais, responder objetivamente com base nos dados coletados antes de abrir qualquer funcionalidade do Marco 4:
+
+1. O Cockpit reduziu o tempo de preparação do contexto?
+2. As rotas propostas pelo compilador foram úteis?
+3. O orçamento de tokens ajudou a tomar decisões?
+4. As pessoas entenderam por que determinados fatos e decisões foram selecionados?
+5. O sistema deixou passar informações importantes?
+6. A aprovação humana realmente acrescentou controle?
+7. O pacote gerado foi suficiente para orientar o trabalho da IA?
+
 ---
 
 **Fonte:** `docs/PRODUCT_SPEC.md` seções 17 (Métricas de validação) e 18 (Marco 3 — Primeira utilização real).

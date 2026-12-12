@@ -233,17 +233,25 @@ export default function App() {
             <button
               type="button"
               onClick={toggleTheme}
-              aria-label={theme === "dark" ? "Ativar modo claro" : "Ativar modo escuro"}
+              aria-label={theme === "dark" ? t.nav.enableLightAria : t.nav.enableDarkAria}
               className="rounded-lg border border-borderSubtle bg-canvas p-1.5 text-ink-secondary hover:border-brand-500 hover:text-brand-600 dark:hover:text-brand-400"
             >
               {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
             <button
               type="button"
+              onClick={() => setLocale(locale === "pt-BR" ? "en" : "pt-BR")}
+              aria-label={t.common.language}
+              className="rounded-lg border border-borderSubtle bg-canvas px-2 py-1.5 font-mono text-[11px] font-medium text-ink-secondary hover:border-brand-500 hover:text-ink-primary"
+            >
+              {locale === "pt-BR" ? "EN" : "PT-BR"}
+            </button>
+            <button
+              type="button"
               onClick={() => setGuideOpen(true)}
               className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-brand-600 hover:border-brand-500 dark:text-brand-400"
             >
-              <HelpCircle className="h-3.5 w-3.5" /> Guia
+              <HelpCircle className="h-3.5 w-3.5" /> {t.common.guide}
             </button>
           </div>
         </div>
@@ -334,9 +342,11 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2.5">
             {projects.length > 0 && (
               <div className="flex items-center gap-1.5">
-                <span className="hidden text-[11px] font-medium text-ink-muted sm:inline">Projeto</span>
+                <span className="hidden text-[11px] font-medium text-ink-muted sm:inline">
+                  {t.common.project}
+                </span>
                 <select
-                  aria-label="Projeto Ativo"
+                  aria-label={t.nav.activeProjectAria}
                   value={project?.id ?? ""}
                   onChange={(e) => void selectProjectById(e.target.value)}
                   className="max-w-[180px] rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink-primary focus:border-brand-500 focus:outline-none"
@@ -351,9 +361,11 @@ export default function App() {
             )}
             {stages.length > 0 && (
               <div className="flex items-center gap-1.5">
-                <span className="hidden text-[11px] font-medium text-ink-muted sm:inline">Etapa</span>
+                <span className="hidden text-[11px] font-medium text-ink-muted sm:inline">
+                  {t.common.stage}
+                </span>
                 <select
-                  aria-label="Etapa Ativa"
+                  aria-label={t.nav.activeStageAria}
                   value={stage?.id ?? ""}
                   onChange={(e) => {
                     const stg = stages.find((s) => s.id === e.target.value) ?? null;
@@ -377,10 +389,10 @@ export default function App() {
             {graph && (
               <>
                 <span className="rounded-md border border-borderSubtle bg-canvas px-2 py-1 text-brand-600 dark:text-accent-cyan">
-                  {graph.stats.nodes} itens
+                  {graph.stats.nodes} {t.common.items}
                 </span>
                 <span className="rounded-md border border-borderSubtle bg-canvas px-2 py-1 text-ink-secondary">
-                  {graph.stats.edges} ligações
+                  {graph.stats.edges} {t.common.links}
                 </span>
               </>
             )}

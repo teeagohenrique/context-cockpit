@@ -167,7 +167,6 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
                     <span className="font-display text-2xl font-bold text-brand-600 dark:text-accent-cyan">
                       {formatNumber(sufficiencyPct)}%
                     </span>
-                    <span className="font-semibold text-ink-primary">%</span>
                   </div>
                   <p className="mt-1 text-[11px] text-ink-muted">
                     {sufficientCount} {t.outcomes.sufficiencySufficient} / {assessed}{" "}
