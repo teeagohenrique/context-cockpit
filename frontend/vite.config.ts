@@ -4,6 +4,24 @@ import react from "@vitejs/plugin-react";
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "cytoscape",
+              test: /node_modules[\\/]cytoscape/,
+            },
+            {
+              name: "react-vendor",
+              test: /node_modules[\\/](react|react-dom|lucide-react)/,
+            },
+          ],
+        },
+      },
+    },
+  },
   test: {
     environment: "jsdom",
     globals: true,

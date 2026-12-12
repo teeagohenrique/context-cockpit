@@ -123,7 +123,7 @@ Conforme Seção 17 do `PRODUCT_SPEC.md`.
 - [ ] Cada tarefa tem um `Outcome` registrado (separando `estimated_tokens` de `actual_tokens`).
 - [ ] Todas as 5 telas do MVP foram utilizadas (Visão, Mapa Vivo, Sala de Decisão, Pacote Aprovado, Resultado).
 - [ ] Pelo menos um pacote foi aprovado via Sala de Decisão com mini-ADR (justificativa preenchida).
-- [ ] Pelo menos um diff foi gerado entre duas versões de pacote na mesma etapa.
+- [x] Pelo menos um diff foi gerado entre duas versões de pacote na mesma etapa.
 - [ ] Este relatório de avaliação está preenchido com dados reais.
 - [ ] Comparação com baseline habitual foi documentada (se o Cockpit reduziu, manteve ou aumentou o esforço).
 
@@ -217,6 +217,29 @@ O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparaç
 | **Suficiência contextual** | `sufficient` (escopo + objetivo + ADR-002 foram suficientes para implementar Migration `v4`, métricas e UI em cascata) |
 | **Contexto ausente** | Nenhum |
 | **Retrabalho** | Pequena rodada de consolidação de tipos no frontend após edições paralelas; zero regressão no backend (54 passed, 91,68% cobertura; 15 Vitest passed). |
+
+### Tarefa Real #3 — Code-splitting do Cytoscape.js no Vite 8 (Rota de Cobertura + Diff v1 → v2)
+
+| Campo | Valor |
+| :--- | :--- |
+| **Data** | 12 de dezembro de 2026 |
+| **Projeto** | `context-cockpit` |
+| **Etapa** | Code-splitting do Cytoscape.js no Vite para eliminar chunk > 500 kB (`stg_8b0877b56439`) |
+| **Versão do compilador** | `0.2.0` |
+| **Pacotes aprovados** | v1 `pkg_7da67fc6e8b2` (`367` tok) → v2 `pkg_09370fbfb3ed` (`500` tok) |
+| **Diff v1 → v2** | `added: ['ctx_2168751e7b17', 'dec_78ea6215368e']`, `removed: []`, `changed_hash: []`, `level_changed: []` |
+| **Rota escolhida** | `coverage` (`estimated_tokens = 500` sob `budget_limit = 1200`) |
+| **content_hash (v2)** | `sha256:c00216192dd664170607b7f7da917662060bd5b80d438ac2481f5d2d79188f5f` |
+| **compilation_fingerprint (v2)** | `sha256:2b27a20714af09a93bccf15a7a716dea43ad391ecabc5d0a847dbac186be6906` |
+| **Tempo de preparação** | `2,0 min` |
+| **Outcome ID** | `out_6bce6c49f162` |
+| **Harness** | `antigravity-ide` |
+| **Resultado** | `success` |
+| **Testes executados** | `vitest run`: 16 passed (6 files); `tsc && vite build`: `2.36s` com 0 warnings (`index` 712,08 kB → 118,02 kB; `react-vendor` 151,85 kB; `cytoscape` 441,62 kB) |
+| **actual_tokens** | Não informado pelo harness (`null`, `not_reported_by_harness`) |
+| **Suficiência contextual** | `sufficient` (pacote v2 em Rota de Cobertura com fato da API Rolldown do Vite 8 foi suficiente na primeira tentativa) |
+| **Contexto ausente** | Nenhum |
+| **Retrabalho** | Sem retrabalho. |
 
 ---
 
