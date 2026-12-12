@@ -383,6 +383,30 @@ O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparaç
 | **Contexto desnecessário** | `frontend-design` e `verification-before-completion` entraram em `N1` sem match de tag. |
 | **Retrabalho** | Sem retrabalho; passou na primeira tentativa. |
 
+### Tarefa Real #10 — Testes de regressão da Migration SQLite (`v3 -> v4`)
+
+| Campo | Valor |
+| :--- | :--- |
+| **Data** | 12 de dezembro de 2026 |
+| **Projeto** | `context-cockpit` |
+| **Etapa** | Testes de regressão da Migration SQLite (`stg_9f3e22f73786`) |
+| **Versão do compilador** | `0.2.0` (intocado) |
+| **Pacote aprovado** | `pkg_292ba6601366` (v1) |
+| **Rota escolhida** | `focus` (`estimated_tokens = 1155` sob `budget_limit = 1200`) |
+| **Skills avaliadas** | `test-driven-development` (`N2`, `directly_relevant`), `frontend-design` e `verification-before-completion` (`N2`, `included_for_coverage`), `security-audit-checklist` (`excluded_budget`). |
+| **content_hash** | `sha256:c30363d98cf647845f802a397de7425bd1125067bc110ef089b6cc742ef10b89` |
+| **compilation_fingerprint** | `sha256:98119aa423ea162552ed51d848036daf07b93a6de7e6cee8b5963e222bb1b42e` |
+| **Tempo de preparação** | `1,5 min` |
+| **Outcome ID** | `out_5933917615af` |
+| **Harness** | `antigravity-ide` |
+| **Resultado** | `success` |
+| **Testes executados** | `pytest --cov=cockpit --cov-fail-under=80`: 68 passed (`93,62%` cobertura; `database.py` `98%`); `ruff check src tests`: `All checks passed!` |
+| **actual_tokens** | Não informado pelo harness (`null`, `not_reported_by_harness`) |
+| **Suficiência contextual** | `sufficient` |
+| **Contexto ausente** | Nenhum |
+| **Contexto desnecessário** | `frontend-design` e `verification-before-completion` entraram em `N2` por sobra de orçamento. |
+| **Retrabalho** | Sem retrabalho; passou na primeira tentativa. |
+
 ---
 
 ## 10. Perguntas de Análise Pós-Coleta (Obrigatório antes do Marco 4)
