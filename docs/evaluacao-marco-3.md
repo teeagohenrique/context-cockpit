@@ -126,7 +126,7 @@ Conforme Seção 17 do `PRODUCT_SPEC.md`.
 - [x] Pelo menos um pacote foi aprovado via Sala de Decisão com mini-ADR (justificativa preenchida).
 - [x] Pelo menos um diff foi gerado entre duas versões de pacote na mesma etapa (`pkg_7da67fc6e8b2` → `pkg_09370fbfb3ed` na Tarefa Real #3).
 - [x] Este relatório de avaliação está preenchido com dados reais.
-- [x] Comparação com baseline habitual foi documentada (incluindo limitações honestas de `actual_tokens`, `unnecessary_context` e `evidence`).
+- [ ] Comparação com baseline habitual foi documentada — **baseline não medido** (não houve medição quantitativa sem o Cockpit nesta rodada; limitações de `actual_tokens`, `unnecessary_context` e `evidence` registradas de forma transparente).
 
 ---
 

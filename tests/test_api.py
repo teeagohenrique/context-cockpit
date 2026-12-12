@@ -336,6 +336,52 @@ def test_api_blocks_secrets_on_project_stage_decision_and_outcome(tmp_path: Path
     assert out_resp.status_code == 422
     assert client.get(f"/api/packages/{pkg_id}/outcomes").json() == []
 
+    # 5. Campos secundários: author em decisão/item, justificativa de revogação, harness e measurement_source
+    dec_author_resp = client.post(
+        f"/api/projects/{project_id}/decisions",
+        json={"statement": "Regra limpa", "rationale": "Motivo limpo", "author": fake_secret},
+    )
+    assert dec_author_resp.status_code == 422
+
+    item_author_resp = client.post(
+        f"/api/projects/{project_id}/items",
+        json={
+            "stage_id": stage_id,
+            "item_type": "hard_fact",
+            "title": "Fato limpo",
+            "payload": {"ok": True},
+            "author": fake_secret,
+        },
+    ).json()
+    assert item_author_resp["status"] == "invalid_input"
+
+    valid_dec = client.post(
+        f"/api/projects/{project_id}/decisions",
+        json={"statement": "Decisão revogável", "rationale": "Motivo válido"},
+    ).json()
+    revoke_secret_resp = client.patch(
+        f"/api/decisions/{valid_dec['id']}/revoke",
+        json={"rationale": f"Revogado por vazamento de {fake_secret}"},
+    )
+    assert revoke_secret_resp.status_code == 422
+
+    harness_secret_resp = client.post(
+        f"/api/packages/{pkg_id}/outcomes",
+        json={"harness": fake_secret, "result": "success"},
+    )
+    assert harness_secret_resp.status_code == 422
+
+    source_secret_resp = client.post(
+        f"/api/packages/{pkg_id}/outcomes",
+        json={
+            "harness": "antigravity-ide",
+            "result": "success",
+            "measurement_source": fake_secret,
+        },
+    )
+    assert source_secret_resp.status_code == 422
+    assert client.get(f"/api/packages/{pkg_id}/outcomes").json() == []
+
 
 def test_api_decision_missing_project_and_cross_project_stage_validation(tmp_path: Path) -> None:
     app = create_app(tmp_path / "ownership.db")

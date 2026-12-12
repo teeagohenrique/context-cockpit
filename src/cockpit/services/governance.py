@@ -106,7 +106,12 @@ class GovernanceService:
                     message="A etapa informada deve existir e pertencer ao mesmo projeto da decisão.",
                 )
         findings = detect_secrets(
-            {"statement": decision.statement, "rationale": decision.rationale, "scope": decision.scope},
+            {
+                "statement": decision.statement,
+                "rationale": decision.rationale,
+                "scope": decision.scope,
+                "author": decision.author,
+            },
             "decision",
         )
         if findings:
@@ -129,7 +134,7 @@ class GovernanceService:
                     message="A etapa informada deve existir e pertencer ao mesmo projeto do item.",
                 )
         findings = detect_secrets(
-            {"title": item.title, "payload": item.payload},
+            {"title": item.title, "payload": item.payload, "author": item.author},
             f"context_item.{item.title}",
         )
         if findings:
@@ -446,6 +451,14 @@ class GovernanceService:
                 status=ServiceStatus.INVALID_INPUT,
                 message="Justificativa é obrigatória para revogar uma decisão.",
             )
+        findings = detect_secrets(clean_rationale, "decision.revocation_rationale")
+        if findings:
+            rules = [f"{f.rule_name} ({f.field_path})" for f in findings]
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Possível segredo detectado na justificativa de revogação. Remova credenciais antes de salvar.",
+                details={"findings": rules},
+            )
         existing = self.repo.get_decision(decision_id)
         if not existing:
             return ServiceResult(
@@ -469,6 +482,8 @@ class GovernanceService:
             )
         findings = detect_secrets(
             {
+                "harness": outcome.harness,
+                "measurement_source": outcome.measurement_source,
                 "tests_summary": outcome.tests_summary,
                 "task_label": outcome.task_label,
                 "alternative_route_note": outcome.alternative_route_note,
