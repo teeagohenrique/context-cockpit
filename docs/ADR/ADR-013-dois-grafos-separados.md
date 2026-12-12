@@ -26,8 +26,12 @@ Manter **dois grafos/inventários estritamente separados** no domínio e na pers
 | :--- | :--- | :--- |
 | **Origem** | Descoberto automaticamente (read-only) a partir do repositório local | Curado e aprovado explicitamente pelo humano |
 | **Conteúdo** | Manifestos (`pyproject.toml`, `package.json`), diretórios, módulos, dependências declaradas e evidências brutas (`content_hash`) | Objetivos, fatos rígidos, restrições, critérios de aceite, decisões (mini-ADRs), evidências vinculadas e relações semânticas |
-| **Tabelas / Persistência** | Estruturas próprias (ou efêmero/versionado separado) fora de `context_items` e `context_relations` | Tabelas já existentes (`context_items`, `decisions`, `evidence`, `context_relations`) |
-| **Ponte entre os dois** | Gera apenas **candidatos** com evidência e SHA-256 anexados | Promoção exige decisão humana explícita item a item (`captured` → `approved`) |
+| **Tabelas / Persistência** | Tabela própria do Inventário Estrutural (ex.: `discovered_candidates`, com estados `suggested` / `promoted` / `dismissed`), separada de `context_items` e `context_relations` | Tabelas já existentes (`context_items`, `decisions`, `evidence`, `context_relations`) |
+| **Ponte entre os dois** | Gera apenas candidatos `suggested` em tabela própria, com evidência e SHA-256 anexados | Só entra em `context_items` (como `approved`, `verification_state = unverified`, com `evidence` vinculada) no momento da promoção explícita pelo humano |
+
+### Regra de Ciclo de Vida de Candidatos Descartados (`dismissed`)
+- Um candidato marcado como **`dismissed`** pelo humano **não volta a ser sugerido** em re-varreduras futuras enquanto o `content_hash` (SHA-256) do arquivo de origem permanecer igual.
+- Ele só retorna como novo candidato `suggested` se o **`content_hash` da origem mudar**, evitando fadiga de rejeição repetida e aprovação por cansaço.
 
 ### Critério de Aceite Inegociável (Sem Funil Obrigatório)
 - **Regra:** *"Do projeto aberto ao pacote aprovado sem rodar diagnóstico."*

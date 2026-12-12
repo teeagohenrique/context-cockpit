@@ -24,16 +24,20 @@ O módulo `src/cockpit/ingestion/` (Project Intelligence / Bootstrap Determinís
 - **NÃO DEVE** executar código do projeto alvo, instalar dependências, invocar subcomandos silenciosamente ou modificar arquivos do repositório analisado.
 - **NÃO DEVE** competir com analisadores estáticos especializados (SonarQube, Semgrep, CodeQL, Ruff, ESLint, Trivy, OpenSSF Scorecard). Seu papel é ler manifestos declarativos (primeira fatia: `pyproject.toml` e `package.json`) e, em fases futuras, consumir relatórios padronizados já produzidos localmente (ex.: SARIF, `coverage.xml`, `lcov.info`).
 - **DEVE** passar todo candidato sugerido pelo filtro preventivo `detect_secrets` antes de qualquer persistência.
+- **Limites rígidos de sistema de arquivos:**
+  - Armazenar a **pasta raiz autorizada** do projeto e registrar os `locator`s de evidência como **caminhos relativos** a essa raiz (evitando dependência do diretório de trabalho `cwd` do servidor em verificações futuras).
+  - **Recusar symlinks/links** cujo destino resolvido escape da pasta raiz autorizada (proteção contra *path traversal*).
+  - **Ignorar explicitamente** arquivos `.env` e `.env.*`, além de diretórios de artefatos/ambiente (`.git/`, `node_modules/`, `.venv/`, `dist/`).
 
 ### 2.2. Mitigação de Viés de Automação (Design de Fatores Humanos)
 - **Proibição de botão "Aprovar tudo":** a interface de revisão de candidatos descobertos **NÃO DEVE** oferecer ação de aprovação em massa sem inspeção individual.
 - **Lotes pequenos priorizados pela etapa ativa:** remover "Aprovar tudo" não evita fadiga de cliques se 40 candidatos aparecerem de uma vez. A revisão **DEVE** apresentar poucos candidatos por vez (lote curto/paginado), priorizando primeiro os que se conectam ao escopo da etapa ativa.
-- **Evidência lado a lado com limite epistêmico explícito:** cada candidato sugerido pelo Bootstrap **DEVE** exibir, ao lado da proposta, o arquivo de origem (`locator`), o trecho/campo exato que o fundamentou e o `content_hash` (SHA-256) calculado no momento da leitura.
-- **Hash não prova veracidade da conclusão:** o SHA-256 comprova apenas integridade/imutabilidade do arquivo de origem, **nunca** que a interpretação ou conclusão extraída dele é verdadeira ou relevante. Por isso, todo candidato nasce com `lifecycle_state = captured` e **`verification_state = unverified` (*Ainda não conferido*)** — nunca `approved` nem `verified` automaticamente.
+- **Evidência lado a lado com limite epistêmico explícito:** cada candidato sugerido pelo Bootstrap **DEVE** exibir, ao lado da proposta, o arquivo de origem (`locator` relativo), o trecho/campo exato que o fundamentou e o `content_hash` (SHA-256) calculado no momento da leitura.
+- **Tabela própria até promoção + hash não prova veracidade da conclusão:** o candidato nasce em tabela própria do Inventário Estrutural (`suggested`, fora de `context_items` — ver `ADR-013`). O SHA-256 comprova apenas integridade/imutabilidade do arquivo de origem, **nunca** que a interpretação ou conclusão extraída dele é verdadeira ou relevante. Ao ser promovido pelo humano, o item entra em `context_items` como `approved`, porém com **`verification_state = unverified` (*Ainda não conferido*)** — nunca `verified` automaticamente.
 
 ### 2.3. Meta Pré-Registrada para a Primeira Fatia do Marco 4A (Passo 5)
 Antes de implementar a leitura de `pyproject.toml` e `package.json`, fica pré-registrada a meta objetiva de validação (protegida contra inflação artificial):
-- **Meta de proveniência (medida apenas sobre itens aprovados pelo humano):** elevar a proporção de itens **efetivamente aprovados** com evidência vinculada (`evidence` com `source_type = local_file` e `content_hash` SHA-256) de **`0%` (Marco 3)** para **`>= 80%`** em um projeto real (`context-cockpit`), mantendo `0` aprovações automáticas silenciosas.
+- **Meta de proveniência (denominador explícito):** **`>= 80%` dos itens aprovados durante o ensaio do Passo 5** com evidência vinculada (`evidence` com `source_type = local_file`, caminho relativo e `content_hash` SHA-256), mantendo `0` aprovações automáticas silenciosas.
 - **Métricas de controle obrigatórias em conjunto:** acompanhar também (a) **taxa de candidatos rejeitados ou editados** pelo humano (indicador de revisão real, não carimbo) e (b) **tempo humano de preparação** (garantindo que a revisão em lotes pequenos não inviabilize o fluxo).
 
 ---
