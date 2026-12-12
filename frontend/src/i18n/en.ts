@@ -68,24 +68,18 @@ export const en = {
     legendDim: "Dimmed = excluded",
     legendAmber: "Amber border = needs review",
     legendGuideBtn: "How to read map indicators",
-    legendGuideBright:
-      "Bright nodes were selected by the compiler to enter the package for this route.",
-    legendGuideDim:
-      "Dimmed nodes were excluded due to token budget, low relevance, or unapproved status.",
-    legendGuideAmber:
-      "Amber border marks a pending item or one flagged as review_required (source changed).",
     legendGuideSectionState: "Status and Verification",
     legendGuideSituation:
       "Status is human authorization. Approving, reviewing, or revoking changes this axis.",
     legendGuideVerification:
       "Verification is technical proof via evidence or test. Independent of human approval.",
     legendGuideSectionVisual: "Map visual signals",
-    legendGuideVisualBright:
-      "Bright node was selected by the compiler to enter the package for this route.",
-    legendGuideVisualDim:
-      "Dimmed node was excluded due to token budget, low relevance, or unapproved status.",
-    legendGuideVisualAmber:
-      "Amber border indicates a pending item or one flagged as review_required (source changed).",
+    legendGuideBright:
+      "Bright nodes were selected by the compiler to enter the package for this route.",
+    legendGuideDim:
+      "Dimmed nodes were excluded due to token budget, low relevance, or unapproved status.",
+    legendGuideAmber:
+      "Amber border marks a pending item or one flagged as review_required (source changed).",
     pendingBanner: "awaiting approval",
     detailsTitle: "Details (Level 3)",
     selectNodeHint: "Click any node on the map to inspect its content, provenance, and actions.",
@@ -93,8 +87,6 @@ export const en = {
     situationHint: "Human authorization — changes when you click Approve, Review, or Revoke.",
     verification: "Verification",
     verificationHint: "Technical proof via evidence or test — unchanged by human approval.",
-    situationChangesOnlyByHuman: "Changes only when you approve, review, or revoke the item.",
-    verificationIndependentOfApproval: "Does not change on approval. Changes only with linked evidence or test.",
     reasonLabel: "Why included or excluded",
     contentLabel: "Content",
     rawJson: "Raw data (JSON)",

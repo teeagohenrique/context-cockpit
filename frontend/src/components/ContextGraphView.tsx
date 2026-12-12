@@ -675,11 +675,23 @@ export function ContextGraphView({
               )}
             </button>
             {showLegendGuide && (
-              <ul className="mt-1.5 space-y-1 text-[10px] leading-relaxed text-ink-muted">
-                <li>{t.graph.legendGuideBright}</li>
-                <li>{t.graph.legendGuideDim}</li>
-                <li>{t.graph.legendGuideAmber}</li>
-              </ul>
+              <div className="mt-1.5 space-y-2 text-[10px] leading-relaxed text-ink-muted">
+                <div>
+                  <p className="font-semibold text-ink-primary">{t.graph.legendGuideSectionState}</p>
+                  <ul className="mt-0.5 space-y-1">
+                    <li>{t.graph.legendGuideSituation}</li>
+                    <li>{t.graph.legendGuideVerification}</li>
+                  </ul>
+                </div>
+                <div>
+                  <p className="font-semibold text-ink-primary">{t.graph.legendGuideSectionVisual}</p>
+                  <ul className="mt-0.5 space-y-1">
+                    <li>{t.graph.legendGuideBright}</li>
+                    <li>{t.graph.legendGuideDim}</li>
+                    <li>{t.graph.legendGuideAmber}</li>
+                  </ul>
+                </div>
+              </div>
             )}
           </div>
 
@@ -799,9 +811,6 @@ export function ContextGraphView({
                     <span className="mt-1 block text-[10px] leading-snug text-ink-muted">
                       {t.graph.situationHint}
                     </span>
-                    <span className="mt-1 block text-[9px] leading-snug text-ink-muted">
-                      {t.graph.situationChangesOnlyByHuman}
-                    </span>
                   </div>
                   <div className="rounded-md border border-borderSubtle bg-canvas p-2">
                     <span className="block text-[10px] text-ink-muted">{t.graph.verification}</span>
@@ -810,9 +819,6 @@ export function ContextGraphView({
                     </span>
                     <span className="mt-1 block text-[10px] leading-snug text-ink-muted">
                       {t.graph.verificationHint}
-                    </span>
-                    <span className="mt-1 block text-[9px] leading-snug text-ink-muted">
-                      {t.graph.verificationIndependentOfApproval}
                     </span>
                   </div>
                 </div>

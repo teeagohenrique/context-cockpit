@@ -68,23 +68,17 @@ export const ptBR = {
     legendDim: "Apagado = ficou fora",
     legendAmber: "Borda amarela = precisa revisar",
     legendGuideBtn: "Como ler os indicadores do mapa",
-    legendGuideBright:
-      "Nós brilhantes foram selecionados pelo compilador para entrar no pacote desta rota.",
-    legendGuideDim:
-      "Nós apagados ficaram fora por limite de tokens, baixa relevância ou estado não aprovado.",
-    legendGuideAmber:
-      "Borda amarela indica item pendente ou marcado como review_required (fonte alterada).",
     legendGuideSectionState: "Situação e Conferência",
     legendGuideSituation:
       "Situação é a autorização humana. Aprovar, revisar ou revogar altera este eixo.",
     legendGuideVerification:
       "Conferência é a comprovação técnica por evidência ou teste. É independente da aprovação.",
     legendGuideSectionVisual: "Sinais visuais do mapa",
-    legendGuideVisualBright:
-      "Nó brilhante foi selecionado pelo compilador para entrar no pacote desta rota.",
-    legendGuideVisualDim:
-      "Nó apagado ficou fora por limite de tokens, baixa relevância ou estado não aprovado.",
-    legendGuideVisualAmber:
+    legendGuideBright:
+      "Nós brilhantes foram selecionados pelo compilador para entrar no pacote desta rota.",
+    legendGuideDim:
+      "Nós apagados ficaram fora por limite de tokens, baixa relevância ou estado não aprovado.",
+    legendGuideAmber:
       "Borda amarela indica item pendente ou marcado como review_required (fonte alterada).",
     pendingBanner: "aguardando aprovação",
     detailsTitle: "Detalhes (Nível 3)",
@@ -93,8 +87,6 @@ export const ptBR = {
     situationHint: "Autorização humana — muda ao clicar em Aprovar, Revisar ou Revogar.",
     verification: "Conferência",
     verificationHint: "Comprovação técnica por evidência ou teste — não muda ao aprovar.",
-    situationChangesOnlyByHuman: "Muda apenas quando você aprova, revisa ou revoga o item.",
-    verificationIndependentOfApproval: "Não muda ao aprovar. Só muda com evidência ou teste vinculado.",
     reasonLabel: "Por que entrou ou saiu",
     contentLabel: "Conteúdo",
     rawJson: "Dados brutos (JSON)",
