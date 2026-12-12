@@ -359,6 +359,30 @@ O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparaç
 | **Contexto desnecessário** | `frontend-design` e `verification-before-completion` entraram em `N2` por sobra de orçamento. |
 | **Retrabalho** | Sem retrabalho; passou na primeira tentativa. |
 
+### Tarefa Real #9 — Hardening de segurança da API (`TrustedHostMiddleware`, filtro de segredos no cadastro e integridade Projeto↔Etapa)
+
+| Campo | Valor |
+| :--- | :--- |
+| **Data** | 12 de dezembro de 2026 |
+| **Projeto** | `context-cockpit` |
+| **Etapa** | Hardening de segurança da API (`stg_f94082bd4630`) |
+| **Versão do compilador** | `0.2.0` (intocado) |
+| **Pacote aprovado** | `pkg_353418f199c4` (v1) |
+| **Rota escolhida** | `coverage` (`estimated_tokens = 756` sob `budget_limit = 1200`) |
+| **Skills avaliadas** | `security-audit-checklist` (`N2`, `directly_relevant`), `test-driven-development` (`N1`, `downgraded_for_coverage`), `frontend-design` e `verification-before-completion` (`N1`, `downgraded_for_coverage`). |
+| **content_hash** | `sha256:b57f972e217528f1c45c45effacbaef9e812508ba1e1038e8f450ec0854fa575` |
+| **compilation_fingerprint** | `sha256:57031cfa81a76b6ec0995d75799525427fdff125faa13eefe85e980ab62dd4bc` |
+| **Tempo de preparação** | `2,0 min` |
+| **Outcome ID** | `out_28e9d29d1067` |
+| **Harness** | `antigravity-ide` |
+| **Resultado** | `success` |
+| **Testes executados** | `pytest --cov=cockpit --cov-fail-under=80`: 66 passed (`93,62%` cobertura; `app.py` `94%`); `ruff check src tests`: `All checks passed!` |
+| **actual_tokens** | Não informado pelo harness (`null`, `not_reported_by_harness`) |
+| **Suficiência contextual** | `sufficient` |
+| **Contexto ausente** | Nenhum |
+| **Contexto desnecessário** | `frontend-design` e `verification-before-completion` entraram em `N1` sem match de tag. |
+| **Retrabalho** | Sem retrabalho; passou na primeira tentativa. |
+
 ---
 
 ## 10. Perguntas de Análise Pós-Coleta (Obrigatório antes do Marco 4)

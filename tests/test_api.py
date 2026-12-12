@@ -269,3 +269,124 @@ def test_api_packages_diff_between_two_versions(tmp_path: Path) -> None:
     assert diff_body["data"]["previous_package_id"] == pkg_v1_id
     assert diff_body["data"]["current_package_id"] == pkg_v2_id
 
+
+def test_api_rejects_untrusted_host_header(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "trusted_host.db")
+    client = TestClient(app)
+
+    resp = client.get("/api/health", headers={"Host": "evil.example.com"})
+    assert resp.status_code == 400
+
+
+def test_api_blocks_secrets_on_project_stage_decision_and_outcome(tmp_path: Path) -> None:
+    db_file = tmp_path / "secrets_entry.db"
+    seed_mod = _load_seed_module()
+    project_id, stage_id = seed_mod.seed_user_management_api(db_file)
+
+    app = create_app(db_file)
+    client = TestClient(app)
+    fake_secret = "sk-" + "Z9y8X7w6V5" * 3
+
+    # 1. Projeto com segredo na Estrela Norte -> 422 e não persiste
+    prj_resp = client.post(
+        "/api/projects",
+        json={"name": "Leak Prj", "north_star": f"Usar chave {fake_secret}"},
+    )
+    assert prj_resp.status_code == 422
+    assert len(client.get("/api/projects").json()) == 1
+
+    # 2. Etapa com segredo no objetivo -> 422 e não persiste
+    stg_resp = client.post(
+        f"/api/projects/{project_id}/stages",
+        json={"title": "Leak Stage", "objective": f"Configurar {fake_secret}"},
+    )
+    assert stg_resp.status_code == 422
+    assert len(client.get(f"/api/projects/{project_id}/stages").json()) == 1
+
+    # 3. Decisão com segredo na justificativa -> 422 e não persiste
+    before_decs = len(client.get(f"/api/projects/{project_id}/decisions").json())
+    dec_resp = client.post(
+        f"/api/projects/{project_id}/decisions",
+        json={"statement": "Decisão qualquer", "rationale": f"Token {fake_secret}"},
+    )
+    assert dec_resp.status_code == 422
+    assert len(client.get(f"/api/projects/{project_id}/decisions").json()) == before_decs
+
+    # 4. Outcome com segredo em rework_notes -> 422 e não persiste
+    comp = client.post(f"/api/stages/{stage_id}/compile", json={"budget_limit": 1200}).json()
+    approved = client.post(
+        f"/api/stages/{stage_id}/approve",
+        headers={"Idempotency-Key": "sec-outcome-1"},
+        json={
+            "route": "focus",
+            "budget_limit": 1200,
+            "rationale": "Pacote limpo",
+            "expected_compilation_fingerprint": comp["focus"]["compilation_fingerprint"],
+        },
+    ).json()
+    pkg_id = approved["data"]["id"]
+    out_resp = client.post(
+        f"/api/packages/{pkg_id}/outcomes",
+        json={
+            "harness": "antigravity-ide",
+            "result": "success",
+            "rework_notes": f"Erro expôs {fake_secret}",
+        },
+    )
+    assert out_resp.status_code == 422
+    assert client.get(f"/api/packages/{pkg_id}/outcomes").json() == []
+
+
+def test_api_decision_missing_project_and_cross_project_stage_validation(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "ownership.db")
+    client = TestClient(app)
+
+    # Projeto inexistente ao criar decisão -> 404 (nunca 500)
+    missing_resp = client.post(
+        "/api/projects/prj_inexistente/decisions",
+        json={"statement": "Qualquer", "rationale": "Teste"},
+    )
+    assert missing_resp.status_code == 404
+
+    # Dois projetos distintos para testar integridade de pertencimento
+    prj_a = client.post(
+        "/api/projects",
+        json={"name": "Projeto A", "north_star": "Auth"},
+    ).json()
+    prj_b = client.post(
+        "/api/projects",
+        json={"name": "Projeto B", "north_star": "Pagamentos"},
+    ).json()
+    stg_b = client.post(
+        f"/api/projects/{prj_b['id']}/stages",
+        json={"title": "Etapa B", "objective": "Cobrança"},
+    ).json()
+
+    # Etapa-pai de outro projeto -> 422
+    bad_parent = client.post(
+        f"/api/projects/{prj_a['id']}/stages",
+        json={"title": "Etapa A", "objective": "Login", "parent_stage_id": stg_b["id"]},
+    )
+    assert bad_parent.status_code == 422
+
+    # Decisão em Projeto A apontando para Etapa B -> 422
+    bad_dec = client.post(
+        f"/api/projects/{prj_a['id']}/decisions",
+        json={"stage_id": stg_b["id"], "statement": "Regra A", "rationale": "Motivo"},
+    )
+    assert bad_dec.status_code == 422
+
+    # Item em Projeto A apontando para Etapa B -> invalid_input sem persistir
+    bad_item = client.post(
+        f"/api/projects/{prj_a['id']}/items",
+        json={
+            "stage_id": stg_b["id"],
+            "item_type": "hard_fact",
+            "title": "Fato cruzado",
+            "payload": {"k": "v"},
+        },
+    ).json()
+    assert bad_item["status"] == "invalid_input"
+    assert client.get(f"/api/projects/{prj_a['id']}/items").json() == []
+
+

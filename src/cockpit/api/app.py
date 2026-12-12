@@ -8,6 +8,7 @@ from typing import Annotated, Any
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -135,6 +136,11 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     )
 
     app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=["127.0.0.1", "localhost", "testserver"],
+    )
+
+    app.add_middleware(
         CORSMiddleware,
         allow_origins=[
             "http://127.0.0.1:5173",
@@ -159,10 +165,13 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/projects")
     def create_project(body: ProjectCreateRequest) -> dict[str, Any]:
-        project = repo.create_project(
+        res = gov.register_project(
             Project(name=body.name, north_star=body.north_star, description=body.description)
         )
-        return project.model_dump()
+        if res.status.value == "invalid_input":
+            raise HTTPException(status_code=422, detail=res.message)
+        assert res.data is not None
+        return res.data.model_dump()
 
     @app.get("/api/projects/{project_id}/stages")
     def list_stages(project_id: str) -> list[dict[str, Any]]:
@@ -172,9 +181,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/projects/{project_id}/stages")
     def create_stage(project_id: str, body: StageCreateRequest) -> dict[str, Any]:
-        if not repo.get_project(project_id):
-            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
-        stage = repo.create_stage(
+        res = gov.register_stage(
             Stage(
                 project_id=project_id,
                 parent_stage_id=body.parent_stage_id,
@@ -184,7 +191,12 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 done_criteria=body.done_criteria,
             )
         )
-        return stage.model_dump()
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        if res.status.value == "invalid_input":
+            raise HTTPException(status_code=422, detail=res.message)
+        assert res.data is not None
+        return res.data.model_dump()
 
     # --- Context Items, Decisions, Evidence & Skills ---
 
@@ -227,7 +239,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
     @app.post("/api/projects/{project_id}/decisions")
     def create_decision(project_id: str, body: DecisionCreateRequest) -> dict[str, Any]:
-        dec = repo.create_decision(
+        res = gov.register_decision(
             Decision(
                 project_id=project_id,
                 stage_id=body.stage_id,
@@ -238,7 +250,12 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 author=body.author,
             )
         )
-        return dec.model_dump()
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        if res.status.value == "invalid_input":
+            raise HTTPException(status_code=422, detail=res.message)
+        assert res.data is not None
+        return res.data.model_dump()
 
     @app.get("/api/projects/{project_id}/evidence")
     def list_evidence(project_id: str) -> list[dict[str, Any]]:
@@ -554,6 +571,8 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
                 rework_notes=body.rework_notes,
             )
         )
+        if res.status.value == "invalid_input":
+            raise HTTPException(status_code=422, detail=res.message)
         return res.model_dump()
 
     if FRONTEND_DIST_DIR.exists():

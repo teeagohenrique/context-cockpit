@@ -24,7 +24,9 @@ from cockpit.domain.models import (
     Package,
     PackageDiff,
     PackageItem,
+    Project,
     ServiceResult,
+    Stage,
     utc_now_iso,
 )
 from cockpit.domain.security import compute_content_hash, compute_file_sha256, detect_secrets
@@ -40,9 +42,96 @@ class GovernanceService:
         self.repo = repo
         self.compiler = compiler or ContextCompiler(repo)
 
+    def register_project(self, project: Project) -> ServiceResult[Project]:
+        """Cadastra projeto após checar preventivamente por segredos."""
+        findings = detect_secrets(
+            {"name": project.name, "north_star": project.north_star, "description": project.description},
+            "project",
+        )
+        if findings:
+            rules = [f"{f.rule_name} ({f.field_path})" for f in findings]
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Possível segredo detectado no projeto. Remova credenciais antes de salvar.",
+                details={"findings": rules},
+            )
+        saved = self.repo.create_project(project)
+        return ServiceResult(status=ServiceStatus.OK, message="Projeto cadastrado.", data=saved)
+
+    def register_stage(self, stage: Stage) -> ServiceResult[Stage]:
+        """Cadastra etapa validando pertencimento ao projeto, etapa-pai e ausência de segredos."""
+        if not self.repo.get_project(stage.project_id):
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Projeto não encontrado: {stage.project_id}",
+            )
+        if stage.parent_stage_id:
+            parent = self.repo.get_stage(stage.parent_stage_id)
+            if not parent or parent.project_id != stage.project_id:
+                return ServiceResult(
+                    status=ServiceStatus.INVALID_INPUT,
+                    message="A etapa-pai deve existir e pertencer ao mesmo projeto.",
+                )
+        findings = detect_secrets(
+            {
+                "title": stage.title,
+                "objective": stage.objective,
+                "scope": stage.scope,
+                "done_criteria": stage.done_criteria,
+            },
+            "stage",
+        )
+        if findings:
+            rules = [f"{f.rule_name} ({f.field_path})" for f in findings]
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Possível segredo detectado na etapa. Remova credenciais antes de salvar.",
+                details={"findings": rules},
+            )
+        saved = self.repo.create_stage(stage)
+        return ServiceResult(status=ServiceStatus.OK, message="Etapa cadastrada.", data=saved)
+
+    def register_decision(self, decision: Decision) -> ServiceResult[Decision]:
+        """Cadastra decisão validando projeto, pertencimento da etapa e ausência de segredos."""
+        if not self.repo.get_project(decision.project_id):
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Projeto não encontrado: {decision.project_id}",
+            )
+        if decision.stage_id:
+            stage = self.repo.get_stage(decision.stage_id)
+            if not stage or stage.project_id != decision.project_id:
+                return ServiceResult(
+                    status=ServiceStatus.INVALID_INPUT,
+                    message="A etapa informada deve existir e pertencer ao mesmo projeto da decisão.",
+                )
+        findings = detect_secrets(
+            {"statement": decision.statement, "rationale": decision.rationale, "scope": decision.scope},
+            "decision",
+        )
+        if findings:
+            rules = [f"{f.rule_name} ({f.field_path})" for f in findings]
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Possível segredo detectado na decisão. Remova credenciais antes de salvar.",
+                details={"findings": rules},
+            )
+        saved = self.repo.create_decision(decision)
+        return ServiceResult(status=ServiceStatus.OK, message="Decisão cadastrada.", data=saved)
+
     def register_context_item(self, item: ContextItem) -> ServiceResult[ContextItem]:
-        """Salva um item de contexto após checar preventivamente por segredos."""
-        findings = detect_secrets(item.payload, f"context_item.{item.title}")
+        """Salva um item de contexto após checar pertencimento da etapa e segredos."""
+        if item.stage_id:
+            stage = self.repo.get_stage(item.stage_id)
+            if not stage or stage.project_id != item.project_id:
+                return ServiceResult(
+                    status=ServiceStatus.INVALID_INPUT,
+                    message="A etapa informada deve existir e pertencer ao mesmo projeto do item.",
+                )
+        findings = detect_secrets(
+            {"title": item.title, "payload": item.payload},
+            f"context_item.{item.title}",
+        )
         if findings:
             rules = [f"{f.rule_name} ({f.field_path})" for f in findings]
             return ServiceResult(
@@ -377,6 +466,24 @@ class GovernanceService:
             return ServiceResult(
                 status=ServiceStatus.NOT_FOUND,
                 message=f"Pacote não encontrado: {outcome.package_id}",
+            )
+        findings = detect_secrets(
+            {
+                "tests_summary": outcome.tests_summary,
+                "task_label": outcome.task_label,
+                "alternative_route_note": outcome.alternative_route_note,
+                "missing_context": outcome.missing_context,
+                "unnecessary_context": outcome.unnecessary_context,
+                "rework_notes": outcome.rework_notes,
+            },
+            "outcome",
+        )
+        if findings:
+            rules = [f"{f.rule_name} ({f.field_path})" for f in findings]
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Possível segredo detectado no registro de resultado. Remova credenciais antes de salvar.",
+                details={"findings": rules},
             )
         saved = self.repo.create_outcome(outcome)
         return ServiceResult(status=ServiceStatus.OK, message="Resultado registrado.", data=saved)
