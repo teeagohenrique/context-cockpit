@@ -37,11 +37,14 @@ export function PackageExportView({ packages, activePackage, diff, onSelectPacka
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-borderSubtle bg-panel p-4">
         <div>
           <h2 className="text-lg font-semibold text-slate-100">
-            Pacote Aprovado v{pkg.version} ({pkg.route})
+            Texto Pronto para a IA — Versão {pkg.version} ({pkg.route === "focus" ? "Foco" : "Cobertura"})
           </h2>
-          <p className="mt-0.5 font-mono text-xs text-cyan-400">{pkg.content_hash}</p>
+          <p className="mt-1 text-xs text-slate-300">
+            Clique em <strong>Copiar texto pronto</strong> e cole no início da conversa no ChatGPT,
+            Claude, Cursor ou Gemini.
+          </p>
           <p className="mt-1 text-xs text-slate-400">
-            Justificativa: <span className="text-slate-200">{pkg.approval_rationale}</span>
+            Motivo da escolha: <span className="text-slate-200">{pkg.approval_rationale}</span>
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -77,10 +80,10 @@ export function PackageExportView({ packages, activePackage, diff, onSelectPacka
           </button>
           <button
             onClick={handleCopy}
-            className="flex items-center gap-1.5 rounded-lg border border-borderSubtle bg-canvas px-3 py-1.5 text-xs text-slate-200 hover:border-cyan-500"
+            className="flex items-center gap-1.5 rounded-lg bg-cyan-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
           >
-            {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-            {copied ? "Copiado" : "Copiar"}
+            {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+            {copied ? "Copiado!" : "Copiar texto pronto"}
           </button>
         </div>
       </div>

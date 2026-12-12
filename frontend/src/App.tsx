@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Compass, Network, Scale, PackageCheck, ClipboardList } from "lucide-react";
+import { Compass, Network, Scale, PackageCheck, ClipboardList, HelpCircle } from "lucide-react";
 import { api } from "./api";
 import type {
   CompiledRouteResult,
@@ -17,6 +17,7 @@ import { ContextGraphView } from "./components/ContextGraphView";
 import { DecisionRoomView } from "./components/DecisionRoomView";
 import { PackageExportView } from "./components/PackageExportView";
 import { OutcomesView } from "./components/OutcomesView";
+import { OnboardingGuide } from "./components/OnboardingGuide";
 
 type TabId = "overview" | "graph" | "decision" | "package" | "outcomes";
 
@@ -43,6 +44,22 @@ export default function App() {
   const [verifyMessage, setVerifyMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
+  const [guideOpen, setGuideOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("cockpit_guide_seen") !== "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const closeGuide = () => {
+    setGuideOpen(false);
+    try {
+      window.localStorage.setItem("cockpit_guide_seen", "1");
+    } catch {
+      // Ignora indisponibilidade de localStorage
+    }
+  };
 
   const loadStageData = useCallback(
     async (
@@ -239,16 +256,24 @@ export default function App() {
         <div className="flex items-center gap-2 font-mono text-[11px]">
           {graph && (
             <>
-              <span className="rounded bg-canvas px-2 py-1 text-cyan-400">
-                {graph.stats.nodes} nodes
+              <span className="hidden rounded bg-canvas px-2 py-1 text-cyan-400 lg:inline">
+                {graph.stats.nodes} itens
               </span>
-              <span className="rounded bg-canvas px-2 py-1 text-slate-300">
-                {graph.stats.edges} edges
+              <span className="hidden rounded bg-canvas px-2 py-1 text-slate-300 lg:inline">
+                {graph.stats.edges} ligações
               </span>
             </>
           )}
+          <button
+            onClick={() => setGuideOpen(true)}
+            className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1 font-sans text-xs font-medium text-cyan-300 hover:border-cyan-500"
+          >
+            <HelpCircle className="h-3.5 w-3.5" /> Guia
+          </button>
         </div>
       </header>
+
+      <OnboardingGuide open={guideOpen} onClose={closeGuide} />
 
       {error && (
         <div className="border-b border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
@@ -325,6 +350,7 @@ export default function App() {
           initialSelectedNodeId={focusNodeId}
           onRouteChange={setRoute}
           onBudgetChange={setBudgetLimit}
+          onGoToDecisionRoom={() => setTab("decision")}
           onUpdateItemState={async (itemId, state) => {
             if (!project || !stage) return;
             await api.updateItemState(itemId, state);

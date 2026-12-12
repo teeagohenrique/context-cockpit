@@ -131,18 +131,18 @@ export function OutcomesView({ activePackage, outcomes, metrics, onRecordOutcome
 
       <div className="rounded-xl border border-borderSubtle bg-panel p-5">
         <h2 className="text-lg font-semibold text-slate-100">
-          Registrar Resultado — Pacote v{activePackage.version} ({activePackage.route})
+          Como a IA se saiu com a Versão {activePackage.version}?
         </h2>
         <p className="mt-1 text-xs text-slate-400">
-          Pacote estimado pelo Cockpit: <strong>{activePackage.estimated_tokens} tokens</strong> (
-          {activePackage.estimator}). O consumo real do harness abaixo é registrado separadamente.
+          Tamanho estimado pelo Cockpit: <strong>{activePackage.estimated_tokens} tokens</strong>.
+          Registre abaixo se a tarefa funcionou e o que faltou ou sobrou.
         </p>
 
         <form onSubmit={handleSubmit} className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
           <input
             value={harness}
             onChange={(e) => setHarness(e.target.value)}
-            placeholder="Harness (ex.: claude-code, codex, cursor)"
+            placeholder="Qual IA você usou? (ex.: ChatGPT, Claude, Cursor, Gemini)"
             className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-slate-100"
           />
           <select

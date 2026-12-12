@@ -8,8 +8,10 @@ import {
   ZoomOut,
   CheckCircle2,
   AlertTriangle,
+  ArrowRight,
 } from "lucide-react";
 import type { GraphNode, StageGraphResponse } from "../types";
+import { humanLifecycle, humanReason, humanStatus, humanVerification } from "../utils/labels";
 
 interface Props {
   graph: StageGraphResponse | null;
@@ -19,6 +21,7 @@ interface Props {
   onRouteChange: (route: "focus" | "coverage") => void;
   onBudgetChange: (limit: number) => void;
   onUpdateItemState: (itemId: string, state: string) => Promise<void>;
+  onGoToDecisionRoom?: () => void;
 }
 
 const NODE_META: Record<
@@ -45,6 +48,7 @@ export function ContextGraphView({
   onRouteChange,
   onBudgetChange,
   onUpdateItemState,
+  onGoToDecisionRoom,
 }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cyRef = useRef<Core | null>(null);
@@ -323,9 +327,9 @@ export function ContextGraphView({
 
         <div className="rounded-lg border border-borderSubtle bg-canvas p-3">
           <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Rota e Orçamento (Ao Vivo)
+            Caminho e Tamanho do Pacote
           </p>
-          <div className="mb-3 grid grid-cols-2 gap-1.5">
+          <div className="mb-2.5 grid grid-cols-2 gap-1.5">
             {(["focus", "coverage"] as const).map((r) => (
               <button
                 key={r}
@@ -336,12 +340,31 @@ export function ContextGraphView({
                     : "bg-panel text-slate-300 hover:bg-panelHover"
                 }`}
               >
-                {r === "focus" ? "Rota de Foco" : "Cobertura"}
+                {r === "focus" ? "Foco" : "Cobertura"}
               </button>
             ))}
           </div>
-          <div className="flex items-center justify-between text-xs text-slate-300">
-            <span>Teto (B_limit)</span>
+          <div className="mb-2 grid grid-cols-3 gap-1">
+            {[
+              ["Enxuto", 700],
+              ["Médio", 1200],
+              ["Completo", 2200],
+            ].map(([label, val]) => (
+              <button
+                key={label}
+                onClick={() => onBudgetChange(val as number)}
+                className={`rounded py-1 text-[10px] font-medium ${
+                  budgetLimit === val
+                    ? "bg-cyan-500/25 text-cyan-300"
+                    : "bg-panel text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-slate-300">
+            <span>Limite</span>
             <span className="font-mono text-cyan-400">{budgetLimit} tok</span>
           </div>
           <input
@@ -351,11 +374,11 @@ export function ContextGraphView({
             step={50}
             value={budgetLimit}
             onChange={(e) => onBudgetChange(Number(e.target.value))}
-            className="mt-1.5 w-full accent-cyan-400"
+            className="mt-1 w-full accent-cyan-400"
           />
           {graph && (
             <div className="mt-2 flex items-center justify-between text-[11px] text-slate-400">
-              <span>Estimado: {graph.estimatedTokens} tok</span>
+              <span>Usado: {graph.estimatedTokens} tok</span>
               <span
                 className={
                   graph.status === "ok"
@@ -365,11 +388,28 @@ export function ContextGraphView({
                     : "text-rose-400"
                 }
               >
-                {graph.status}
+                {humanStatus(graph.status)}
               </span>
             </div>
           )}
         </div>
+
+        <div className="rounded-lg border border-borderSubtle bg-canvas/70 p-2.5 text-[11px] leading-relaxed text-slate-400">
+          <span className="text-slate-200">Brilhante</span> = vai para a IA
+          <br />
+          <span className="text-slate-500">Apagado</span> = ficou de fora
+          <br />
+          <span className="text-amber-300">Borda amarela</span> = precisa revisar
+        </div>
+
+        {onGoToDecisionRoom && (
+          <button
+            onClick={onGoToDecisionRoom}
+            className="flex items-center justify-center gap-1.5 rounded-lg bg-cyan-500 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+          >
+            Próximo: Escolher Caminho <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        )}
 
         <div>
           <p className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
@@ -467,23 +507,30 @@ export function ContextGraphView({
 
               <div className="grid grid-cols-2 gap-2">
                 <div className="rounded-md border border-borderSubtle bg-canvas p-2">
-                  <span className="block text-[10px] text-slate-500">Ciclo de vida</span>
-                  <span className="font-medium text-slate-200">{selectedNode.lifecycleState}</span>
+                  <span className="block text-[10px] text-slate-500">Situação</span>
+                  <span className="font-medium text-slate-200">
+                    {humanLifecycle(selectedNode.lifecycleState)}
+                  </span>
+                  <span className="block font-mono text-[9px] text-slate-500">
+                    {selectedNode.lifecycleState}
+                  </span>
                 </div>
                 <div className="rounded-md border border-borderSubtle bg-canvas p-2">
-                  <span className="block text-[10px] text-slate-500">Verificação</span>
-                  <span className="font-medium text-slate-200">{selectedNode.verificationState}</span>
+                  <span className="block text-[10px] text-slate-500">Conferência</span>
+                  <span className="font-medium text-slate-200">
+                    {humanVerification(selectedNode.verificationState)}
+                  </span>
                 </div>
               </div>
 
               <div className="rounded-md border border-borderSubtle bg-canvas p-2.5">
                 <span className="block text-[10px] text-slate-500">
-                  Decisão do compilador ({selectedNode.reasonCode})
+                  Por que entrou ou saiu: {humanReason(selectedNode.reasonCode)}
                 </span>
                 <p className="mt-1 text-slate-200">{selectedNode.reasonText}</p>
                 {selectedNode.includedLevel && (
                   <span className="mt-1.5 inline-block rounded bg-cyan-500/20 px-2 py-0.5 font-mono text-[10px] text-cyan-300">
-                    Nível: {selectedNode.includedLevel}
+                    Detalhe: {selectedNode.includedLevel}
                   </span>
                 )}
               </div>

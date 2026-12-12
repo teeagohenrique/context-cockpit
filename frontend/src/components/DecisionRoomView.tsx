@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Check, X, ShieldAlert, CheckCircle2 } from "lucide-react";
 import type { CompiledRouteResult } from "../types";
+import { humanReason, humanStatus } from "../utils/labels";
 
 interface Props {
   focus: CompiledRouteResult | null;
@@ -90,7 +91,7 @@ export function DecisionRoomView({
                 : "bg-rose-500/20 text-rose-300"
             }`}
           >
-            {data.status}
+            {humanStatus(data.status)}
           </span>
         </div>
 
@@ -153,7 +154,8 @@ export function DecisionRoomView({
                       )}
                     </div>
                     <p className="mt-0.5 text-[11px] text-slate-400">
-                      <span className="font-mono text-slate-500">[{c.reason_code}]</span> {c.reason_text}
+                      <span className="font-medium text-cyan-300/90">{humanReason(c.reason_code)}:</span>{" "}
+                      {c.reason_text}
                     </p>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
