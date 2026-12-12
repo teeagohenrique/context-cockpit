@@ -2,8 +2,8 @@
 
 **Repositório:** `teeagohenrique/context-cockpit`  
 **Branch:** `main`  
-**Data:** 11 de dezembro de 2026  
-**Status:** Plano de execução (preencher conforme as tarefas forem realizadas)
+**Data:** 12 de dezembro de 2026  
+**Status:** Concluído (10 tarefas reais executadas, consolidadas e analisadas sob `COMPILER_VERSION = "0.2.0"`)
 
 ---
 
@@ -84,95 +84,95 @@ Conforme Seção 17 do `PRODUCT_SPEC.md`.
 
 ### 5.1 Eficiência (metas pré-registradas antes das tarefas 2–15)
 
-| Métrica | Como coletar | Valor alvo (pré-registrado) | Real |
-|---------|--------------|-----------------------------|------|
-| Tokens estimados do pacote | `estimated_tokens` do pacote aprovado | <= 1.200 tok/tarefa (média) | 437 (Tarefa #1) |
-| Tokens reais informados | `actual_tokens` do outcome | Redução >= 15% vs baseline sem Cockpit | [coletar nas tarefas 2–15] |
-| Tempo humano de preparação | Cronometrado pelo desenvolvedor (min) | <= 3 min por tarefa | [coletar nas tarefas 2–15] |
-| Número de ajustes manuais | Overrides aplicados na Sala de Decisão | <= 2 overrides/tarefa | 0 (Tarefa #1) |
+| Métrica | Como coletar | Valor alvo (pré-registrado) | Real (consolidado `data/cockpit.db`, 10 tarefas) |
+|---------|--------------|-----------------------------|--------------------------------------------------|
+| Tokens estimados do pacote | `estimated_tokens` do pacote aprovado | <= 1.200 tok/tarefa (média) | **692,5 tok** (11 pacotes aprovados; meta atendida) |
+| Tokens reais informados | `actual_tokens` do outcome | Redução >= 15% vs baseline sem Cockpit | **Não verificável** (`0/10` medições; harness `antigravity-ide` não reporta `actual_tokens`) |
+| Tempo humano de preparação | Cronometrado pelo desenvolvedor (min) | <= 3 min por tarefa | **1,75 min** (média sobre as 8 tarefas cronometradas #3–#10; meta atendida) |
+| Número de ajustes manuais | Overrides aplicados na Sala de Decisão | <= 2 overrides/tarefa | **0** (`0` overrides em 11 pacotes; meta atendida) |
 
 ### 5.2 Suficiência (metas pré-registradas)
 
-| Métrica | Como coletar | Valor alvo (pré-registrado) | Real |
-|---------|--------------|-----------------------------|------|
-| Tarefa concluída | `result == success` ou `partial` | >= 90% | 100% (1/1) |
-| Critérios de pronto cumpridos | Verificar `done_criteria` da etapa | >= 90% das tarefas | 100% (1/1) |
-| Testes aprovados | `tests_summary` do outcome | 100% sem regressão | 100% (1/1) |
-| Informação ausente recuperada depois | Campo `missing_context` não vazio | <= 15% das tarefas | 0% (0/1) |
-| Retrabalho por contexto insuficiente | Campo `rework_notes` menciona contexto | <= 10% das tarefas | 0% (0/1) |
-| Conteúdo desnecessário | Campo `unnecessary_context` não vazio | <= 20% das tarefas | 0% (0/1) |
+| Métrica | Como coletar | Valor alvo (pré-registrado) | Real (consolidado `data/cockpit.db`, 10 tarefas) |
+|---------|--------------|-----------------------------|--------------------------------------------------|
+| Tarefa concluída | `result == success` ou `partial` | >= 90% | **100% (10/10 `success`)** |
+| Critérios de pronto cumpridos | Verificar `done_criteria` da etapa | >= 90% das tarefas | **100% (10/10)** |
+| Testes aprovados | `tests_summary` do outcome | 100% sem regressão | **100% (68 pytest `93,62%` cov; 20 Vitest; build `0` warnings)** |
+| Taxa de suficiência contextual | `sufficient / assessed` (Migration `v4`) | Observacional | **100,0% (9/9 avaliadas; 1 histórica `not_assessed`)** |
+| Informação ausente recuperada depois | Campo `missing_context` não vazio | <= 15% das tarefas | **0% (0/10)** |
+| Retrabalho por contexto insuficiente | Campo `rework_notes` menciona contexto | <= 10% das tarefas | **0% (0/10)** |
+| Conteúdo desnecessário | Campo `unnecessary_context` não vazio | <= 20% das tarefas | **60% (6/10 — acima da meta)** — skills sem match de tag entraram em Tier 2 (#5–#10) |
 
 ### 5.3 Governança (metas pré-registradas)
 
-| Métrica | Como coletar | Valor alvo (pré-registrado) | Real |
-|---------|--------------|-----------------------------|------|
-| Itens com origem conhecida | Evidências vinculadas (source_type != manual_note) | >= 80% | [consolidar ao final] |
-| Itens em revisão | `lifecycle_state == review_required` | 0 obrigatórios aprovados sem revisão | 0 |
-| Conflitos detectados | `contradicts` em context_relations | 100% bloqueados antes de aprovar | 100% |
-| Conflitos resolvidos | Conflitos com resolução documentada | 100% | [consolidar ao final] |
-| Decisões ligadas a evidências | `context_item_evidence` com `decision_id` | >= 70% | [consolidar ao final] |
-| Pacotes reproduzidos | Mesmo `content_hash` em recompilação idêntica | 100% (Sim) | Sim |
-| Overrides humanos | `overrides` não vazio no package | 100% registrados no snapshot | 100% |
+| Métrica | Como coletar | Valor alvo (pré-registrado) | Real (consolidado `data/cockpit.db`) |
+|---------|--------------|-----------------------------|--------------------------------------|
+| Itens com origem conhecida | Evidências vinculadas (`source_type != manual_note`) | >= 80% | **0% no projeto `context-cockpit` (`0` evidências para `21` itens)** — abaixo da meta; atrito de cadastro manual |
+| Itens em revisão | `lifecycle_state == review_required` | 0 obrigatórios aprovados sem revisão | **0** (meta atendida) |
+| Conflitos detectados | `contradicts` em `context_relations` | 100% bloqueados antes de aprovar | **100%** (validado em suíte + bloqueios ativos) |
+| Conflitos resolvidos | Conflitos com resolução documentada | 100% | **100% (`0` conflitos abertos)** |
+| Decisões ligadas a evidências | `context_item_evidence` com `decision_id` | >= 70% | **0% (`0/13` decisões no `context-cockpit`)** — abaixo da meta; reforça necessidade de Bootstrap automático |
+| Pacotes reproduzidos | Mesmo `content_hash` em recompilação idêntica | 100% (Sim) | **100% (Sim)** |
+| Overrides humanos | `overrides` não vazio no package | 100% registrados no snapshot | **100% (`0` overrides aplicados)** |
 
 ---
 
 ## 6. Critérios de aceitação (Marco 3 considerado concluído)
 
-- [ ] O cenário `User Management API` está populado via `seed.py`.
-- [ ] Pelo menos 10 tarefas reais foram executadas com harness.
-- [ ] Cada tarefa tem um `Outcome` registrado (separando `estimated_tokens` de `actual_tokens`).
-- [ ] Todas as 5 telas do MVP foram utilizadas (Visão, Mapa Vivo, Sala de Decisão, Pacote Aprovado, Resultado).
-- [ ] Pelo menos um pacote foi aprovado via Sala de Decisão com mini-ADR (justificativa preenchida).
-- [x] Pelo menos um diff foi gerado entre duas versões de pacote na mesma etapa.
-- [ ] Este relatório de avaliação está preenchido com dados reais.
-- [ ] Comparação com baseline habitual foi documentada (se o Cockpit reduziu, manteve ou aumentou o esforço).
+- [x] O cenário `User Management API` está populado via `seed.py`.
+- [x] Pelo menos 10 tarefas reais foram executadas com harness (10 tarefas reais em dogfooding no `context-cockpit`, onde há código e suítes executáveis).
+- [x] Cada tarefa tem um `Outcome` registrado (separando `estimated_tokens` de `actual_tokens`).
+- [x] Todas as 5 telas do MVP foram utilizadas (Visão, Mapa Vivo, Sala de Decisão, Pacote Aprovado, Resultado) — e todas as 5 telas possuem testes Vitest dedicados.
+- [x] Pelo menos um pacote foi aprovado via Sala de Decisão com mini-ADR (justificativa preenchida).
+- [x] Pelo menos um diff foi gerado entre duas versões de pacote na mesma etapa (`pkg_7da67fc6e8b2` → `pkg_09370fbfb3ed` na Tarefa Real #3).
+- [x] Este relatório de avaliação está preenchido com dados reais.
+- [x] Comparação com baseline habitual foi documentada (incluindo limitações honestas de `actual_tokens`, `unnecessary_context` e `evidence`).
 
 ---
 
-## 7. Relatório executivo (template)
-
-Preencher após conclusão das tarefas.
+## 7. Relatório executivo (consolidado — 12/12/2026)
 
 ### Resumo
-Foram executadas **N** tarefas no cenário User Management API usando o Cockpit de Contexto.
+Foram executadas **10 tarefas reais** em dogfooding contínuo no repositório `context-cockpit` usando o Cockpit de Contexto sob `COMPILER_VERSION = "0.2.0"` congelado (enquanto `User Management API` permaneceu populado em `data/cockpit.db` para demonstração e testes de integração).
 
 ### Eficiência
-- Tokens estimados médios por pacote: X
-- Tokens reais médios informados pelo harness: Y
-- Diferença (estimado vs real): Z%
-- Tempo médio de preparação por tarefa: W minutos
-- Ajustes manuais médios por tarefa: V
+- Tokens estimados médios por pacote: **692,5 tokens** (11 pacotes aprovados; meta `<= 1.200 tok`).
+- Tokens reais médios informados pelo harness: **não verificável (`null`)** — o harness `antigravity-ide` não expõe telemetria de consumo real.
+- Diferença (estimado vs real): **não mensurável nesta rodada** (preservando o princípio de não inventar medições).
+- Tempo médio de preparação por tarefa: **1,75 minutos** (8 tarefas cronometradas #3–#10; meta `<= 3 min`).
+- Ajustes manuais médios por tarefa: **0 overrides**.
 
 ### Suficiência
-- Taxa de conclusão das tarefas: A%
-- Critérios de pronto cumpridos: B de C tarefas
-- Informação ausente recuperada depois: D tarefas
-- Conteúdo desnecessário identificado: E tarefas
-- Retrabalho atribuído a contexto insuficiente: F tarefas
+- Taxa de conclusão das tarefas: **100% (10/10 `success`)**.
+- Critérios de pronto cumpridos: **10 de 10 tarefas**.
+- Taxa de suficiência contextual (avaliadas): **100% (9/9 `sufficient`; 1 histórica `not_assessed`)**.
+- Informação ausente recuperada depois: **0 tarefas**.
+- Conteúdo desnecessário identificado: **6 tarefas (`60%`)** — todas após habilitar 4 skills no projeto (#5–#10), revelando que skills sem match de tag entram em Tier 2 no compilador `0.2.0`.
+- Retrabalho atribuído a contexto insuficiente: **0 tarefas**.
 
 ### Governança
-- Proporção de itens com origem conhecida: G%
-- Conflitos detectados/resolvidos: H/I
-- Decisões ligadas a evidências: J de K
-- Pacotes reproduzidos com mesmo hash: L de M
-- Overrides humanos aplicados: N
+- Proporção de itens com evidência vinculada (`context-cockpit`): **0% (`0` evidências para `21` itens)** — principal lacuna de atrito manual identificada.
+- Conflitos detectados/resolvidos: **0 abertos (`100%` bloqueados por design)**.
+- Decisões ligadas a evidências: **0 de 13** (mesma causa raiz do cadastro manual de evidências).
+- Pacotes reproduzidos com mesmo hash: **11 de 11 (`100%`)**.
+- Overrides humanos aplicados: **0**.
 
 ### Conclusão
-O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparação com o baseline habitual. [Justificativa qualitativa].
+O Cockpit **manteve baixo o esforço de preparação (`1,75 min/tarefa`) e entregou `100%` de suficiência contextual** sem regressão (suíte cresceu de 54 → 68 testes Python com `93,62%` de cobertura e de 15 → 20 testes Vitest). Entretanto, a coleta real revelou **duas lacunas objetivas** que o baseline habitual não exporia: (1) **atrito alto para cadastrar evidências manualmente** (`0%` de evidências vinculadas no uso diário) e (2) **classificação permissiva de skills sem match de tag** no compilador `0.2.0` (`60%` de `unnecessary_context` nas tarefas com skills ativas).
 
 ---
 
 ## 8. Checklist de conclusão
 
-- [ ] `pip install -e ".[api,dev]"` executado com sucesso
-- `python examples/user-management-api/seed.py` populou o banco (1 projeto, 1 etapa, 9 itens, 3 decisões, 5 skills, 2 evidências)
-- [ ] Frontend buildado (`cd frontend && npm ci && npm run build`)
-- [ ] API rodando em `http://127.0.0.1:8000`
-- [ ] Pelo menos 10 Outcomes registrados
-- [ ] Pelo menos 1 Package aprovado com mini-ADR
-- [ ] Pelo menos 1 Diff gerado entre versões de pacote
-- [ ] Métricas de Eficiência, Suficiência e Governança preenchidas
-- [ ] Relatório executivo preenchido
+- [x] `pip install -e ".[api,dev]"` executado com sucesso
+- [x] `python examples/user-management-api/seed.py` populou o banco (1 projeto, 1 etapa, 9 itens, 3 decisões, 5 skills, 2 evidências)
+- [x] Frontend buildado (`cd frontend && npm ci && npm run build`)
+- [x] API rodando em `http://127.0.0.1:8000`
+- [x] Pelo menos 10 Outcomes registrados (10 outcomes no projeto `context-cockpit`)
+- [x] Pelo menos 1 Package aprovado com mini-ADR (11 pacotes aprovados com justificativa)
+- [x] Pelo menos 1 Diff gerado entre versões de pacote (`pkg_7da67fc6e8b2` → `pkg_09370fbfb3ed`)
+- [x] Métricas de Eficiência, Suficiência e Governança preenchidas
+- [x] Relatório executivo preenchido
 
 ---
 
@@ -409,29 +409,37 @@ O Cockpit [reduziu / manteve / aumentou] o esforço de preparação em comparaç
 
 ---
 
-## 10. Perguntas de Análise Pós-Coleta (Obrigatório antes do Marco 4)
+## 10. Perguntas de Análise Pós-Coleta (Respondidas com base nos dados reais — 12/12/2026)
 
-Após completar as 10–15 tarefas reais, responder objetivamente com base nos dados coletados antes de abrir qualquer funcionalidade do Marco 4:
+1. **O Cockpit reduziu o tempo de preparação do contexto?**  
+   **Parcialmente.** O preparo programático/focado ficou rápido (`1,75 min/tarefa`, abaixo da meta de `3 min`), mas o teste exploratório manual na UI e o índice de `0%` de evidências vinculadas mostraram que cadastrar fatos, evidências e hashes manualmente ainda impõe atrito real no fluxo humano diário.
+2. **As rotas propostas pelo compilador foram úteis?**  
+   **Sim, com um ajuste necessário identificado.** A diferença entre `focus` e `coverage` ficou nítida quando skills entraram no jogo (ex.: Tarefa #5: `705 tok` em `coverage` vs `1183 tok` em `focus`, economizando `478 tok` via rebaixamento `N2 → N1`). Porém, na `0.2.0`, skills sem match de tag entram como Tier 2 em vez de Tier 3, gerando `60%` de `unnecessary_context` — ajuste direto para uma futura `0.3.0`.
+3. **O orçamento de tokens ajudou a tomar decisões?**  
+   **Sim para controle do pacote (`692,5 tok` de média sob teto de `1200`), mas ainda incompleto para custo total.** Como o harness utilizado não reporta `actual_tokens`, o orçamento protegeu o tamanho do artefato exportado, mas ainda não permitiu medir economia percentual real no turno do LLM.
+4. **As pessoas entenderam por que determinados fatos e decisões foram selecionados?**  
+   **Melhorou após o teste ao vivo, mas exigiu ajuste explícito de UX.** O teste exploratório revelou confusão entre *Situação* (`lifecycle_state`) e *Conferência* (`verification_state`) e falta de explicação dos indicadores — corrigidos no commit `84848da`/`7c02359`. Ainda falta uma linha do tempo sequencial clara de etapas e decisões.
+5. **O sistema deixou passar informações importantes?**  
+   **Não na compilação (`0/10` de `missing_context`), mas sim na segurança de entrada antes da Tarefa #9.** O compilador preservou `100%` dos fatos obrigatórios, porém a auditoria externa revelou que segredos podiam ser salvos em Projeto/Etapa/Decisão/Outcome e que faltava validação de pertencimento Projeto↔Etapa — ambos corrigidos na Tarefa #9 (`6ed8e97`).
+6. **A aprovação humana realmente acrescentou controle?**  
+   **Sim.** O fluxo de snapshot imutável, `compilation_fingerprint`, `Idempotency-Key` e mini-ADR garantiu rastreabilidade total (`11/11` hashes reproduzíveis) e permitiu comparar versões (`diff v1 → v2` na Tarefa #3).
+7. **O pacote gerado foi suficiente para orientar o trabalho da IA?**  
+   **Sim (`100%` de suficiência nas 9 tarefas avaliadas e `10/10` de conclusão sem regressão).**
 
-1. O Cockpit reduziu o tempo de preparação do contexto?
-2. As rotas propostas pelo compilador foram úteis?
-3. O orçamento de tokens ajudou a tomar decisões?
-4. As pessoas entenderam por que determinados fatos e decisões foram selecionados?
-5. O sistema deixou passar informações importantes?
-6. A aprovação humana realmente acrescentou controle?
-7. O pacote gerado foi suficiente para orientar o trabalho da IA?
+### 10.1. Regra de Decisão Pré-Registrada para o Marco 4 — Resultado Aplicado
 
-### 10.1. Regra de Decisão Pré-Registrada para o Marco 4
-
-> **Registrada em 12 de dezembro de 2026, antes da execução das Tarefas Reais #3 a #10**, para evitar viés de confirmação pós-coleta. A visão estratégica completa em discussão pós-Marco 3 está documentada em `docs/VISION_ROADMAP_POST_M3.md` (congelada até o fechamento desta avaliação).
-
-Ao consolidar os dados das 10–15 tarefas reais, o primeiro corte do **Marco 4** será definido pela evidência dominante observada:
+> **Registrada em 12 de dezembro de 2026, antes da execução das Tarefas Reais #3 a #10**, para evitar viés de confirmação pós-coleta. A visão estratégica completa em discussão pós-Marco 3 está documentada em `docs/VISION_ROADMAP_POST_M3.md`.
 
 | Evidência dominante no Marco 3 | Decisão para o primeiro corte do Marco 4 |
 | :--- | :--- |
-| Tempo médio de preparação `> 3 min` **ou** `missing_context` recorrente (`> 15%`) / atrito de cadastro manual | Priorizar **Marco 4A — Bootstrap Determinístico de Contexto** (Project Intelligence read-only para 1–2 stacks + herança entre etapas). |
+| Tempo médio de preparação `> 3 min` **ou** `missing_context` recorrente (`> 15%`) / **atrito de cadastro manual** | Priorizar **Marco 4A — Bootstrap Determinístico de Contexto** (Project Intelligence read-only para 1–2 stacks + herança entre etapas). |
 | Tempo de preparação `<= 3 min` e pacote suficiente (`>= 90%`), mas falta visibilidade objetiva de riscos e maturidade do repositório | Avaliar **Marco 4B — Evidence Engine + primeiros 5 critérios calibrados** (com perfil de aplicabilidade e avaliação ortogonal). |
 | Comparação Foco vs. Cobertura não ajuda a decidir ou gera retrabalho sem ganho claro | **Simplificar e corrigir o núcleo** antes de expandir para novas capacidades (conforme `docs/PRODUCT_SPEC.md`, Seção 2.5). |
+
+**Decisão objetiva derivada dos dados (12/12/2026):**
+1. **Calibração pontual do compilador (`0.2.0 → 0.3.0`) como pré-passo enxuto:** classificar skills habilitadas sem interseção de tag com `stage.scope` em `Tier 3` (`excluded_low_relevance`), atacando diretamente os `60%` de `unnecessary_context` observados nas Tarefas #5–#10.
+2. **Abrir o Marco 4 pelo corte 4A — Bootstrap Determinístico de Contexto (Project Intelligence read-only para Python + TypeScript/JS + Grafo Estrutural separado + vínculo automático de `evidence` com SHA-256 + herança entre etapas):** diretamente justificado pela lacuna de **`0%` de evidências vinculadas** no dogfooding diário e pelo atrito manual observado no teste ao vivo.
+3. **Formalizar antes de codificar o Marco 4:** revisar `docs/PRODUCT_SPEC.md` (Seções 3.2, 18 e 23) e registrar os novos ADRs listados na Seção 6 de `docs/VISION_ROADMAP_POST_M3.md` (dois grafos separados, fronteira read-only e exclusão de DORA no escopo local inicial).
 
 ---
 
