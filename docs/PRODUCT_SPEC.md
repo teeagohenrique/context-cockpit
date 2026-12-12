@@ -138,7 +138,7 @@ Após o MVP, continuar investindo somente se testes com tarefas reais mostrarem 
 - Um chat ou agente autônomo de programação.
 - Um substituto de Codex, Claude Code, Cursor ou outros harnesses.
 - Um roteador de modelos ou gateway de inferência.
-- Um scanner completo de arquitetura de código.
+- Um scanner completo de arquitetura de código (a inspeção read-only de manifestos e evidências locais é delimitada por `ADR-013` e `ADR-014`, sem competir com analisadores estáticos especializados).
 - Um orquestrador multiagente.
 - Um banco de grafos distribuído.
 - Um instalador automático e irrestrito de skills.
@@ -609,7 +609,7 @@ O MVP só está pronto para validação externa quando o fluxo completo (projeto
 - **Marco 1 — Núcleo determinístico:** `pyproject.toml`, `schema.sql`, modelos Pydantic, repositórios SQLite, compilador de 6 passagens, exportadores JSON/Markdown, diff e suíte Pytest com os 17 cenários passando.
 - **Marco 2 — API local e fatia visual:** FastAPI local (`127.0.0.1`) + React/Vite/Tailwind + Cytoscape.js entregando as 5 telas (com Mapa Vivo e Sala de Decisão).
 - **Marco 3 — Primeira utilização real:** cenário demonstrável (`User Management API`) + 10 a 15 tarefas reais com harness, registro de resultado e relatório de avaliação.
-- **Marco 4 — Captura assistida:** leitura assistida de diff/arquivos selecionados e importação guiada de skill local.
+- **Marco 4 — Bootstrap Determinístico de Contexto (Marco 4A):** leitura read-only de manifestos locais (`pyproject.toml`, `package.json`), tabela própria de candidatos (`ADR-013`), evidências com caminho relativo + SHA-256 sem aprovação em massa (`ADR-014`) e herança entre etapas.
 - **Marco 5 — Integrações e automação:** adaptadores opcionais para telemetria/JSONL e experimentos opcionais assistidos por IA (sempre com fallback determinístico).
 
 ---
@@ -654,6 +654,9 @@ O MVP só está pronto para validação externa quando o fluxo completo (projeto
 | ADR-010 | Sem execução automática de scripts de skills | Reduzir risco da cadeia de suprimentos. | Só com sandbox e modelo de permissão explícito. |
 | ADR-011 | Sem Neo4j/Graph Engine no MVP | Relações pequenas podem viver em SQLite e renderizar em Cytoscape.js. | Consultas/volume excederem a capacidade prática. |
 | ADR-012 | Sem LLM obrigatório no compilador | Integridade e orçamento devem ser previsíveis. | Apenas para funções auxiliares com fallback determinístico. |
+| ADR-013 | Dois grafos separados (Estrutural vs. Governado) | Proteger o Mapa Vivo de ruído e impedir aprovação silenciosa de descobertas (`docs/ADR/ADR-013-dois-grafos-separados.md`). | Reavaliar apenas se o volume estrutural exigir novo motor. |
+| ADR-014 | Fronteira read-only + anti-viés de automação | Reduzir atrito de evidências sem executar código, sem botão "aprovar tudo", com caminhos relativos e bloqueio de `.env`/symlinks (`docs/ADR/ADR-014-fronteira-read-only-e-antivies-automacao.md`). | Ajustar tamanho de lote/regras conforme uso real no Marco 4A. |
+| ADR-015 | Escopo local individual e exclusão de DORA | Evitar telemetria remota prematura e avaliações sem lastro local (`docs/ADR/ADR-015-escopo-local-e-exclusao-dora.md`). | Apenas pós-Marco 6 com adaptadores explícitos autorizados. |
 
 ---
 

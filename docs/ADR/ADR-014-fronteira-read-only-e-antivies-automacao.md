@@ -1,6 +1,6 @@
 # ADR-014: Fronteira Read-Only do Project Intelligence e Mitigação de Viés de Automação
 
-- **Status:** Proposto *(aguardando leitura e aprovação humana antes do Passo 5 / Marco 4A)*
+- **Status:** Aceito *(aprovado em 12 de dezembro de 2026 para abertura do Marco 4A)*
 - **Data:** 12 de dezembro de 2026
 - **Decisores:** Copiloto (autor do projeto) + Engenharia
 - **Princípios relacionados:** Princípio 3 (*O humano decide; o software explica*), Princípio 7 (*Origem rastreável*), Princípio 16 (*Segurança antes de conveniência*), `ADR-003`, `ADR-010`, `ADR-012`

@@ -1,6 +1,6 @@
 # ADR-015: Escopo Local-First Individual e Exclusão de Métricas DORA no Diagnóstico Local
 
-- **Status:** Proposto *(aguardando leitura e aprovação humana antes do Passo 5 / Marco 4A)*
+- **Status:** Aceito *(aprovado em 12 de dezembro de 2026 para abertura do Marco 4A)*
 - **Data:** 12 de dezembro de 2026
 - **Decisores:** Copiloto (autor do projeto) + Engenharia
 - **Princípios relacionados:** Princípio 4 (*Estimar é permitido; afirmar exige medir*), Princípio 5 (*Começar pequeno e local*), `PRODUCT_SPEC.md` Seção 2.1 (*Uso individual local*) e Seção 14 (*Sem telemetria externa*)

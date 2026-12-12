@@ -1,6 +1,6 @@
 # ADR-013: Separação entre Grafo Estrutural Descoberto e Grafo de Conhecimento Governado
 
-- **Status:** Proposto *(aguardando leitura e aprovação humana antes do Passo 5 / Marco 4A)*
+- **Status:** Aceito *(aprovado em 12 de dezembro de 2026 para abertura do Marco 4A)*
 - **Data:** 12 de dezembro de 2026
 - **Decisores:** Copiloto (autor do projeto) + Engenharia
 - **Princípios relacionados:** Princípio 3 (*O humano decide; o software explica*), Princípio 15 (*Reduzir trabalho cognitivo*), `ADR-003` (*Núcleo Python independente da UI*), `ADR-011` (*SQLite + Cytoscape.js sem Graph Engine externo*)
