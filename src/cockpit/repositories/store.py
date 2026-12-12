@@ -7,6 +7,7 @@ import sqlite3
 from typing import Literal
 
 from cockpit.domain.enums import (
+    CandidateStatus,
     ContextItemType,
     ContextRelationType,
     ContextSufficiency,
@@ -28,6 +29,7 @@ from cockpit.domain.models import (
     ContextItemEvidence,
     ContextRelation,
     Decision,
+    DiscoveredCandidate,
     Evidence,
     Outcome,
     Package,
@@ -267,16 +269,17 @@ class CockpitRepository:
             conn.execute(
                 """
                 INSERT INTO evidence (
-                    id, project_id, source_type, locator, commit_sha,
+                    id, project_id, source_type, locator, source_root, commit_sha,
                     content_hash, observed_at, verification_method, notes
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     evidence.id,
                     evidence.project_id,
                     evidence.source_type.value,
                     evidence.locator,
+                    evidence.source_root,
                     evidence.commit_sha,
                     evidence.content_hash,
                     evidence.observed_at,
@@ -769,6 +772,7 @@ class CockpitRepository:
             project_id=row["project_id"],
             source_type=EvidenceSourceType(row["source_type"]),
             locator=row["locator"],
+            source_root=row["source_root"],
             commit_sha=row["commit_sha"],
             content_hash=row["content_hash"],
             observed_at=row["observed_at"],
@@ -885,4 +889,174 @@ class CockpitRepository:
             unnecessary_context=row["unnecessary_context"],
             rework_notes=row["rework_notes"],
             recorded_at=row["recorded_at"],
+        )
+
+    # --- Discovered Candidates (Inventário Estrutural — ADR-013/014) ---
+
+    def upsert_discovered_candidate(self, candidate: DiscoveredCandidate) -> DiscoveredCandidate:
+        """Persiste candidato sem duplicar; dismissed/promoted só reaparecem se excerpt_hash mudar."""
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            existing = conn.execute(
+                """
+                SELECT * FROM discovered_candidates
+                WHERE project_id = ? AND relative_path = ? AND title = ?
+                """,
+                (candidate.project_id, candidate.relative_path, candidate.title),
+            ).fetchone()
+
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO discovered_candidates (
+                        id, project_id, source_root, relative_path, source_hash,
+                        excerpt, excerpt_hash, candidate_type, title, payload_json,
+                        scope_json, status, was_edited, promoted_item_id, evidence_id,
+                        discovered_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        candidate.id,
+                        candidate.project_id,
+                        candidate.source_root,
+                        candidate.relative_path,
+                        candidate.source_hash,
+                        candidate.excerpt,
+                        candidate.excerpt_hash,
+                        candidate.candidate_type.value,
+                        candidate.title,
+                        json.dumps(candidate.payload, ensure_ascii=False, sort_keys=True),
+                        json.dumps(candidate.scope, ensure_ascii=False),
+                        candidate.status.value,
+                        int(candidate.was_edited),
+                        candidate.promoted_item_id,
+                        candidate.evidence_id,
+                        candidate.discovered_at,
+                        now,
+                    ),
+                )
+                return candidate
+
+            if existing["excerpt_hash"] == candidate.excerpt_hash:
+                # Trecho idêntico: preserva status atual (inclusive dismissed/promoted) sem duplicar
+                if existing["source_hash"] != candidate.source_hash:
+                    conn.execute(
+                        "UPDATE discovered_candidates SET source_hash = ?, updated_at = ? WHERE id = ?",
+                        (candidate.source_hash, now, existing["id"]),
+                    )
+                row = conn.execute(
+                    "SELECT * FROM discovered_candidates WHERE id = ?", (existing["id"],)
+                ).fetchone()
+                return self._row_to_discovered_candidate(row)
+
+            # Trecho mudou: atualiza dados e reabre como suggested
+            conn.execute(
+                """
+                UPDATE discovered_candidates
+                SET source_root = ?, source_hash = ?, excerpt = ?, excerpt_hash = ?,
+                    payload_json = ?, scope_json = ?, status = 'suggested', updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    candidate.source_root,
+                    candidate.source_hash,
+                    candidate.excerpt,
+                    candidate.excerpt_hash,
+                    json.dumps(candidate.payload, ensure_ascii=False, sort_keys=True),
+                    json.dumps(candidate.scope, ensure_ascii=False),
+                    now,
+                    existing["id"],
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM discovered_candidates WHERE id = ?", (existing["id"],)
+            ).fetchone()
+            return self._row_to_discovered_candidate(row)
+
+    def get_discovered_candidate(self, candidate_id: str) -> DiscoveredCandidate | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM discovered_candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+        return self._row_to_discovered_candidate(row) if row else None
+
+    def list_discovered_candidates(
+        self, project_id: str, *, status: CandidateStatus | None = None
+    ) -> list[DiscoveredCandidate]:
+        with self.db.transaction() as conn:
+            if status is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM discovered_candidates
+                    WHERE project_id = ? AND status = ?
+                    ORDER BY discovered_at ASC, id ASC
+                    """,
+                    (project_id, status.value),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM discovered_candidates
+                    WHERE project_id = ?
+                    ORDER BY discovered_at ASC, id ASC
+                    """,
+                    (project_id,),
+                ).fetchall()
+        return [self._row_to_discovered_candidate(r) for r in rows]
+
+    def update_discovered_candidate(
+        self,
+        candidate_id: str,
+        *,
+        status: CandidateStatus,
+        was_edited: bool | None = None,
+        promoted_item_id: str | None = None,
+        evidence_id: str | None = None,
+    ) -> DiscoveredCandidate | None:
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            existing = conn.execute(
+                "SELECT * FROM discovered_candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+            if existing is None:
+                return None
+            new_edited = int(was_edited) if was_edited is not None else existing["was_edited"]
+            new_item_id = (
+                promoted_item_id if promoted_item_id is not None else existing["promoted_item_id"]
+            )
+            new_ev_id = evidence_id if evidence_id is not None else existing["evidence_id"]
+            conn.execute(
+                """
+                UPDATE discovered_candidates
+                SET status = ?, was_edited = ?, promoted_item_id = ?, evidence_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status.value, new_edited, new_item_id, new_ev_id, now, candidate_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM discovered_candidates WHERE id = ?", (candidate_id,)
+            ).fetchone()
+        return self._row_to_discovered_candidate(row) if row else None
+
+    @staticmethod
+    def _row_to_discovered_candidate(row: sqlite3.Row) -> DiscoveredCandidate:
+        return DiscoveredCandidate(
+            id=row["id"],
+            project_id=row["project_id"],
+            source_root=row["source_root"],
+            relative_path=row["relative_path"],
+            source_hash=row["source_hash"],
+            excerpt=row["excerpt"],
+            excerpt_hash=row["excerpt_hash"],
+            candidate_type=ContextItemType(row["candidate_type"]),
+            title=row["title"],
+            payload=json.loads(row["payload_json"]),
+            scope=json.loads(row["scope_json"]),
+            status=CandidateStatus(row["status"]),
+            was_edited=bool(row["was_edited"]),
+            promoted_item_id=row["promoted_item_id"],
+            evidence_id=row["evidence_id"],
+            discovered_at=row["discovered_at"],
+            updated_at=row["updated_at"],
         )

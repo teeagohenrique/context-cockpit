@@ -1,0 +1,196 @@
+"""Testes da Primeira Fatia do Marco 4A: leitor read-only de manifestos e promoção humana (ADR-013/014)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from cockpit.domain.enums import (
+    CandidateStatus,
+    LifecycleState,
+    ServiceStatus,
+    VerificationState,
+)
+from cockpit.domain.models import Project
+from cockpit.repositories.database import Database
+from cockpit.repositories.store import CockpitRepository
+from cockpit.services.governance import GovernanceService
+
+
+def _create_sample_repo(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pyproject.toml").write_text(
+        """
+[project]
+name = "sample-app"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2.0", "fastapi>=0.115"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+""".strip(),
+        encoding="utf-8",
+    )
+    fe = root / "frontend"
+    fe.mkdir(exist_ok=True)
+    (fe / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "sample-fe",
+                "version": "1.0.0",
+                "scripts": {"test": "vitest run", "build": "tsc && vite build"},
+                "dependencies": {"react": "^19.0.0", "cytoscape": "^3.30.0"},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    # .env deve ser ignorado silenciosamente (nunca lido como manifesto)
+    (root / ".env").write_text("API_KEY=sk-" + "A" * 24 + "\n", encoding="utf-8")
+
+
+def test_scan_manifests_is_read_only_no_auto_approval_and_no_duplicates(tmp_path: Path) -> None:
+    repo_root = tmp_path / "target_repo"
+    _create_sample_repo(repo_root)
+
+    db = Database(tmp_path / "cockpit.db")
+    store = CockpitRepository(db)
+    gov = GovernanceService(store)
+    project = store.create_project(Project(name="Sample", north_star="Testar 4A"))
+
+    res1 = gov.scan_project_manifests(project.id, repo_root)
+    assert res1.status == ServiceStatus.OK
+    assert res1.data is not None
+    assert len(res1.data) == 5  # 3 de pyproject.toml + 2 de frontend/package.json
+
+    # Zero aprovação automática: context_items permanece vazio
+    assert store.list_context_items(project.id) == []
+    assert all(c.status == CandidateStatus.SUGGESTED for c in res1.data)
+    assert all(c.excerpt != "" and c.excerpt_hash.startswith("sha256:") for c in res1.data)
+
+    # Varredura repetida não duplica candidatos
+    res2 = gov.scan_project_manifests(project.id, repo_root)
+    assert res2.status == ServiceStatus.OK
+    assert len(store.list_discovered_candidates(project.id)) == 5
+
+
+def test_dismissed_stays_dismissed_on_unrelated_change_and_reappears_when_excerpt_changes(
+    tmp_path: Path,
+) -> None:
+    repo_root = tmp_path / "target_repo"
+    _create_sample_repo(repo_root)
+
+    db = Database(tmp_path / "cockpit.db")
+    store = CockpitRepository(db)
+    gov = GovernanceService(store)
+    project = store.create_project(Project(name="Sample", north_star="Testar dismissed"))
+
+    res = gov.scan_project_manifests(project.id, repo_root)
+    assert res.data is not None
+    scripts_cand = next(c for c in res.data if "Comandos de teste e build" in c.title)
+
+    # Descarta o candidato
+    dismiss_res = gov.dismiss_candidate(scripts_cand.id)
+    assert dismiss_res.status == ServiceStatus.OK
+    assert dismiss_res.data is not None and dismiss_res.data.status == CandidateStatus.DISMISSED
+
+    # Altera apenas "version" no package.json (trecho de scripts NÃO mudou)
+    pkg_path = repo_root / "frontend" / "package.json"
+    pkg_data = json.loads(pkg_path.read_text(encoding="utf-8"))
+    pkg_data["version"] = "1.0.1"
+    pkg_path.write_text(json.dumps(pkg_data, indent=2), encoding="utf-8")
+
+    gov.scan_project_manifests(project.id, repo_root)
+    reloaded = store.get_discovered_candidate(scripts_cand.id)
+    assert reloaded is not None
+    assert reloaded.status == CandidateStatus.DISMISSED
+
+    # Agora altera efetivamente o script de build (excerpt_hash mudou) -> deve reaparecer como suggested
+    pkg_data["scripts"]["build"] = "tsc --noEmit && vite build"
+    pkg_path.write_text(json.dumps(pkg_data, indent=2), encoding="utf-8")
+
+    gov.scan_project_manifests(project.id, repo_root)
+    reopened = store.get_discovered_candidate(scripts_cand.id)
+    assert reopened is not None
+    assert reopened.status == CandidateStatus.SUGGESTED
+
+
+def test_promote_records_edits_creates_unverified_item_and_verify_sources_works_from_other_cwd(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo_root = tmp_path / "target_repo"
+    other_cwd = tmp_path / "other_working_dir"
+    other_cwd.mkdir()
+    _create_sample_repo(repo_root)
+
+    db = Database(tmp_path / "cockpit.db")
+    store = CockpitRepository(db)
+    gov = GovernanceService(store)
+    project = store.create_project(Project(name="Sample", north_star="Testar promoção"))
+
+    scan = gov.scan_project_manifests(project.id, repo_root)
+    assert scan.data is not None
+    py_cand = next(c for c in scan.data if "Restrição de runtime Python" in c.title)
+
+    # Promove com edição humana no título -> was_edited deve ficar True
+    prom = gov.promote_candidate(
+        py_cand.id,
+        title="Python >= 3.11 obrigatório (não usar sintaxe mais nova)",
+        mandatory=True,
+    )
+    assert prom.status == ServiceStatus.OK
+    assert prom.data is not None
+    assert prom.data.lifecycle_state == LifecycleState.APPROVED
+    assert prom.data.verification_state == VerificationState.UNVERIFIED
+    assert prom.details["was_edited"] is True
+
+    updated_cand = store.get_discovered_candidate(py_cand.id)
+    assert updated_cand is not None
+    assert updated_cand.status == CandidateStatus.PROMOTED
+    assert updated_cand.was_edited is True
+    assert updated_cand.promoted_item_id == prom.data.id
+
+    # Evidência usa caminho relativo + source_root
+    evidences = store.list_evidence(project.id)
+    assert len(evidences) == 1
+    assert evidences[0].locator == "pyproject.toml"
+    assert evidences[0].source_root == str(repo_root.resolve())
+
+    # verify_local_sources deve funcionar mesmo quando executado a partir de OUTRO cwd!
+    monkeypatch.chdir(other_cwd)
+    assert Path(os.getcwd()).resolve() == other_cwd.resolve()
+    verify_ok = gov.verify_local_sources(project.id)
+    assert verify_ok.status == ServiceStatus.OK
+    assert verify_ok.data == []
+
+    # Se o arquivo mudar, verify_local_sources (ainda de outro cwd) detecta e marca review_required
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "sample-app"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    verify_stale = gov.verify_local_sources(project.id)
+    assert verify_stale.status == ServiceStatus.STALE_SOURCE
+    assert prom.data.id in (verify_stale.data or [])
+
+
+def test_scan_blocks_secrets_inside_manifest(tmp_path: Path) -> None:
+    repo_root = tmp_path / "secret_repo"
+    repo_root.mkdir()
+    fake_secret = "sk-" + "Q1w2E3r4T5" * 3
+    (repo_root / "package.json").write_text(
+        json.dumps({"name": "leaky", "scripts": {"build": f"TOKEN={fake_secret} vite build"}}),
+        encoding="utf-8",
+    )
+
+    db = Database(tmp_path / "cockpit.db")
+    store = CockpitRepository(db)
+    gov = GovernanceService(store)
+    project = store.create_project(Project(name="Leaky", north_star="Segurança"))
+
+    res = gov.scan_project_manifests(project.id, repo_root)
+    assert res.status == ServiceStatus.OK
+    assert res.data == []
+    assert len(res.details["secret_blocked"]) == 1
+    assert store.list_discovered_candidates(project.id) == []

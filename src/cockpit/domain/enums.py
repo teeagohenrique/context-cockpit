@@ -150,3 +150,9 @@ class SnapshotHashStatus(StrEnum):
     VALID = "valid"
     TAMPERED = "tampered"
     LEGACY_UNVERIFIABLE = "legacy_unverifiable"
+
+
+class CandidateStatus(StrEnum):
+    SUGGESTED = "suggested"
+    PROMOTED = "promoted"
+    DISMISSED = "dismissed"

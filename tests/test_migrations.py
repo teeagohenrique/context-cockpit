@@ -21,7 +21,7 @@ def test_fresh_database_initializes_at_v4_and_is_idempotent(tmp_path: Path) -> N
             ).fetchall()
         }
 
-    assert version == 4
+    assert version == 5
     assert {
         "projects",
         "stages",
@@ -36,12 +36,13 @@ def test_fresh_database_initializes_at_v4_and_is_idempotent(tmp_path: Path) -> N
         "package_items",
         "outcomes",
         "approval_idempotency",
+        "discovered_candidates",
     } <= tables
 
-    # Reabrir o banco já em v4 deve ser idempotente
+    # Reabrir o banco já em v5 deve ser idempotente
     db_reopened = Database(db_file)
     with db_reopened.transaction() as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 4
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 5
 
 
 def test_migration_v3_to_v4_preserves_historical_outcomes_as_not_assessed(
@@ -53,6 +54,20 @@ def test_migration_v3_to_v4_preserves_historical_outcomes_as_not_assessed(
     raw = sqlite3.connect(db_file)
     raw.executescript(
         """
+        CREATE TABLE projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL
+        );
+        CREATE TABLE context_items (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL
+        );
+        CREATE TABLE evidence (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            locator TEXT NOT NULL
+        );
         CREATE TABLE outcomes (
             id TEXT PRIMARY KEY,
             package_id TEXT NOT NULL,
@@ -73,10 +88,10 @@ def test_migration_v3_to_v4_preserves_historical_outcomes_as_not_assessed(
     raw.commit()
     raw.close()
 
-    # Abrir via Database deve rodar 004_outcome_sufficiency_and_decision_revocation.sql
+    # Abrir via Database deve rodar 004 e 005 até user_version = 5
     db = Database(db_file)
     with db.transaction() as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 4
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 5
         row = conn.execute(
             "SELECT context_sufficiency, missing_context_categories FROM outcomes WHERE id = 'out_legacy_1';"
         ).fetchone()

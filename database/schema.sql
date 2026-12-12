@@ -2,7 +2,7 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS evidence (
     source_type TEXT NOT NULL
         CHECK (source_type IN ('local_file', 'git_commit', 'url', 'test_run', 'manual_note', 'document')),
     locator TEXT NOT NULL,
+    source_root TEXT NULL,
     commit_sha TEXT NULL,
     content_hash TEXT NULL,
     observed_at TEXT NOT NULL,
@@ -227,3 +228,28 @@ CREATE TABLE IF NOT EXISTS approval_idempotency (
     package_id TEXT NOT NULL REFERENCES packages(id) ON DELETE CASCADE,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS discovered_candidates (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    source_root TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    excerpt TEXT NOT NULL DEFAULT '',
+    excerpt_hash TEXT NOT NULL DEFAULT '',
+    candidate_type TEXT NOT NULL DEFAULT 'hard_fact'
+        CHECK (candidate_type IN ('hard_fact', 'narrative_summary', 'constraint', 'acceptance_criterion')),
+    title TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    scope_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'suggested'
+        CHECK (status IN ('suggested', 'promoted', 'dismissed')),
+    was_edited INTEGER NOT NULL DEFAULT 0,
+    promoted_item_id TEXT NULL REFERENCES context_items(id) ON DELETE SET NULL,
+    evidence_id TEXT NULL REFERENCES evidence(id) ON DELETE SET NULL,
+    discovered_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (project_id, relative_path, title)
+);
+
+CREATE INDEX IF NOT EXISTS idx_discovered_candidates_project ON discovered_candidates(project_id, status);

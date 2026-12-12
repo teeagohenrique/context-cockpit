@@ -8,18 +8,24 @@ from pathlib import Path
 
 from cockpit import COMPILER_VERSION, SCHEMA_VERSION
 from cockpit.domain.enums import (
+    CandidateStatus,
     ContextRelationType,
     ContextSufficiency,
+    EvidenceRelationType,
     EvidenceSourceType,
     LifecycleState,
     PackageStatus,
     RouteType,
     SelectionDecision,
     ServiceStatus,
+    VerificationState,
 )
 from cockpit.domain.models import (
     ContextItem,
+    ContextItemEvidence,
     Decision,
+    DiscoveredCandidate,
+    Evidence,
     Outcome,
     Package,
     PackageDiff,
@@ -31,6 +37,7 @@ from cockpit.domain.models import (
 )
 from cockpit.domain.security import compute_content_hash, compute_file_sha256, detect_secrets
 from cockpit.export.renderer import render_package_markdown
+from cockpit.ingestion.manifest_scanner import scan_project_manifests as _scan_manifests
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.compiler import ContextCompiler
 
@@ -171,9 +178,21 @@ class GovernanceService:
         for ev in evidences:
             if ev.source_type != EvidenceSourceType.LOCAL_FILE or not ev.content_hash:
                 continue
-            path = Path(ev.locator)
             try:
-                source_changed = (not path.is_file()) or (compute_file_sha256(str(path)) != ev.content_hash)
+                if ev.source_root:
+                    root = Path(ev.source_root).resolve(strict=True)
+                    path = (root / ev.locator).resolve(strict=True)
+                    if not path.is_relative_to(root):
+                        source_changed = True
+                    else:
+                        source_changed = (not path.is_file()) or (
+                            compute_file_sha256(str(path)) != ev.content_hash
+                        )
+                else:
+                    path = Path(ev.locator)
+                    source_changed = (not path.is_file()) or (
+                        compute_file_sha256(str(path)) != ev.content_hash
+                    )
             except OSError:
                 source_changed = True
             if source_changed:
@@ -624,6 +643,136 @@ class GovernanceService:
             },
         }
         return ServiceResult(status=ServiceStatus.OK, message="Métricas consolidadas.", data=metrics)
+
+    # --- Marco 4A: Bootstrap Determinístico (ADR-013 e ADR-014) ---
+
+    def scan_project_manifests(
+        self, project_id: str, root_dir: str | Path
+    ) -> ServiceResult[list[DiscoveredCandidate]]:
+        """Executa leitura read-only de pyproject.toml e package.json gravando apenas em discovered_candidates."""
+        if not self.repo.get_project(project_id):
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Projeto não encontrado: {project_id}",
+            )
+        try:
+            report = _scan_manifests(project_id, root_dir)
+        except (OSError, ValueError) as exc:
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message=f"Diretório inválido para varredura: {exc}",
+            )
+
+        persisted = [self.repo.upsert_discovered_candidate(c) for c in report.candidates]
+        return ServiceResult(
+            status=ServiceStatus.OK,
+            message=f"{len(persisted)} candidato(s) processado(s) no inventário estrutural.",
+            data=persisted,
+            details={
+                "source_root": report.source_root,
+                "skipped_files": report.skipped_files,
+                "secret_blocked": report.secret_blocked,
+            },
+        )
+
+    def promote_candidate(
+        self,
+        candidate_id: str,
+        *,
+        stage_id: str | None = None,
+        title: str | None = None,
+        payload: dict | None = None,
+        scope: list[str] | None = None,
+        mandatory: bool = False,
+        author: str = "human",
+    ) -> ServiceResult[ContextItem]:
+        """Promove um candidato individual para context_items (approved + unverified) com Evidence vinculada."""
+        cand = self.repo.get_discovered_candidate(candidate_id)
+        if not cand:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Candidato não encontrado: {candidate_id}",
+            )
+        if cand.status == CandidateStatus.PROMOTED and cand.promoted_item_id:
+            existing_item = self.repo.get_context_item(cand.promoted_item_id)
+            return ServiceResult(
+                status=ServiceStatus.CONFLICT,
+                message="Este candidato já foi promovido anteriormente.",
+                data=existing_item,
+            )
+
+        final_title = title.strip() if title is not None else cand.title
+        final_payload = payload if payload is not None else cand.payload
+        final_scope = scope if scope is not None else cand.scope
+        was_edited = (
+            final_title != cand.title
+            or final_payload != cand.payload
+            or final_scope != cand.scope
+        )
+
+        item = ContextItem(
+            project_id=cand.project_id,
+            stage_id=stage_id,
+            item_type=cand.candidate_type,
+            title=final_title,
+            payload=final_payload,
+            scope=final_scope,
+            lifecycle_state=LifecycleState.APPROVED,
+            verification_state=VerificationState.UNVERIFIED,
+            mandatory=mandatory,
+            author=author,
+        )
+        reg_res = self.register_context_item(item)
+        if reg_res.status != ServiceStatus.OK or reg_res.data is None:
+            return reg_res
+
+        ev = self.repo.create_evidence(
+            Evidence(
+                project_id=cand.project_id,
+                source_type=EvidenceSourceType.LOCAL_FILE,
+                locator=cand.relative_path,
+                source_root=cand.source_root,
+                content_hash=cand.source_hash,
+                verification_method="manifest_scanner_v1",
+                notes=f"Trecho extraído: {cand.excerpt}",
+            )
+        )
+        self.repo.link_evidence(
+            ContextItemEvidence(
+                evidence_id=ev.id,
+                context_item_id=reg_res.data.id,
+                relation_type=EvidenceRelationType.SUPPORTS,
+            )
+        )
+        self.repo.update_discovered_candidate(
+            cand.id,
+            status=CandidateStatus.PROMOTED,
+            was_edited=was_edited,
+            promoted_item_id=reg_res.data.id,
+            evidence_id=ev.id,
+        )
+        return ServiceResult(
+            status=ServiceStatus.OK,
+            message="Candidato promovido com evidência vinculada (verification_state = unverified).",
+            data=reg_res.data,
+            details={"evidence_id": ev.id, "was_edited": was_edited},
+        )
+
+    def dismiss_candidate(self, candidate_id: str) -> ServiceResult[DiscoveredCandidate]:
+        """Descarta um candidato; ele só reaparece se o excerpt_hash do trecho mudar (ADR-013)."""
+        updated = self.repo.update_discovered_candidate(
+            candidate_id, status=CandidateStatus.DISMISSED
+        )
+        if not updated:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Candidato não encontrado: {candidate_id}",
+            )
+        return ServiceResult(
+            status=ServiceStatus.OK,
+            message="Candidato descartado (não reaparecerá enquanto o trecho não mudar).",
+            data=updated,
+        )
 
     @staticmethod
     def _extract_snapshot_hashes(snapshot: dict) -> dict[str, str]:

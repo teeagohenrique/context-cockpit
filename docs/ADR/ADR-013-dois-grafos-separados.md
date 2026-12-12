@@ -30,8 +30,8 @@ Manter **dois grafos/inventários estritamente separados** no domínio e na pers
 | **Ponte entre os dois** | Gera apenas candidatos `suggested` em tabela própria, com evidência e SHA-256 anexados | Só entra em `context_items` (como `approved`, `verification_state = unverified`, com `evidence` vinculada) no momento da promoção explícita pelo humano |
 
 ### Regra de Ciclo de Vida de Candidatos Descartados (`dismissed`)
-- Um candidato marcado como **`dismissed`** pelo humano **não volta a ser sugerido** em re-varreduras futuras enquanto o `content_hash` (SHA-256) do arquivo de origem permanecer igual.
-- Ele só retorna como novo candidato `suggested` se o **`content_hash` da origem mudar**, evitando fadiga de rejeição repetida e aprovação por cansaço.
+- Um candidato marcado como **`dismissed`** pelo humano **não volta a ser sugerido** em re-varreduras futuras enquanto o **`excerpt_hash` (SHA-256 do trecho extraído)** permanecer igual (mantendo o `content_hash` do arquivo inteiro na evidência).
+- Ele só retorna como novo candidato `suggested` se o **`excerpt_hash` do trecho mudar**, evitando fadiga de rejeição repetida quando outra parte não relacionada do arquivo é editada.
 
 ### Critério de Aceite Inegociável (Sem Funil Obrigatório)
 - **Regra:** *"Do projeto aberto ao pacote aprovado sem rodar diagnóstico."*

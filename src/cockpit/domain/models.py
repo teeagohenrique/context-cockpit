@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from cockpit.domain.enums import (
     BlockingCode,
+    CandidateStatus,
     ContextItemType,
     ContextRelationType,
     ContextSufficiency,
@@ -120,6 +121,7 @@ class Evidence(BaseModel):
     project_id: str = Field(min_length=1)
     source_type: EvidenceSourceType
     locator: str = Field(min_length=1)
+    source_root: str | None = None
     commit_sha: str | None = None
     content_hash: str | None = None
     observed_at: str = Field(default_factory=utc_now_iso)
@@ -362,3 +364,27 @@ class ServiceResult(BaseModel, Generic[T]):
     message: str
     data: T | None = None
     details: dict[str, Any] = Field(default_factory=dict)
+
+
+class DiscoveredCandidate(BaseModel):
+    """Candidato descoberto no Inventário Estrutural (separado de context_items — ADR-013/014)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: new_id("cnd"))
+    project_id: str = Field(min_length=1)
+    source_root: str = Field(min_length=1)
+    relative_path: str = Field(min_length=1)
+    source_hash: str = Field(min_length=1)
+    excerpt: str = ""
+    excerpt_hash: str = ""
+    candidate_type: ContextItemType = ContextItemType.HARD_FACT
+    title: str = Field(min_length=1)
+    payload: dict[str, Any]
+    scope: list[str] = Field(default_factory=list)
+    status: CandidateStatus = CandidateStatus.SUGGESTED
+    was_edited: bool = False
+    promoted_item_id: str | None = None
+    evidence_id: str | None = None
+    discovered_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)

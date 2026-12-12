@@ -1051,6 +1051,8 @@ def test_30_migration_runner_upgrades_v2_db_to_v3(tmp_path: Path) -> None:
         CREATE TABLE stages (id TEXT PRIMARY KEY, project_id TEXT, parent_stage_id TEXT, title TEXT, objective TEXT, scope_json TEXT, done_criteria_json TEXT, status TEXT, created_at TEXT, updated_at TEXT);
         CREATE TABLE packages (id TEXT PRIMARY KEY, stage_id TEXT, version INTEGER, route TEXT, schema_version TEXT, compiler_version TEXT, budget_limit INTEGER, fixed_tokens INTEGER, required_tokens INTEGER, estimated_tokens INTEGER, estimator TEXT, precision TEXT, status TEXT, snapshot_json TEXT, markdown_render TEXT, content_hash TEXT, approved_by TEXT, approved_at TEXT, approval_rationale TEXT, overrides_json TEXT, created_at TEXT);
         CREATE TABLE decisions (id TEXT PRIMARY KEY, project_id TEXT, stage_id TEXT, statement TEXT, rationale TEXT, scope_json TEXT, author TEXT, lifecycle_state TEXT, verification_state TEXT, mandatory INTEGER, approved_at TEXT, supersedes_id TEXT, package_id TEXT);
+        CREATE TABLE context_items (id TEXT PRIMARY KEY, project_id TEXT, title TEXT);
+        CREATE TABLE evidence (id TEXT PRIMARY KEY, project_id TEXT, source_type TEXT, locator TEXT);
         CREATE TABLE outcomes (id TEXT PRIMARY KEY, package_id TEXT, harness TEXT, result TEXT, tests_summary TEXT, actual_tokens INTEGER, measurement_source TEXT, missing_context TEXT, unnecessary_context TEXT, rework_notes TEXT, recorded_at TEXT);
         PRAGMA user_version = 2;
         """
@@ -1062,7 +1064,7 @@ def test_30_migration_runner_upgrades_v2_db_to_v3(tmp_path: Path) -> None:
     with db.transaction() as c:
         version = c.execute("PRAGMA user_version;").fetchone()[0]
         cols = {row["name"] for row in c.execute("PRAGMA table_info(outcomes);").fetchall()}
-    assert version == 4
+    assert version == 5
     assert {"prep_time_minutes", "task_label", "alternative_route_note", "context_sufficiency"} <= cols
 
 
@@ -1330,7 +1332,7 @@ def test_36_migration_v3_to_v4_preserves_historical_outcomes_as_not_assessed(tmp
     gov = GovernanceService(repo)
 
     with db.transaction() as c:
-        assert int(c.execute("PRAGMA user_version;").fetchone()[0]) == 4
+        assert int(c.execute("PRAGMA user_version;").fetchone()[0]) == 5
 
     outcomes = repo.list_outcomes("pkg_1")
     assert len(outcomes) == 1
