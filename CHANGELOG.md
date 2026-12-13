@@ -2,6 +2,15 @@
 
 Todas as mudanças notáveis do **Cockpit de Contexto** (`context-cockpit`) são documentadas neste arquivo.
 
+## [v0.4.2] — Em preparação (Hardening Local e Critérios do Marco 5)
+
+### Corrigido e Endurecido
+- **Validação de `Origin` em escritas da API local:** middleware explícito recusa (`403`) requisições `POST`/`PUT`/`PATCH`/`DELETE` com `Origin` externo (mesmo sem `Content-Type`), mantendo aceitas todas as portas locais (`5173`, `8000`, `--port` customizada) e requisições sem `Origin`.
+- **Trava de `--host` não-local no CLI (`python -m cockpit`):** recusa bind fora de loopback (`127.0.0.1`, `localhost`, `::1`) com código de saída `2` a menos que `--allow-non-local` seja passado explicitamente (documentado no `README.md`).
+- **Versão sincronizada para `0.4.2`:** alinhada entre `pyproject.toml`, `src/cockpit/__init__.py`, `frontend/package.json` e `SECURITY.md`.
+- **Critérios pré-registrados do Marco 5 (`docs/PROPOSTA_MARCO_5.md`):** adicionados artefato versionado `benchmarks/marco-5/runs.json` (suportando grupo *Sem Cockpit* e `rework_rounds` numérico), exigência de `task_succeeded` nos dois grupos e faixa explícita de resultado **inconclusivo**.
+- **Clareza no relatório do Marco 4A (`docs/evaluacao-marco-4a.md`):** métrica explicitamente descrita como *"promovidos sem edição com vínculo `SUPPORTS` (`unverified`)"*.
+
 ## [v0.4.1] — 2026-12-12 (Release Técnica do Marco 4A)
 
 Primeira release técnica oficial, encerrando o **Marco 4A — Bootstrap Determinístico de Contexto** (`ADR-013`, `ADR-014`, `ADR-015`) com integridade transacional auditada, smoke suite validada em Windows e fluxo completo de adoção local.

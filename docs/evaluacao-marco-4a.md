@@ -24,7 +24,7 @@ O **Marco 4A** introduziu um scanner estritamente **read-only** (`src/cockpit/in
 | :--- | :---: | :---: |
 | Candidatos extraídos (read-only) | `pyproject.toml` + `frontend/package.json` | **5** (`3` Python + `2` JS/TS) |
 | Candidatos promovidos | Revisão individual (sem aprovação em massa) | **5 / 5 (`100%`)** |
-| Promovidos com evidência `SUPPORTS` | **`>= 80%` (`ADR-014`)** | **5 / 5 (`100%`) — Meta atingida** |
+| Promovidos sem edição com vínculo `SUPPORTS` (`unverified`) | **`>= 80%` (`ADR-014`)** | **5 / 5 (`100%`) — Meta de proveniência atingida** |
 | Taxa de edição (`was_edited` / `payload_edited`) | Observada | `0 / 5` (`0%`) |
 | Taxa de descarte (`dismissed`) | Observada | `0 / 5` (`0%`) |
 | Tempo médio individual de revisão | Cronômetro por candidato (`Ver sugestão` -> decisão) | **`4,86 s`** (mín. `2,3 s`, máx. `8,0 s`, total `24,3 s`) |
@@ -46,7 +46,7 @@ O **Marco 4A** introduziu um scanner estritamente **read-only** (`src/cockpit/in
 ## 3. Análise Honesta e Ressalvas Metodológicas
 
 1. **Salto real de proveniência:** o projeto saiu de **`0%`** de itens com evidência vinculada no Marco 3 para **`5/5` (`100%`)** de itens promovidos com evidência real (caminho relativo + SHA-256) em **`24,3 segundos`** totais, com refresh imediato no **`Mapa Vivo`**.
-2. **Ressalva sobre amostra pequena e viés de automação:** embora a meta de `>= 80%` tenha sido cumprida e todos os 5 candidatos extraídos dos manifestos do próprio `context-cockpit` fossem pertinentes, a amostra teve `n = 5` com **`0%` de edição e `0%` de descarte** (tempos entre `2,3 s` e `8,0 s`). Em repositórios maiores ou com manifestos mais ruidosos, será necessário monitorar se a taxa de descarte/edição sobe naturalmente — evitando que a facilidade da revisão vire aprovação mecânica.
+2. **Ressalva sobre amostra pequena, definição da métrica e viés de automação:** o índice de `5/5` (`100%`) mede **itens promovidos sem edição de payload com vínculo automático `SUPPORTS`** (mantidos em `verification_state = unverified`), e **não** significa que a conferência técnica (`verified`) foi concluída. Além disso, a amostra teve `n = 5` com **`0%` de edição e `0%` de descarte** (tempos entre `2,3 s` e `8,0 s`). Em repositórios maiores ou com manifestos mais ruidosos, será necessário monitorar separadamente a taxa de conferência técnica e a taxa de descarte/edição — evitando que a facilidade da revisão vire aprovação mecânica.
 3. **Integridade transacional validada antes do ensaio:** tanto `promote_candidate_atomic()` quanto o runner de migrações SQLite (`BEGIN IMMEDIATE` / `ROLLBACK`) foram auditados e cobertos por testes de falha intermediária (`82` testes Python, `27` testes Vitest, `ruff` e `vite build` limpos).
 
 ---

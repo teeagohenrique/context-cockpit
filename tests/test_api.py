@@ -513,4 +513,62 @@ def test_api_bootstrap_candidates_scan_review_promote_and_dismiss(tmp_path: Path
     assert after["summary"]["suggested"] == 1
 
 
+def test_api_rejects_cross_origin_write_requests(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "origin_guard.db", port=8009)
+    client = TestClient(app)
+
+    # POST cross-origin externo com JSON -> 403 e não cria projeto
+    bad_json = client.post(
+        "/api/projects",
+        headers={"Origin": "https://evil.example"},
+        json={"name": "Evil", "north_star": "CSRF"},
+    )
+    assert bad_json.status_code == 403
+
+    # POST cross-origin externo sem Content-Type -> 403 (protege independente da versão do FastAPI)
+    bad_raw = client.post(
+        "/api/projects",
+        headers={"Origin": "https://evil.example"},
+        content=b'{"name":"EvilRaw","north_star":"CSRF"}',
+    )
+    assert bad_raw.status_code == 403
+
+    # Outra porta local não autorizada (ex.: 9999 fora de {5173, 8000, 8009}) -> 403
+    bad_local_port = client.post(
+        "/api/projects",
+        headers={"Origin": "http://127.0.0.1:9999"},
+        json={"name": "OtherLocalApp", "north_star": "Bloqueado"},
+    )
+    assert bad_local_port.status_code == 403
+    assert client.get("/api/projects").json() == []
+
+    # POST de origens locais explicitamente permitidas (5173 dev, 8000 padrão, 8009 --port e sem Origin) -> 200
+    for idx, headers in enumerate(
+        [
+            {"Origin": "http://127.0.0.1:5173"},
+            {"Origin": "http://localhost:8000"},
+            {"Origin": "http://127.0.0.1:8009"},
+            {},
+        ],
+        start=1,
+    ):
+        ok_local = client.post(
+            "/api/projects",
+            headers=headers,
+            json={"name": f"Local OK {idx}", "north_star": "Permitido"},
+        )
+        assert ok_local.status_code == 200
+    assert len(client.get("/api/projects").json()) == 4
+
+
+def test_cli_rejects_non_local_host_without_explicit_flag(capsys) -> None:
+    from cockpit.__main__ import main as cli_main
+
+    code = cli_main(["--host", "0.0.0.0"])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "--allow-non-local" in captured.err
+
+
+
 

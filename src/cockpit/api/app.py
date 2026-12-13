@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
@@ -141,8 +141,16 @@ class CandidateDismissRequest(BaseModel):
     review_duration_seconds: float | None = Field(default=None, ge=0)
 
 
-def create_app(db_path: str | Path | None = None) -> FastAPI:
+def create_app(db_path: str | Path | None = None, *, port: int | None = None) -> FastAPI:
     resolved_db = Path(db_path or os.environ.get("COCKPIT_DB_PATH", str(DEFAULT_DB_PATH)))
+    resolved_port = port if port is not None else int(os.environ.get("COCKPIT_PORT", "8000"))
+    allowed_ports = {5173, 8000, resolved_port}
+    allowed_origins = [
+        f"http://{host}:{p}"
+        for host in ("127.0.0.1", "localhost", "[::1]")
+        for p in sorted(allowed_ports)
+    ]
+    allowed_origins_set = set(allowed_origins)
     db = Database(resolved_db)
     repo = CockpitRepository(db)
     compiler = ContextCompiler(repo)
@@ -161,16 +169,24 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-            "http://127.0.0.1:8000",
-            "http://localhost:8000",
-        ],
+        allow_origins=allowed_origins,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
         allow_headers=["Content-Type", "Idempotency-Key"],
     )
+
+    @app.middleware("http")
+    async def reject_cross_origin_writes(request: Request, call_next: Any) -> Any:
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            origin = request.headers.get("origin")
+            if origin and origin not in allowed_origins_set:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": "Origem não permitida para operações de escrita na API local."
+                    },
+                )
+        return await call_next(request)
 
     @app.get("/api/health")
     def health() -> dict[str, str]:

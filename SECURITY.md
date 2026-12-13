@@ -20,7 +20,7 @@ Ou entre em contato diretamente com o mantenedor pelo repositório.
 ## Versões Suportadas
 | Versão | Suportada | Prazo de resposta |
 | :--- | :--- | :--- |
-| 0.1.0 (`main`) | Sim | Até 5 dias úteis |
+| 0.4.x (`main`) | Sim | Até 5 dias úteis |
 
 ## Escaneamento de Segurança
 Este repositório é escaneado continuamente por:
