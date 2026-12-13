@@ -191,11 +191,22 @@ class GovernanceService:
                     "requested_state": lifecycle_state.value,
                 },
             )
-        updated = self.repo.update_context_item_state(
-            item_id,
-            lifecycle_state=lifecycle_state,
-            verification_state=verification_state,
-        )
+        try:
+            updated = self.repo.update_context_item_state(
+                item_id,
+                lifecycle_state=lifecycle_state,
+                verification_state=verification_state,
+                expected_lifecycle_state=existing.lifecycle_state,
+            )
+        except ConcurrentModificationError:
+            return ServiceResult(
+                status=ServiceStatus.CONFLICT,
+                message=(
+                    "O estado do item foi alterado concorrentemente antes da gravação. "
+                    "Recarregue e tente novamente."
+                ),
+                details={"reason": "concurrent_modification", "item_id": existing.id},
+            )
         return ServiceResult(status=ServiceStatus.OK, message="Estado atualizado.", data=updated)
 
     def resolve_item_by_title(self, project_id: str, title: str) -> ServiceResult[ContextItem]:

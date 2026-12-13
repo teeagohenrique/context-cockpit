@@ -758,3 +758,39 @@ def test_p4_patch_item_state_blocks_direct_reactivation_of_superseded_item(tmp_p
     reloaded = store.get_context_item(superseded_item.id)
     assert reloaded is not None
     assert reloaded.lifecycle_state == LifecycleState.SUPERSEDED
+
+
+def test_p4_update_item_state_aborts_on_concurrent_transition_to_superseded(tmp_path: Path) -> None:
+    """Se outra operação mover o item para superseded antes do UPDATE, a atualização retorna CONFLICT."""
+    _, db, store, _, gov, project, stg1, _ = _make_env(tmp_path)
+    item = store.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stg1.id,
+            item_type=ContextItemType.CONSTRAINT,
+            title="Restrição ativa",
+            payload={"rule": "v1"},
+            lifecycle_state=LifecycleState.REVIEW_REQUIRED,
+            mandatory=True,
+        )
+    )
+
+    real_update = store.update_context_item_state
+
+    def _raced_update(*args, **kwargs):
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE context_items SET lifecycle_state = ? WHERE id = ?",
+                (LifecycleState.SUPERSEDED.value, item.id),
+            )
+        return real_update(*args, **kwargs)
+
+    store.update_context_item_state = _raced_update  # type: ignore[method-assign]
+
+    res = gov.update_context_item_state(item.id, lifecycle_state=LifecycleState.APPROVED)
+    assert res.status == ServiceStatus.CONFLICT
+    assert res.details.get("reason") == "concurrent_modification"
+
+    persisted = store.get_context_item(item.id)
+    assert persisted is not None
+    assert persisted.lifecycle_state == LifecycleState.SUPERSEDED

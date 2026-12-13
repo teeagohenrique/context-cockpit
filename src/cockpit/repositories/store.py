@@ -193,23 +193,51 @@ class CockpitRepository:
         item_id: str,
         lifecycle_state: LifecycleState | None = None,
         verification_state: VerificationState | None = None,
+        *,
+        expected_lifecycle_state: LifecycleState | None = None,
     ) -> ContextItem | None:
-        current = self.get_context_item(item_id)
-        if not current:
-            return None
-        new_lifecycle = lifecycle_state or current.lifecycle_state
-        new_verif = verification_state or current.verification_state
         now = utc_now_iso()
         with self.db.transaction() as conn:
-            conn.execute(
-                """
-                UPDATE context_items
-                SET lifecycle_state = ?, verification_state = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (new_lifecycle.value, new_verif.value, now, item_id),
-            )
-        return self.get_context_item(item_id)
+            row = conn.execute(
+                "SELECT * FROM context_items WHERE id = ?", (item_id,)
+            ).fetchone()
+            if not row:
+                return None
+            current = self._row_to_context_item(row)
+            new_lifecycle = lifecycle_state or current.lifecycle_state
+            new_verif = verification_state or current.verification_state
+            if expected_lifecycle_state is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE context_items
+                    SET lifecycle_state = ?, verification_state = ?, updated_at = ?
+                    WHERE id = ? AND lifecycle_state = ?
+                    """,
+                    (
+                        new_lifecycle.value,
+                        new_verif.value,
+                        now,
+                        item_id,
+                        expected_lifecycle_state.value,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise ConcurrentModificationError(
+                        f"Conflito concorrente: estado do item '{item_id}' mudou antes da gravação."
+                    )
+            else:
+                conn.execute(
+                    """
+                    UPDATE context_items
+                    SET lifecycle_state = ?, verification_state = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_lifecycle.value, new_verif.value, now, item_id),
+                )
+            updated_row = conn.execute(
+                "SELECT * FROM context_items WHERE id = ?", (item_id,)
+            ).fetchone()
+        return self._row_to_context_item(updated_row) if updated_row else None
 
     # --- Decisions ---
 
