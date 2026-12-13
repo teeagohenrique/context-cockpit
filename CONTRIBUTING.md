@@ -25,7 +25,7 @@ python -m cockpit
 4. **Build Frontend:** `npm --prefix frontend run build`
 5. **Segurança:** não inclua credenciais, tokens, `.env` ou o banco local `data/cockpit.db` no commit.
 6. **Documentação:** atualize `docs/` ou `database/migrations/README.md` se alterar contratos ou schema SQLite.
-7. **Dependências de CI (`requirements-ci.txt`):** se alterar dependências em `pyproject.toml`, regenere `requirements-ci.txt` com hashes SHA-256 (`uv pip compile` com `--universal --generate-hashes --python-version 3.11`, incluindo `setuptools>=68.0`) e confirme `pytest tests/test_pinned_dependencies.py`.
+7. **Dependências de CI (`requirements-ci.txt`):** se alterar dependências em `pyproject.toml`, regenere `requirements-ci.txt` com `uv pip compile pyproject.toml requirements-ci-build.in --extra api --extra dev --universal --generate-hashes --python-version 3.11 --no-annotate -o requirements-ci.txt` e confirme `pytest tests/test_pinned_dependencies.py`.
 
 ## Reportando vulnerabilidades
 Não abra issues públicas para falhas de segurança. Siga as instruções em [SECURITY.md](SECURITY.md).
