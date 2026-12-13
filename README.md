@@ -12,32 +12,39 @@ Camada local-first de governança de conhecimento para desenvolvimento assistido
 - [Especificação de Produto e Engenharia (v1.1)](docs/PRODUCT_SPEC.md)
 - [Modelo de Domínio e Contratos](docs/DOMAIN_MODEL.md)
 - [ADR-002 — Interface Web Local e Mapa Vivo](docs/ADR/ADR-002-interface-web-mapa-vivo.md)
-- [Política de Segurança](SECURITY.md)
+- [Avaliação do Marco 3](docs/evaluacao-marco-3.md) e [Avaliação do Marco 4A (`ADR-014`)](docs/evaluacao-marco-4a.md)
+- [Guia de Contribuição](CONTRIBUTING.md), [Código de Conduta](CODE_OF_CONDUCT.md) e [Política de Segurança](SECURITY.md)
 
-## Como rodar localmente (3 passos)
+## Como rodar localmente
 
-### 1. Instalar dependências Python e popular o cenário demonstrável (`User Management API`)
+### Primeira instalação (uma única vez)
 ```bash
 pip install -e ".[api,dev]"
-python examples/user-management-api/seed.py
+cd frontend && npm ci && npm run build && cd ..
 ```
+*(Opcional: para popular o cenário demonstrável `User Management API`, execute `python examples/user-management-api/seed.py`.)*
 
-### 2. Gerar o build do frontend (React + Vite + Cytoscape.js)
+### Iniciar no dia a dia (1 comando)
 ```bash
-cd frontend
-npm ci
-npm run build
-cd ..
+python -m cockpit --open
 ```
+*(Ou simplesmente `cockpit --open` após o `pip install -e ".[api,dev]"`.)*
 
-### 3. Iniciar o servidor local (API + Interface em uma única porta)
-```bash
-python -m uvicorn cockpit.api.app:app --host 127.0.0.1 --port 8000
-```
 Acesse **http://127.0.0.1:8000** no navegador. Nenhuma API key de LLM é necessária.
+
+## Backup e Restauração Local (Windows / SQLite)
+Todos os seus projetos, etapas, decisões, pacotes e resultados ficam em um único arquivo local: `data/cockpit.db` (ignorado pelo Git).
+- **Backup rápido (PowerShell):** encerre o servidor (`Ctrl+C`) e execute:
+  ```powershell
+  Copy-Item data\cockpit.db "data\cockpit-backup-$(Get-Date -Format yyyyMMdd-HHmm).db"
+  ```
+- **Restauração:** encerre o servidor e substitua `data\cockpit.db` pela cópia desejada.
+- **Migrações:** ao atualizar o repositório, o Cockpit aplica migrações SQLite automaticamente de forma atômica via `PRAGMA user_version`.
 
 ## Testes e Lint
 ```bash
-pytest -v --cov=cockpit
+pytest -v --cov=cockpit --cov-fail-under=80
 ruff check src tests examples
+npm --prefix frontend test -- --run
+npm --prefix frontend run build
 ```
