@@ -31,6 +31,12 @@ interface Props {
   onRouteChange: (route: "focus" | "coverage") => void;
   onBudgetChange: (limit: number) => void;
   onUpdateItemState: (itemId: string, state: string) => Promise<void>;
+  onConfirmItemEvidence?: (itemId: string) => Promise<{
+    status: string;
+    message: string;
+    details?: { before?: string; after?: string | null; reason?: string; selector?: string };
+  }>;
+  onRetireItem?: (itemId: string, rationale: string) => Promise<void>;
   onRevokeDecision?: (decisionId: string, rationale: string) => Promise<void>;
   onGoToDecisionRoom?: () => void;
 }
@@ -68,6 +74,8 @@ export function ContextGraphView({
   onRouteChange,
   onBudgetChange,
   onUpdateItemState,
+  onConfirmItemEvidence,
+  onRetireItem,
   onRevokeDecision,
   onGoToDecisionRoom,
 }: Props) {
@@ -87,11 +95,24 @@ export function ContextGraphView({
   const [revokingOpen, setRevokingOpen] = useState(false);
   const [revokeRationale, setRevokeRationale] = useState("");
   const [revokingBusy, setRevokingBusy] = useState(false);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [retireOpen, setRetireOpen] = useState(false);
+  const [retireRationale, setRetireRationale] = useState("");
+  const [retireBusy, setRetireBusy] = useState(false);
+  const [revalFeedback, setRevalFeedback] = useState<{
+    status: string;
+    message: string;
+    before?: string;
+    after?: string | null;
+  } | null>(null);
   const [showLegendGuide, setShowLegendGuide] = useState(false);
 
   useEffect(() => {
     setRevokingOpen(false);
     setRevokeRationale("");
+    setRevalFeedback(null);
+    setRetireOpen(false);
+    setRetireRationale("");
   }, [selectedNodeId]);
 
   useEffect(() => {
@@ -867,6 +888,115 @@ export function ContextGraphView({
                       >
                         <Ban className="h-3.5 w-3.5" /> {t.graph.revokeItem}
                       </button>
+                    </div>
+                  )}
+
+                {selectedNode.nodeType !== "stage" &&
+                  selectedNode.nodeType !== "skill" &&
+                  selectedNode.nodeType !== "evidence" &&
+                  selectedNode.nodeType !== "decision" &&
+                  selectedNode.lifecycleState === "review_required" &&
+                  onConfirmItemEvidence && (
+                    <div className="space-y-2 rounded-lg border border-brand-500/40 bg-brand-600/10 p-2.5 text-[11px]">
+                      <button
+                        type="button"
+                        disabled={confirmBusy}
+                        onClick={async () => {
+                          setConfirmBusy(true);
+                          setRevalFeedback(null);
+                          try {
+                            const res = await onConfirmItemEvidence(selectedNode.id);
+                            setRevalFeedback({
+                              status: res.status,
+                              message: res.message,
+                              before: res.details?.before,
+                              after: res.details?.after,
+                            });
+                          } finally {
+                            setConfirmBusy(false);
+                          }
+                        }}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-md bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-brand-500 disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" /> Continua válido
+                      </button>
+                      {revalFeedback && (
+                        <div
+                          className={`space-y-1.5 rounded-md border p-2 ${
+                            revalFeedback.status === "ok"
+                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+                              : "border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200"
+                          }`}
+                        >
+                          <p className="font-medium">{revalFeedback.message}</p>
+                          {(revalFeedback.before !== undefined || revalFeedback.after !== undefined) && (
+                            <div className="space-y-1 font-mono text-[10px]">
+                              <div className="rounded bg-canvas p-1.5">
+                                <span className="font-semibold text-ink-muted">Antes: </span>
+                                <span className="text-ink-primary">{revalFeedback.before ?? "—"}</span>
+                              </div>
+                              <div className="rounded bg-canvas p-1.5">
+                                <span className="font-semibold text-ink-muted">Depois: </span>
+                                <span className="text-ink-primary">
+                                  {revalFeedback.after ?? "Trecho removido do arquivo"}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {onRetireItem && (
+                        <div className="border-t border-borderSubtle pt-2">
+                          {!retireOpen ? (
+                            <button
+                              type="button"
+                              onClick={() => setRetireOpen(true)}
+                              className="flex w-full items-center justify-center gap-1.5 rounded-md border border-borderSubtle bg-canvas px-3 py-1.5 text-xs font-medium text-ink-primary hover:border-brand-500"
+                            >
+                              Aposentar item (trecho removido)
+                            </button>
+                          ) : (
+                            <div className="space-y-1.5">
+                              <textarea
+                                value={retireRationale}
+                                onChange={(e) => setRetireRationale(e.target.value)}
+                                rows={2}
+                                placeholder="Explique por que este item está sendo aposentado..."
+                                className="w-full rounded-md border border-borderSubtle bg-canvas px-2 py-1.5 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
+                              />
+                              <div className="flex gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={!retireRationale.trim() || retireBusy}
+                                  onClick={async () => {
+                                    setRetireBusy(true);
+                                    try {
+                                      await onRetireItem(selectedNode.id, retireRationale.trim());
+                                      setRetireOpen(false);
+                                      setRetireRationale("");
+                                    } finally {
+                                      setRetireBusy(false);
+                                    }
+                                  }}
+                                  className="flex-1 rounded-md bg-brand-600 py-1.5 text-[11px] font-semibold text-white hover:bg-brand-500 disabled:opacity-40"
+                                >
+                                  Confirmar aposentadoria
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRetireOpen(false);
+                                    setRetireRationale("");
+                                  }}
+                                  className="rounded-md border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs text-ink-secondary"
+                                >
+                                  {t.common.cancel}
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
 

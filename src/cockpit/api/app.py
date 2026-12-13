@@ -268,6 +268,26 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
             raise HTTPException(status_code=404, detail="Item não encontrado.")
         return updated.model_dump()
 
+    @app.post("/api/items/{item_id}/confirm-evidence")
+    def confirm_item_evidence(item_id: str) -> Any:
+        res = gov.confirm_item_evidence_revalidation(item_id, actor="human")
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        if res.status.value == "conflict":
+            return JSONResponse(status_code=409, content=res.model_dump())
+        return res.model_dump()
+
+    @app.post("/api/items/{item_id}/retire")
+    def retire_item(item_id: str, body: DecisionRevokeRequest) -> dict[str, Any]:
+        res = gov.retire_context_item(item_id, rationale=body.rationale, actor="human")
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        if res.status.value == "conflict":
+            raise HTTPException(status_code=409, detail=res.message)
+        if res.status.value == "invalid_input":
+            raise HTTPException(status_code=422, detail=res.message)
+        return res.model_dump()
+
     @app.get("/api/projects/{project_id}/decisions")
     def list_decisions(project_id: str) -> list[dict[str, Any]]:
         return [d.model_dump() for d in repo.list_decisions(project_id)]

@@ -75,6 +75,22 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ lifecycle_state }),
     }),
+  confirmItemEvidence: async (itemId: string) => {
+    const res = await fetch(`${BASE}/items/${itemId}/confirm-evidence`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+    });
+    return (await res.json()) as {
+      status: string;
+      message: string;
+      details?: { before?: string; after?: string | null; reason?: string; selector?: string };
+    };
+  },
+  retireItem: (itemId: string, rationale: string) =>
+    request(`/items/${itemId}/retire`, {
+      method: "POST",
+      body: JSON.stringify({ rationale }),
+    }),
   getStageGraph: (stageId: string, budgetLimit: number, route: "focus" | "coverage") =>
     request<StageGraphResponse>(
       `/stages/${stageId}/graph?budget_limit=${budgetLimit}&route=${route}`

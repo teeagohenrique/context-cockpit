@@ -76,7 +76,7 @@ def _setup_repo_with_skills(tmp_path: Path) -> tuple[CockpitRepository, ContextC
 
 
 def test_compiler_v03_excludes_off_scope_skills_and_allows_manual_override(tmp_path: Path) -> None:
-    assert COMPILER_VERSION == "0.3.0"
+    assert COMPILER_VERSION == "0.4.0"
     _, compiler, stage, matching_skill, off_scope_skill = _setup_repo_with_skills(tmp_path)
 
     for route in (RouteType.FOCUS, RouteType.COVERAGE):

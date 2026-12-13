@@ -280,9 +280,10 @@ class CockpitRepository:
                 """
                 INSERT INTO evidence (
                     id, project_id, source_type, locator, source_root, commit_sha,
-                    content_hash, observed_at, verification_method, notes
+                    content_hash, observed_at, verification_method, notes,
+                    selector, excerpt_hash, revalidated_by, revalidated_at, previous_content_hash
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     evidence.id,
@@ -295,6 +296,11 @@ class CockpitRepository:
                     evidence.observed_at,
                     evidence.verification_method,
                     evidence.notes,
+                    evidence.selector,
+                    evidence.excerpt_hash,
+                    evidence.revalidated_by,
+                    evidence.revalidated_at,
+                    evidence.previous_content_hash,
                 ),
             )
         return evidence
@@ -342,6 +348,106 @@ class CockpitRepository:
                 (evidence_id,),
             ).fetchall()
         return [self._row_to_evidence_link(r) for r in rows]
+
+    def list_evidence_for_context_item(self, context_item_id: str) -> list[Evidence]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT e.* FROM evidence e
+                JOIN context_item_evidence cie ON cie.evidence_id = e.id
+                WHERE cie.context_item_id = ?
+                ORDER BY e.observed_at ASC, e.id ASC
+                """,
+                (context_item_id,),
+            ).fetchall()
+        return [self._row_to_evidence(r) for r in rows]
+
+    def revalidate_item_evidence_atomic(
+        self,
+        *,
+        item_id: str,
+        evidence_updates: list[tuple[str, str | None, str | None, str | None]],
+        actor: str,
+    ) -> ContextItem | None:
+        """Atualiza hashes/auditoria das evidências e restaura SOMENTE o item alvo em transação única."""
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            for ev_id, new_content_hash, new_excerpt_hash, prev_content_hash in evidence_updates:
+                conn.execute(
+                    """
+                    UPDATE evidence
+                    SET content_hash = ?, excerpt_hash = COALESCE(?, excerpt_hash),
+                        revalidated_by = ?, revalidated_at = ?, previous_content_hash = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_content_hash,
+                        new_excerpt_hash,
+                        actor,
+                        now,
+                        prev_content_hash,
+                        ev_id,
+                    ),
+                )
+            conn.execute(
+                """
+                UPDATE context_items
+                SET lifecycle_state = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (LifecycleState.APPROVED.value, now, item_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM context_items WHERE id = ?", (item_id,)
+            ).fetchone()
+        return self._row_to_context_item(row) if row else None
+
+    def retire_context_item_atomic(
+        self,
+        *,
+        retired_item_id: str,
+        successor_item: ContextItem,
+    ) -> ContextItem:
+        """Aposenta um item marcando-o como superseded e criando um sucessor explicativo em transação única."""
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO context_items (
+                    id, project_id, stage_id, item_type, title, payload_json, scope_json,
+                    lifecycle_state, verification_state, mandatory, author, version,
+                    supersedes_id, content_hash, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    successor_item.id,
+                    successor_item.project_id,
+                    successor_item.stage_id,
+                    successor_item.item_type.value,
+                    successor_item.title,
+                    json.dumps(successor_item.payload, sort_keys=True, ensure_ascii=False),
+                    json.dumps(successor_item.scope, ensure_ascii=False),
+                    successor_item.lifecycle_state.value,
+                    successor_item.verification_state.value,
+                    int(successor_item.mandatory),
+                    successor_item.author,
+                    successor_item.version,
+                    successor_item.supersedes_id,
+                    successor_item.content_hash,
+                    successor_item.created_at,
+                    successor_item.updated_at,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE context_items
+                SET lifecycle_state = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (LifecycleState.SUPERSEDED.value, now, retired_item_id),
+            )
+        return successor_item
 
     # --- Relations ---
 
@@ -778,6 +884,7 @@ class CockpitRepository:
 
     @staticmethod
     def _row_to_evidence(row: sqlite3.Row) -> Evidence:
+        keys = set(row.keys())
         return Evidence(
             id=row["id"],
             project_id=row["project_id"],
@@ -789,6 +896,13 @@ class CockpitRepository:
             observed_at=row["observed_at"],
             verification_method=row["verification_method"],
             notes=row["notes"],
+            selector=row["selector"] if "selector" in keys else None,
+            excerpt_hash=row["excerpt_hash"] if "excerpt_hash" in keys else None,
+            revalidated_by=row["revalidated_by"] if "revalidated_by" in keys else None,
+            revalidated_at=row["revalidated_at"] if "revalidated_at" in keys else None,
+            previous_content_hash=(
+                row["previous_content_hash"] if "previous_content_hash" in keys else None
+            ),
         )
 
     @staticmethod
@@ -1129,9 +1243,10 @@ class CockpitRepository:
                 """
                 INSERT INTO evidence (
                     id, project_id, source_type, locator, source_root, commit_sha,
-                    content_hash, observed_at, verification_method, notes
+                    content_hash, observed_at, verification_method, notes,
+                    selector, excerpt_hash, revalidated_by, revalidated_at, previous_content_hash
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     evidence.id,
@@ -1144,6 +1259,11 @@ class CockpitRepository:
                     evidence.observed_at,
                     evidence.verification_method,
                     evidence.notes,
+                    evidence.selector,
+                    evidence.excerpt_hash,
+                    evidence.revalidated_by,
+                    evidence.revalidated_at,
+                    evidence.previous_content_hash,
                 ),
             )
             conn.execute(

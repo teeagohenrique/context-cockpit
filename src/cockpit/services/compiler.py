@@ -247,10 +247,42 @@ class ContextCompiler:
         eligible_decisions: dict[str, Decision] = {}
         eligible_skills: dict[str, Skill] = {}
 
+        # ADR-016: itens superseded com sucessor aprovado (direto ou transitivo A -> B -> C) não bloqueiam
+        items_by_id = {i.id: i for i in all_items}
+        superseded_with_approved_successor: set[str] = set()
+        for i in all_items:
+            if i.lifecycle_state == LifecycleState.APPROVED and i.supersedes_id:
+                curr: str | None = i.supersedes_id
+                seen: set[str] = set()
+                while curr and curr not in seen:
+                    seen.add(curr)
+                    superseded_with_approved_successor.add(curr)
+                    parent = items_by_id.get(curr)
+                    curr = parent.supersedes_id if parent else None
+
         for item in all_items:
             if item.stage_id is not None and item.stage_id != stage.id:
                 continue
             if item.lifecycle_state == LifecycleState.APPROVED:
+                # Registros históricos de aposentadoria destravam o item substituído, mas não consomem tokens no pacote
+                if (
+                    item.item_type == ContextItemType.NARRATIVE_SUMMARY
+                    and isinstance(item.payload, dict)
+                    and item.payload.get("retired_item_id")
+                ):
+                    candidates.append(
+                        CompilationCandidate(
+                            entity_type="context_item",
+                            entity_id=item.id,
+                            title=item.title,
+                            decision=SelectionDecision.EXCLUDED,
+                            reason_code=ReasonCode.DUPLICATE_OR_SUPERSEDED,
+                            reason_text="Registro histórico de aposentadoria (não entra no pacote da IA).",
+                            estimated_tokens=self._estimate_context_item(item),
+                            origin=item.author,
+                        )
+                    )
+                    continue
                 eligible_items[item.id] = item
                 continue
             reason_code, reason_text = self._ineligible_reason(item.lifecycle_state)
@@ -268,7 +300,12 @@ class ContextCompiler:
                         item.id,
                     )
             elif is_required_by_stage:
-                if item.lifecycle_state in (LifecycleState.REVOKED, LifecycleState.SUPERSEDED):
+                if (
+                    item.lifecycle_state == LifecycleState.SUPERSEDED
+                    and item.id in superseded_with_approved_successor
+                ):
+                    pass
+                elif item.lifecycle_state in (LifecycleState.REVOKED, LifecycleState.SUPERSEDED):
                     add_blocker(
                         BlockingCode.MANDATORY_REVOKED,
                         f"Item obrigatório '{item.title}' ({item.id}) está em estado '{item.lifecycle_state.value}'.",

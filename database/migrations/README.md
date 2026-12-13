@@ -12,4 +12,5 @@ O versionamento do schema SQLite segue `PRAGMA user_version` e é aplicado autom
 - **v4 (`004_outcome_sufficiency_and_decision_revocation.sql`):** adiciona `context_sufficiency` e `missing_context_categories` em `outcomes`, além de `revocation_rationale` e `revoked_at` em `decisions`.
 - **v5 (`005_discovered_candidates.sql`):** cria a tabela `discovered_candidates` para o inventário estrutural read-only separado (`ADR-013`).
 - **v6 (`006_project_source_root.sql`):** adiciona `source_root` em `projects` para persistir a pasta raiz autorizada pelo usuário (`ADR-014`).
-- **v7 (`007_candidate_review_duration.sql` — atual):** adiciona `review_duration_seconds` e `payload_edited` em `discovered_candidates` para métricas do ensaio do Marco 4A.
+- **v7 (`007_candidate_review_duration.sql`):** adiciona `review_duration_seconds` e `payload_edited` em `discovered_candidates` para métricas do ensaio do Marco 4A.
+- **v8 (`008_evidence_excerpt_and_revalidation.sql` — atual):** adiciona `selector`, `excerpt_hash`, `revalidated_by`, `revalidated_at` e `previous_content_hash` em `evidence` com backfill conservador a partir de `discovered_candidates` (`ADR-016`).
