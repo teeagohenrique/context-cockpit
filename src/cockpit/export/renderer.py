@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from typing import Any, Protocol
 
 from cockpit import COMPILER_VERSION, SCHEMA_VERSION
@@ -242,6 +243,14 @@ def verify_snapshot_hash(snapshot: dict[str, Any]) -> bool:
     return verify_snapshot_integrity(snapshot) == SnapshotHashStatus.VALID
 
 
+_UNTRUSTED_SKILL_CLOSE_RE = re.compile(r"</\s*untrusted_skill\s*>", re.IGNORECASE)
+
+
+def _neutralize_untrusted_skill_close_tags(text: str) -> str:
+    """Neutraliza fechamentos </untrusted_skill> (case-insensitive e com espaços)."""
+    return _UNTRUSTED_SKILL_CLOSE_RE.sub(lambda m: f"&lt;{m.group(0)[1:-1]}&gt;", text)
+
+
 def render_package_markdown(snapshot: dict[str, Any]) -> str:
     """Projeta o snapshot canônico em Markdown fiel (fatos rígidos em bloco JSON sem paráfrase)."""
     lines: list[str] = [
@@ -313,8 +322,8 @@ def render_package_markdown(snapshot: dict[str, Any]) -> str:
             else:
                 lines.append("")
                 lines.append(f"<untrusted_skill name=\"{skl['name']}\">")
-                # Neutraliza tentativa da skill fechar o próprio bloco delimitador
-                safe_body = skl["body_markdown"].replace("</untrusted_skill>", "&lt;/untrusted_skill&gt;")
+                # Neutraliza tentativa da skill fechar o próprio bloco delimitador (case-insensitive)
+                safe_body = _neutralize_untrusted_skill_close_tags(skl["body_markdown"])
                 lines.append(safe_body)
                 lines.append("</untrusted_skill>")
             lines.append("")

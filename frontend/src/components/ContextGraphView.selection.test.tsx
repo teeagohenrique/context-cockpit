@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ContextGraphView } from "./ContextGraphView";
+import { I18nProvider } from "../contexts/I18nContext";
 import type { GraphNode, StageGraphResponse } from "../types";
 
 const cy = vi.hoisted(() => ({
@@ -179,5 +180,157 @@ describe("ContextGraphView — painel de detalhes", () => {
     fireEvent.click(screen.getByRole("button", { name: /Confirmar aposentadoria/i }));
 
     expect(onRetireItem).toHaveBeenCalledWith("ctx_1", "Trecho removido do pyproject.toml");
+  });
+
+  it("exibe Hash da fonte (Hash SHA-256 registrado / Sem hash) em vez de Conferido para nós de evidência", () => {
+    const evHashed: GraphNode = {
+      id: "evd_hashed",
+      label: "Ev: pyproject.toml",
+      nodeType: "evidence",
+      lifecycleState: "captured",
+      verificationState: "not_applicable",
+      hashState: "hashed",
+      mandatory: false,
+      selected: true,
+      reasonCode: "supports",
+      reasonText: "Fonte (local_file): pyproject.toml",
+      estimatedTokens: 0,
+      details: {},
+    };
+    const evUnhashed: GraphNode = {
+      ...evHashed,
+      id: "evd_unhashed",
+      label: "Ev: README.md",
+      hashState: "unhashed",
+      reasonText: "Fonte (local_file): README.md",
+    };
+
+    renderView(makeGraph([evHashed, evUnhashed]));
+
+    tapNode(evHashed);
+    expect(screen.getByText("Hash da fonte")).toBeInTheDocument();
+    expect(screen.getByText("Hash SHA-256 registrado")).toBeInTheDocument();
+    expect(
+      screen.getByText(/não valida o arquivo atual nem confere o conteúdo/i)
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Conferido")).not.toBeInTheDocument();
+    expect(screen.queryByText("hashed")).not.toBeInTheDocument();
+
+    tapNode(evUnhashed);
+    expect(screen.getByText("Hash da fonte")).toBeInTheDocument();
+    expect(screen.getByText("Sem hash registrado")).toBeInTheDocument();
+    expect(screen.queryByText("Conferido")).not.toBeInTheDocument();
+    expect(screen.queryByText("unhashed")).not.toBeInTheDocument();
+  });
+
+  it("mantém o bloco Conferência quando hashState é null em nó de evidência", () => {
+    const ev: GraphNode = {
+      id: "evd_null",
+      label: "Ev: legado",
+      nodeType: "evidence",
+      lifecycleState: "captured",
+      verificationState: "not_applicable",
+      hashState: null,
+      mandatory: false,
+      selected: true,
+      reasonCode: "supports",
+      reasonText: "Fonte (local_file): legado",
+      estimatedTokens: 0,
+      details: {},
+    };
+
+    renderView(makeGraph([ev]));
+    tapNode(ev);
+
+    expect(screen.queryByText("Hash da fonte")).not.toBeInTheDocument();
+    expect(screen.queryByText("Hash SHA-256 registrado")).not.toBeInTheDocument();
+    expect(screen.queryByText("Sem hash registrado")).not.toBeInTheDocument();
+    expect(screen.getByText("Não se aplica")).toBeInTheDocument();
+    expect(screen.getByText(/Comprovação técnica por evidência ou teste/i)).toBeInTheDocument();
+  });
+
+  it("mantém o bloco Conferência quando a propriedade hashState está ausente em nó de evidência", () => {
+    const ev: GraphNode = {
+      id: "evd_absent",
+      label: "Ev: sem hashState",
+      nodeType: "evidence",
+      lifecycleState: "captured",
+      verificationState: "not_applicable",
+      mandatory: false,
+      selected: true,
+      reasonCode: "supports",
+      reasonText: "Fonte (local_file): sem hashState",
+      estimatedTokens: 0,
+      details: {},
+    };
+    expect("hashState" in ev).toBe(false);
+
+    renderView(makeGraph([ev]));
+    tapNode(ev);
+
+    expect(screen.queryByText("Hash da fonte")).not.toBeInTheDocument();
+    expect(screen.queryByText("Hash SHA-256 registrado")).not.toBeInTheDocument();
+    expect(screen.queryByText("Sem hash registrado")).not.toBeInTheDocument();
+    expect(screen.getByText("Não se aplica")).toBeInTheDocument();
+    expect(screen.getByText(/Comprovação técnica por evidência ou teste/i)).toBeInTheDocument();
+  });
+
+  it("exibe Source hash com valores e explicação em inglês quando o idioma é en", () => {
+    const previousLocale = window.localStorage.getItem("cockpit_locale");
+    const previousLang = document.documentElement.getAttribute("lang");
+    const evHashed: GraphNode = {
+      id: "evd_hashed_en",
+      label: "Ev: pyproject.toml",
+      nodeType: "evidence",
+      lifecycleState: "captured",
+      verificationState: "not_applicable",
+      hashState: "hashed",
+      mandatory: false,
+      selected: true,
+      reasonCode: "supports",
+      reasonText: "Source (local_file): pyproject.toml",
+      estimatedTokens: 0,
+      details: {},
+    };
+    const evUnhashed: GraphNode = { ...evHashed, id: "evd_unhashed_en", hashState: "unhashed" };
+
+    try {
+      window.localStorage.setItem("cockpit_locale", "en");
+      render(
+        <I18nProvider>
+          <ContextGraphView
+            graph={makeGraph([evHashed, evUnhashed])}
+            route="focus"
+            budgetLimit={1200}
+            onRouteChange={vi.fn()}
+            onBudgetChange={vi.fn()}
+            onUpdateItemState={vi.fn()}
+          />
+        </I18nProvider>
+      );
+
+      tapNode(evHashed);
+      expect(screen.getByText("Source hash")).toBeInTheDocument();
+      expect(screen.getByText("SHA-256 hash recorded")).toBeInTheDocument();
+      expect(screen.getByText(/does not validate the current file or verify content/i)).toBeInTheDocument();
+      expect(screen.queryByText("Hash SHA-256 registrado")).not.toBeInTheDocument();
+      expect(screen.queryByText("hashed")).not.toBeInTheDocument();
+
+      tapNode(evUnhashed);
+      expect(screen.getByText("No hash recorded")).toBeInTheDocument();
+      expect(screen.queryByText("Sem hash registrado")).not.toBeInTheDocument();
+      expect(screen.queryByText("unhashed")).not.toBeInTheDocument();
+    } finally {
+      if (previousLocale === null) {
+        window.localStorage.removeItem("cockpit_locale");
+      } else {
+        window.localStorage.setItem("cockpit_locale", previousLocale);
+      }
+      if (previousLang === null) {
+        document.documentElement.removeAttribute("lang");
+      } else {
+        document.documentElement.setAttribute("lang", previousLang);
+      }
+    }
   });
 });
