@@ -322,31 +322,35 @@ class GovernanceService:
                 )
             else:
                 # Se a evidência veio do manifest_scanner mas não pôde receber backfill de excerpt_hash
-                # (ex.: rescan pré-migração sobrescreveu discovered_candidates), ainda validamos contra evidence.notes.
-                if ev.verification_method == "manifest_scanner_v1" and ev.notes.startswith(
-                    "Trecho extraído: "
-                ):
-                    orig_excerpt = ev.notes.removeprefix("Trecho extraído: ")
-                    inferred_sel = infer_manifest_selector(ev.locator, item.title, orig_excerpt)
-                    if inferred_sel:
-                        _, current_excerpt, _ = extract_manifest_selector_excerpt(
-                            path, ev.locator, inferred_sel
-                        )
-                        if current_excerpt != orig_excerpt:
-                            return ServiceResult(
-                                status=ServiceStatus.CONFLICT,
-                                message=(
-                                    f"O trecho original em '{ev.locator}' mudou ou foi removido. "
-                                    "Substitua ou aposente o item em vez de confirmar o antigo."
-                                ),
-                                details={
-                                    "reason": "excerpt_changed",
-                                    "evidence_id": ev.id,
-                                    "selector": inferred_sel,
-                                    "before": orig_excerpt,
-                                    "after": current_excerpt,
-                                },
+                # (ex.: rescan pré-migração sobrescreveu discovered_candidates), validamos contra evidence.notes
+                # tanto em itens não editados ("Trecho extraído: ") quanto editados ("Trecho original: ").
+                if ev.verification_method == "manifest_scanner_v1":
+                    orig_excerpt: str | None = None
+                    if "Trecho extraído: " in ev.notes:
+                        orig_excerpt = ev.notes.split("Trecho extraído: ", 1)[1]
+                    elif "Trecho original: " in ev.notes:
+                        orig_excerpt = ev.notes.split("Trecho original: ", 1)[1]
+                    if orig_excerpt is not None:
+                        inferred_sel = infer_manifest_selector(ev.locator, item.title, orig_excerpt)
+                        if inferred_sel:
+                            _, current_excerpt, _ = extract_manifest_selector_excerpt(
+                                path, ev.locator, inferred_sel
                             )
+                            if current_excerpt != orig_excerpt:
+                                return ServiceResult(
+                                    status=ServiceStatus.CONFLICT,
+                                    message=(
+                                        f"O trecho original em '{ev.locator}' mudou ou foi removido. "
+                                        "Substitua ou aposente o item em vez de confirmar o antigo."
+                                    ),
+                                    details={
+                                        "reason": "excerpt_changed",
+                                        "evidence_id": ev.id,
+                                        "selector": inferred_sel,
+                                        "before": orig_excerpt,
+                                        "after": current_excerpt,
+                                    },
+                                )
                 try:
                     current_file_hash = compute_file_sha256(str(path))
                 except OSError:

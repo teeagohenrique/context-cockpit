@@ -264,6 +264,25 @@ class ContextCompiler:
             if item.stage_id is not None and item.stage_id != stage.id:
                 continue
             if item.lifecycle_state == LifecycleState.APPROVED:
+                # Registros históricos de aposentadoria destravam o item substituído, mas não consomem tokens no pacote
+                if (
+                    item.item_type == ContextItemType.NARRATIVE_SUMMARY
+                    and isinstance(item.payload, dict)
+                    and item.payload.get("retired_item_id")
+                ):
+                    candidates.append(
+                        CompilationCandidate(
+                            entity_type="context_item",
+                            entity_id=item.id,
+                            title=item.title,
+                            decision=SelectionDecision.EXCLUDED,
+                            reason_code=ReasonCode.DUPLICATE_OR_SUPERSEDED,
+                            reason_text="Registro histórico de aposentadoria (não entra no pacote da IA).",
+                            estimated_tokens=self._estimate_context_item(item),
+                            origin=item.author,
+                        )
+                    )
+                    continue
                 eligible_items[item.id] = item
                 continue
             reason_code, reason_text = self._ineligible_reason(item.lifecycle_state)

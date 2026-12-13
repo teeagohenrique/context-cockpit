@@ -73,31 +73,31 @@ SET
         WHEN EXISTS (
             SELECT 1 FROM discovered_candidates dc
             WHERE dc.evidence_id = evidence.id
-              AND evidence.notes = 'Trecho extraído: ' || dc.excerpt
+              AND (evidence.notes = 'Trecho extraído: ' || dc.excerpt OR evidence.notes LIKE '%Trecho original: ' || dc.excerpt)
               AND dc.excerpt LIKE 'requires-python = %'
         ) THEN 'pyproject.requires-python'
         WHEN EXISTS (
             SELECT 1 FROM discovered_candidates dc
             WHERE dc.evidence_id = evidence.id
-              AND evidence.notes = 'Trecho extraído: ' || dc.excerpt
+              AND (evidence.notes = 'Trecho extraído: ' || dc.excerpt OR evidence.notes LIKE '%Trecho original: ' || dc.excerpt)
               AND dc.excerpt LIKE 'dependencies = %'
         ) THEN 'pyproject.dependencies'
         WHEN EXISTS (
             SELECT 1 FROM discovered_candidates dc
             WHERE dc.evidence_id = evidence.id
-              AND evidence.notes = 'Trecho extraído: ' || dc.excerpt
+              AND (evidence.notes = 'Trecho extraído: ' || dc.excerpt OR evidence.notes LIKE '%Trecho original: ' || dc.excerpt)
               AND dc.title LIKE 'Configuração de testes e lint Python%'
         ) THEN 'pyproject.quality'
         WHEN EXISTS (
             SELECT 1 FROM discovered_candidates dc
             WHERE dc.evidence_id = evidence.id
-              AND evidence.notes = 'Trecho extraído: ' || dc.excerpt
+              AND (evidence.notes = 'Trecho extraído: ' || dc.excerpt OR evidence.notes LIKE '%Trecho original: ' || dc.excerpt)
               AND dc.title LIKE 'Comandos de teste e build%'
         ) THEN 'package.scripts'
         WHEN EXISTS (
             SELECT 1 FROM discovered_candidates dc
             WHERE dc.evidence_id = evidence.id
-              AND evidence.notes = 'Trecho extraído: ' || dc.excerpt
+              AND (evidence.notes = 'Trecho extraído: ' || dc.excerpt OR evidence.notes LIKE '%Trecho original: ' || dc.excerpt)
               AND dc.title LIKE 'Dependências principais JS/TS%'
         ) THEN 'package.dependencies'
         ELSE NULL
@@ -105,13 +105,13 @@ SET
     excerpt_hash = (
         SELECT dc.excerpt_hash FROM discovered_candidates dc
         WHERE dc.evidence_id = evidence.id
-          AND evidence.notes = 'Trecho extraído: ' || dc.excerpt
+          AND (evidence.notes = 'Trecho extraído: ' || dc.excerpt OR evidence.notes LIKE '%Trecho original: ' || dc.excerpt)
         LIMIT 1
     )
 WHERE EXISTS (
     SELECT 1 FROM discovered_candidates dc
     WHERE dc.evidence_id = evidence.id
-      AND evidence.notes = 'Trecho extraído: ' || dc.excerpt
+      AND (evidence.notes = 'Trecho extraído: ' || dc.excerpt OR evidence.notes LIKE '%Trecho original: ' || dc.excerpt)
 );
 UPDATE evidence SET excerpt_hash = NULL WHERE selector IS NULL;
 PRAGMA user_version = 8;

@@ -583,3 +583,92 @@ def test_removed_excerpt_can_be_unblocked_via_api_retire_without_store(tmp_path:
     assert app_res["status"] == "ok"
 
 
+def test_v7_edited_item_compares_against_original_excerpt_in_notes(tmp_path: Path) -> None:
+    """RED final 1: item editado (notes 'Derivado... Trecho original: X') com rescan v7->v8 recusa confirmar."""
+    repo_root = tmp_path / "edited_legacy_repo"
+    repo_root.mkdir()
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "edited-legacy"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n',
+        encoding="utf-8",
+    )
+
+    db_file = tmp_path / "edited_legacy_v7.db"
+    db_init = Database(db_file)
+    store_init = CockpitRepository(db_init)
+    project = store_init.create_project(
+        Project(name="Edited Legacy", north_star="Não liberar editado stale", source_root=str(repo_root))
+    )
+    gov_init = GovernanceService(store_init, ContextCompiler(store_init))
+    gov_init.scan_project_manifests(project.id, repo_root)
+    req_cand = next(
+        c for c in store_init.list_discovered_candidates(project.id) if "requires-python" in c.excerpt
+    )
+    # Promove EDITANDO o payload -> notes fica "Derivado ... Trecho original: requires-python = \">=3.11\""
+    prom = gov_init.promote_candidate(
+        req_cand.id,
+        stage_id=None,
+        payload={"requires_python": ">=3.11", "nota": "editado pelo humano"},
+    )
+    assert prom.data is not None
+    old_item_id = prom.data.id
+
+    # Muda para >=3.12 e faz rescan ANTES da migração
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "edited-legacy"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    gov_init.scan_project_manifests(project.id, repo_root)
+
+    raw = sqlite3.connect(db_file)
+    for col in ("selector", "excerpt_hash", "revalidated_by", "revalidated_at", "previous_content_hash"):
+        raw.execute(f"ALTER TABLE evidence DROP COLUMN {col};")
+    raw.execute("PRAGMA user_version = 7;")
+    raw.commit()
+    raw.close()
+
+    # Migra v7 -> v8
+    db_v8 = Database(db_file)
+    store_v8 = CockpitRepository(db_v8)
+    gov_v8 = GovernanceService(store_v8, ContextCompiler(store_v8))
+
+    ver = gov_v8.verify_local_sources(project.id)
+    assert ver.status == ServiceStatus.STALE_SOURCE
+    assert old_item_id in (ver.data or [])
+
+    # "Continua válido" DEVE recusar com CONFLICT comparando contra o Trecho original em notes!
+    conf = gov_v8.confirm_item_evidence_revalidation(old_item_id, actor="human")
+    assert conf.status == ServiceStatus.CONFLICT
+
+
+def test_retirement_successor_stays_in_history_and_is_excluded_from_compiled_package(
+    tmp_path: Path,
+) -> None:
+    """RED final 2: o registro de aposentadoria destrava a etapa, mas não entra no pacote compilado."""
+    repo_root, _, store, compiler, gov, project, stage = _setup_project_with_pyproject(
+        tmp_path,
+        '[project]\nname = "retire-clean"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n',
+    )
+    req_cand = next(
+        c for c in store.list_discovered_candidates(project.id) if "requires-python" in c.excerpt
+    )
+    prom = gov.promote_candidate(req_cand.id, stage_id=None)
+    assert prom.data is not None
+    item_id = prom.data.id
+
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "retire-clean"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    gov.verify_local_sources(project.id)
+    ret = gov.retire_context_item(item_id, rationale="Restrição removida do projeto.")
+    assert ret.status == ServiceStatus.OK and ret.data is not None
+    retire_record_id = ret.data.id
+
+    comp = compiler.compile_route(stage.id, RouteType.FOCUS, 1200)
+    assert comp.can_approve is True
+    included_ids = {c.entity_id for c in comp.candidates if c.decision.value == "included"}
+    assert retire_record_id not in included_ids
+    assert "Aposentadoria:" not in comp.markdown_render
+
+
+
