@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import threading
 import time
@@ -39,9 +40,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.host not in _LOOPBACK_HOSTS:
+        print(
+            f"Erro de segurança: --host '{args.host}' não é permitido porque a API local "
+            "não possui autenticação. Use apenas endereços de loopback (127.0.0.1, localhost ou ::1).",
+            file=sys.stderr,
+        )
+        return 2
 
     try:
         import uvicorn
@@ -62,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
 
         threading.Thread(target=_open_later, daemon=True).start()
 
+    os.environ["COCKPIT_PORT"] = str(args.port)
     uvicorn.run(
         "cockpit.api.app:app",
         host=args.host,

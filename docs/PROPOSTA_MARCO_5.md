@@ -25,8 +25,8 @@ Até a `v0.4.1`, o Cockpit provou governança determinística de contexto (Marco
 3. **Entrega 3 — Núcleo de Maturidade Calibrado (5 critérios):** avaliação ortogonal em 3 perguntas com `catalog_version`, snapshots versionados e benchmark nos 3 repositórios reais.
 4. **Entrega 4 — Recomendações explicáveis (somente após validação):** sugestões aprovadas humanamente com base em evidências repetíveis — nunca ajuste automático silencioso do compilador ou de scores.
 
-### 2.1. Núcleo de Maturidade Calibrado (Exatamente 5 Critérios)
-Cada critério responde separadamente às **3 perguntas ortogonais** (`VISION_ROADMAP_POST_M3.md`, Seção 4.1): *(1) Aplica-se ao perfil?* -> *(2) Há evidência suficiente?* -> *(3) Resultado (`atendido` / `parcial` / `não atendido`)*.
+### 2.1. Núcleo de Indicadores de Maturidade Verificáveis (Exatamente 5 Critérios)
+Estes 5 itens representam **indicadores de maturidade verificáveis** de forma determinística (e não garantia absoluta de qualidade comprovada). Cada critério responde separadamente às **3 perguntas ortogonais** (`VISION_ROADMAP_POST_M3.md`, Seção 4.1): *(1) Aplica-se ao perfil?* -> *(2) Há evidência suficiente?* -> *(3) Resultado (`atendido` / `parcial` / `não atendido`)*.
 
 | # | Critério | Evidência Determinística Local (Read-only) | Origem Declarada |
 | :---: | :--- | :--- | :--- |
@@ -58,11 +58,12 @@ Para validar o Marco 5 sem viés pós-coleta, ficam congelados os seguintes crit
 - **Meta de precisão:** taxa de falsos positivos `<= 10%` nos 3 repositórios reais e `100%` de reprodutibilidade determinística (mesmo hash de avaliação em execuções repetidas e entre SOs).
 
 ### 3.2. Benchmark Comparativo de Valor (Com Cockpit vs. Sem Cockpit)
-- **Protocolo pareado:** mínimo de **6 tarefas reais** executadas em harness que reporte `actual_tokens` observados (3 tarefas com pacote aprovado pelo Cockpit vs. 3 tarefas equivalentes sem Cockpit, ou pares A/B controlados), registrando:
-  - `actual_tokens` consumidos no turno;
-  - Número de rodadas de retrabalho até todos os testes passarem;
-  - `missing_context` e `unnecessary_context`.
-- **Honestidade de resultado:** se o ganho não se confirmar em `actual_tokens` ou retrabalho, o relatório registrará o resultado real sem maquiagem e redirecionará o roadmap.
+- **Protocolo pareado:** mínimo de **6 tarefas reais** executadas em harness que **comprovadamente informe `actual_tokens` reais** via telemetria/API (pré-requisito obrigatório antes de iniciar a coleta, pois no Marco 3 houve `0/10` medições). Serão 3 tarefas com pacote aprovado pelo Cockpit vs. 3 tarefas equivalentes sem Cockpit (pares A/B controlados).
+- **Onde registrar o grupo "Sem Cockpit" e o retrabalho numérico:** como a tabela operacional `outcomes` exige `package_id TEXT NOT NULL`, as execuções pareadas (tanto *Com Cockpit* quanto *Sem Cockpit*) serão registradas em um artefato versionado e auditável no repositório (`benchmarks/marco-5/runs.json`), contendo obrigatoriamente `actual_tokens` (inteiro), `rework_rounds` (inteiro numérico de rodadas até todos os testes passarem), `missing_context`, `unnecessary_context` e `task_succeeded` (`bool`).
+- **Limiar pré-registrado de sucesso, inconclusivo e falha honesta:**
+  - **Ganho real comprovado:** exige `task_succeeded = true` em ambos os grupos pareados (sem piorar a taxa de conclusão) **e** (redução **`>= 20%`** na mediana de `actual_tokens` sem aumentar `rework_rounds` **ou** redução **`>= 30%`** em `rework_rounds` sem aumentar `actual_tokens`). Ganho em uma métrica só vale se a outra não piorar.
+  - **Falha honesta (admitir que não economizou):** redução **`< 10%`** em `actual_tokens` (**incluindo qualquer aumento de tokens**) sem redução em `rework_rounds`, ou piora na taxa de `task_succeeded` com Cockpit. Nesse caso, o relatório registrará o resultado real sem maquiagem e redirecionará o roadmap.
+  - **Inconclusivo:** qualquer resultado intermediário que não atenda aos critérios de ganho real nem aos de falha honesta (por exemplo, redução entre `10%` e `19,9%` em `actual_tokens` sem redução `>= 30%` em retrabalho, ou trade-off entre melhora em uma métrica e piora na outra), exigindo nova rodada com amostra maior antes de declarar conclusão.
 
 ---
 

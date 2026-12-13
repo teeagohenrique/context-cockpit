@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "context-cockpit"
-version = "0.1.0"
+version = "0.4.2"
 description = "Camada local-first de governança de contexto e compilação determinística para desenvolvimento assistido por IA."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -14,7 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 api = [
-    "fastapi>=0.115,<1.0",
+    "fastapi>=0.115.12,<1.0",
     "uvicorn[standard]>=0.32,<1.0",
 ]
 dev = [

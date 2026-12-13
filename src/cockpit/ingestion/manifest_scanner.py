@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tomllib
 from dataclasses import dataclass, field
@@ -10,7 +11,7 @@ from typing import Any
 
 from cockpit.domain.enums import CandidateStatus, ContextItemType
 from cockpit.domain.models import DiscoveredCandidate
-from cockpit.domain.security import compute_content_hash, compute_file_sha256, detect_secrets
+from cockpit.domain.security import compute_content_hash, detect_secrets
 
 _IGNORED_DIRS: frozenset[str] = frozenset(
     {".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", ".mypy_cache", ".pytest_cache"}
@@ -116,8 +117,8 @@ def _extract_from_pyproject(
     project_id: str, source_root: str, file_path: Path, relative_path: str
 ) -> tuple[list[DiscoveredCandidate], list[str]]:
     raw_bytes = file_path.read_bytes()
+    file_hash = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
     data: dict[str, Any] = tomllib.loads(raw_bytes.decode("utf-8"))
-    file_hash = compute_file_sha256(str(file_path))
 
     proj = data.get("project", {}) if isinstance(data.get("project"), dict) else {}
     tool = data.get("tool", {}) if isinstance(data.get("tool"), dict) else {}
@@ -193,11 +194,12 @@ def _extract_from_pyproject(
 def _extract_from_package_json(
     project_id: str, source_root: str, file_path: Path, relative_path: str
 ) -> tuple[list[DiscoveredCandidate], list[str]]:
-    raw_loaded = json.loads(file_path.read_text(encoding="utf-8"))
+    raw_bytes = file_path.read_bytes()
+    file_hash = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+    raw_loaded = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(raw_loaded, dict):
         raise ValueError("package.json deve conter um objeto JSON na raiz.")
     data: dict[str, Any] = raw_loaded
-    file_hash = compute_file_sha256(str(file_path))
 
     candidates: list[DiscoveredCandidate] = []
     blocked: list[str] = []
