@@ -561,13 +561,13 @@ def test_api_rejects_cross_origin_write_requests(tmp_path: Path) -> None:
     assert len(client.get("/api/projects").json()) == 4
 
 
-def test_cli_rejects_non_local_host_without_explicit_flag(capsys) -> None:
+def test_cli_rejects_non_local_host(capsys) -> None:
     from cockpit.__main__ import main as cli_main
 
     code = cli_main(["--host", "0.0.0.0"])
     captured = capsys.readouterr()
     assert code == 2
-    assert "--allow-non-local" in captured.err
+    assert "loopback" in captured.err.lower()
 
 
 

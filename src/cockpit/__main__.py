@@ -37,11 +37,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Abre automaticamente a interface no navegador padrão.",
     )
-    parser.add_argument(
-        "--allow-non-local",
-        action="store_true",
-        help="Permite bind fora de loopback (127.0.0.1/localhost). Use apenas em rede confiável.",
-    )
     return parser
 
 
@@ -52,18 +47,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.host not in _LOOPBACK_HOSTS and not args.allow_non_local:
+    if args.host not in _LOOPBACK_HOSTS:
         print(
-            f"Erro de segurança: --host '{args.host}' expõe a API local fora de loopback. "
-            "Use 127.0.0.1 (padrão) ou informe --allow-non-local explicitamente.",
+            f"Erro de segurança: --host '{args.host}' não é permitido porque a API local "
+            "não possui autenticação. Use apenas endereços de loopback (127.0.0.1, localhost ou ::1).",
             file=sys.stderr,
         )
         return 2
-    if args.host not in _LOOPBACK_HOSTS:
-        print(
-            f"AVISO: expondo Cockpit em '{args.host}' (--allow-non-local ativo).",
-            file=sys.stderr,
-        )
 
     try:
         import uvicorn

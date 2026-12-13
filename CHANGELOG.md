@@ -5,10 +5,11 @@ Todas as mudanças notáveis do **Cockpit de Contexto** (`context-cockpit`) são
 ## [v0.4.2] — Em preparação (Hardening Local e Critérios do Marco 5)
 
 ### Corrigido e Endurecido
-- **Validação de `Origin` em escritas da API local:** middleware explícito recusa (`403`) requisições `POST`/`PUT`/`PATCH`/`DELETE` com `Origin` externo (mesmo sem `Content-Type`), mantendo aceitas todas as portas locais (`5173`, `8000`, `--port` customizada) e requisições sem `Origin`.
-- **Trava de `--host` não-local no CLI (`python -m cockpit`):** recusa bind fora de loopback (`127.0.0.1`, `localhost`, `::1`) com código de saída `2` a menos que `--allow-non-local` seja passado explicitamente (documentado no `README.md`).
+- **Validação estrita de `Origin` e CORS na API local:** middleware explícito e `CORSMiddleware` aceitam apenas origens locais nas portas `5173`, `8000` e a porta definida em `--port` (`COCKPIT_PORT`), além de requisições sem `Origin`; origens externas (com ou sem `Content-Type`) e outras portas locais recebem `403`.
+- **Bloqueio estrito de `--host` não-local no CLI (`python -m cockpit`):** recusa qualquer bind fora de loopback (`127.0.0.1`, `localhost`, `::1`) com código de saída `2` (a API local não possui autenticação).
+- **Leitura única de bytes e SHA-256 em `manifest_scanner.py`:** elimina janela de leitura dupla entre parsing e cálculo de hash de `pyproject.toml` e `package.json`.
 - **Versão sincronizada para `0.4.2`:** alinhada entre `pyproject.toml`, `src/cockpit/__init__.py`, `frontend/package.json` e `SECURITY.md`.
-- **Critérios pré-registrados do Marco 5 (`docs/PROPOSTA_MARCO_5.md`):** adicionados artefato versionado `benchmarks/marco-5/runs.json` (suportando grupo *Sem Cockpit* e `rework_rounds` numérico), exigência de `task_succeeded` nos dois grupos e faixa explícita de resultado **inconclusivo**.
+- **Critérios pré-registrados do Marco 5 (`docs/PROPOSTA_MARCO_5.md`):** adicionados `benchmarks/marco-5/runs.json` (grupo *Sem Cockpit* + `rework_rounds` numérico), exigência de `task_succeeded` nos dois grupos, proteção contra piora cruzada de métricas e classificação explícita **`Inconclusivo`**.
 - **Clareza no relatório do Marco 4A (`docs/evaluacao-marco-4a.md`):** métrica explicitamente descrita como *"promovidos sem edição com vínculo `SUPPORTS` (`unverified`)"*.
 
 ## [v0.4.1] — 2026-12-12 (Release Técnica do Marco 4A)

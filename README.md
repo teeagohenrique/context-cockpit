@@ -30,7 +30,7 @@ python -m cockpit --open
 ```
 *(Ou simplesmente `cockpit --open` após o `pip install -e ".[api,dev]"`.)*
 
-Por segurança, o servidor aceita por padrão apenas endereços de loopback (`127.0.0.1`, `localhost`, `::1`). Para expor em outra interface de rede confiável, é obrigatório informar `--allow-non-local` explicitamente (ex.: `python -m cockpit --host 0.0.0.0 --allow-non-local`).
+Por segurança, o servidor aceita exclusivamente endereços de loopback (`127.0.0.1`, `localhost` ou `::1`) e recusa qualquer `--host` externo, pois a API local não possui autenticação.
 
 Acesse **http://127.0.0.1:8000** no navegador. Nenhuma API key de LLM é necessária.
 
