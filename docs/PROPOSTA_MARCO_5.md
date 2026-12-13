@@ -15,7 +15,15 @@ Até a `v0.4.1`, o Cockpit provou governança determinística de contexto (Marco
 
 ---
 
-## 2. Escopo Fechado do Marco 5
+## 2. Escopo Fechado e Sequência de Entregas do Marco 5
+
+> **Governança de execução:** **1 branch + 1 Pull Request por entrega pequena**, com ADR atualizado antes de qualquer mudança no modelo de dados ou compilador. Como o modelo de `outcomes` (`actual_tokens`, `measurement_source`, `missing_context`, `unnecessary_context`, `rework_notes`) e a coleta pós-execução na aba **`Resultados`** já existem na `v0.4.1`, o Marco 5 parte diretamente da camada de histórico comparável.
+
+### Sequência ordenada de entregas
+1. **Entrega 1 — Histórico comparável de `outcomes`:** consultas por etapa, rota, pacote e tipo de contexto + comparação `estimated_tokens` vs. `actual_tokens` e itens mais recorrentes em `unnecessary_context` / `missing_context_categories` (somente leitura sobre o compilador).
+2. **Entrega 2 — Benchmark pareado reproduzível:** execução do protocolo **Com Cockpit vs. Sem Cockpit** com templates de tarefa e comandos versionados no repositório.
+3. **Entrega 3 — Núcleo de Maturidade Calibrado (5 critérios):** avaliação ortogonal em 3 perguntas com `catalog_version`, snapshots versionados e benchmark nos 3 repositórios reais.
+4. **Entrega 4 — Recomendações explicáveis (somente após validação):** sugestões aprovadas humanamente com base em evidências repetíveis — nunca ajuste automático silencioso do compilador ou de scores.
 
 ### 2.1. Núcleo de Maturidade Calibrado (Exatamente 5 Critérios)
 Cada critério responde separadamente às **3 perguntas ortogonais** (`VISION_ROADMAP_POST_M3.md`, Seção 4.1): *(1) Aplica-se ao perfil?* -> *(2) Há evidência suficiente?* -> *(3) Resultado (`atendido` / `parcial` / `não atendido`)*.
