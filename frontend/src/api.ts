@@ -86,10 +86,10 @@ export const api = {
       details?: { before?: string; after?: string | null; reason?: string; selector?: string };
     };
   },
-  retireItem: (itemId: string, rationale: string) =>
+  retireItem: (itemId: string, rationale: string, stageId?: string) =>
     request(`/items/${itemId}/retire`, {
       method: "POST",
-      body: JSON.stringify({ rationale }),
+      body: JSON.stringify(stageId ? { rationale, stage_id: stageId } : { rationale }),
     }),
   getStageGraph: (stageId: string, budgetLimit: number, route: "focus" | "coverage") =>
     request<StageGraphResponse>(

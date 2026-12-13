@@ -43,7 +43,7 @@ from cockpit.ingestion.manifest_scanner import (
     infer_manifest_selector,
 )
 from cockpit.ingestion.manifest_scanner import scan_project_manifests as _scan_manifests
-from cockpit.repositories.store import CockpitRepository
+from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
 from cockpit.services.compiler import ContextCompiler
 
 
@@ -159,6 +159,56 @@ class GovernanceService:
         saved = self.repo.create_context_item(item)
         return ServiceResult(status=ServiceStatus.OK, message="Item cadastrado.", data=saved)
 
+    def update_context_item_state(
+        self,
+        item_id: str,
+        *,
+        lifecycle_state: LifecycleState | None = None,
+        verification_state: VerificationState | None = None,
+    ) -> ServiceResult[ContextItem]:
+        """Atualiza estado de um item respeitando imutabilidade de itens superseded (ADR-017)."""
+        existing = self.repo.get_context_item(item_id)
+        if not existing:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Item não encontrado: {item_id}",
+            )
+        if (
+            existing.lifecycle_state == LifecycleState.SUPERSEDED
+            and lifecycle_state is not None
+            and lifecycle_state != LifecycleState.SUPERSEDED
+        ):
+            return ServiceResult(
+                status=ServiceStatus.CONFLICT,
+                message=(
+                    "Itens em estado 'superseded' não podem ter o estado alterado diretamente. "
+                    "Use substituição ou aposentadoria com justificativa."
+                ),
+                details={
+                    "reason": "superseded_state_immutable",
+                    "item_id": existing.id,
+                    "current_state": existing.lifecycle_state.value,
+                    "requested_state": lifecycle_state.value,
+                },
+            )
+        try:
+            updated = self.repo.update_context_item_state(
+                item_id,
+                lifecycle_state=lifecycle_state,
+                verification_state=verification_state,
+                expected_lifecycle_state=existing.lifecycle_state,
+            )
+        except ConcurrentModificationError:
+            return ServiceResult(
+                status=ServiceStatus.CONFLICT,
+                message=(
+                    "O estado do item foi alterado concorrentemente antes da gravação. "
+                    "Recarregue e tente novamente."
+                ),
+                details={"reason": "concurrent_modification", "item_id": existing.id},
+            )
+        return ServiceResult(status=ServiceStatus.OK, message="Estado atualizado.", data=updated)
+
     def resolve_item_by_title(self, project_id: str, title: str) -> ServiceResult[ContextItem]:
         """Resolve item por título sem jamais mutar em caso de ambiguidade."""
         matches = self.repo.find_context_items_by_title(project_id, title)
@@ -194,13 +244,24 @@ class GovernanceService:
         """Revalida evidências locais (por trecho quando há selector+excerpt_hash; arquivo inteiro caso contrário)."""
         evidences = self.repo.list_evidence(project_id)
         flagged_item_ids: list[str] = []
+        verified_evidence_ids: list[str] = []
+        stale_evidence_ids: list[str] = []
+        unverifiable_evidence_ids: list[str] = []
+        unhashed_evidence_ids: list[str] = []
+        non_local_count = 0
 
         for ev in evidences:
-            if ev.source_type != EvidenceSourceType.LOCAL_FILE or not ev.content_hash:
+            if ev.source_type != EvidenceSourceType.LOCAL_FILE:
+                non_local_count += 1
                 continue
+            if not ev.content_hash:
+                unhashed_evidence_ids.append(ev.id)
+                continue
+
             path = self._resolve_local_evidence_path(ev)
             if path is None:
                 source_changed = True
+                unverifiable_evidence_ids.append(ev.id)
             elif ev.selector and ev.excerpt_hash:
                 _, _, current_excerpt_hash = extract_manifest_selector_excerpt(
                     path, ev.locator, ev.selector
@@ -208,11 +269,21 @@ class GovernanceService:
                 source_changed = (current_excerpt_hash is None) or (
                     current_excerpt_hash != ev.excerpt_hash
                 )
+                if source_changed:
+                    stale_evidence_ids.append(ev.id)
+                else:
+                    verified_evidence_ids.append(ev.id)
             else:
                 try:
                     source_changed = compute_file_sha256(str(path)) != ev.content_hash
                 except OSError:
                     source_changed = True
+                    unverifiable_evidence_ids.append(ev.id)
+                else:
+                    if source_changed:
+                        stale_evidence_ids.append(ev.id)
+                    else:
+                        verified_evidence_ids.append(ev.id)
 
             if source_changed:
                 links = self.repo.list_evidence_links_for_evidence(ev.id)
@@ -240,13 +311,43 @@ class GovernanceService:
                         )
                         flagged_item_ids.append(link.decision_id)
 
-        status = ServiceStatus.STALE_SOURCE if flagged_item_ids else ServiceStatus.OK
-        message = (
-            f"{len(flagged_item_ids)} item(ns) marcados como review_required por alteração de fonte."
-            if flagged_item_ids
-            else "Todas as fontes locais verificadas estão íntegras."
+        details = {
+            "verified_evidence_ids": verified_evidence_ids,
+            "stale_evidence_ids": stale_evidence_ids,
+            "unverifiable_evidence_ids": unverifiable_evidence_ids,
+            "unhashed_evidence_ids": unhashed_evidence_ids,
+            "non_local_count": non_local_count,
+        }
+        has_source_issues = bool(
+            flagged_item_ids or stale_evidence_ids or unverifiable_evidence_ids
         )
-        return ServiceResult(status=status, message=message, data=flagged_item_ids)
+        status = ServiceStatus.STALE_SOURCE if has_source_issues else ServiceStatus.OK
+        if flagged_item_ids:
+            message = f"{len(flagged_item_ids)} item(ns) marcados como review_required por alteração de fonte."
+            if unhashed_evidence_ids:
+                message += (
+                    f" Atenção: {len(unhashed_evidence_ids)} evidência(s) local(is) sem hash "
+                    "não puderam ser verificadas."
+                )
+        elif stale_evidence_ids or unverifiable_evidence_ids:
+            issue_count = len(stale_evidence_ids) + len(unverifiable_evidence_ids)
+            message = (
+                f"{issue_count} evidência(s) local(is) divergente(s) ou inverificável(is) "
+                "detectada(s) (sem itens ativos afetados)."
+            )
+            if unhashed_evidence_ids:
+                message += (
+                    f" Atenção: {len(unhashed_evidence_ids)} evidência(s) local(is) sem hash "
+                    "não puderam ser verificadas."
+                )
+        elif unhashed_evidence_ids:
+            message = (
+                f"Fontes locais verificáveis íntegras; atenção: {len(unhashed_evidence_ids)} "
+                "evidência(s) local(is) sem hash não puderam ser verificadas."
+            )
+        else:
+            message = "Todas as fontes locais verificadas estão íntegras."
+        return ServiceResult(status=status, message=message, data=flagged_item_ids, details=details)
 
     def confirm_item_evidence_revalidation(
         self, item_id: str, *, actor: str = "human"
@@ -258,14 +359,19 @@ class GovernanceService:
                 status=ServiceStatus.NOT_FOUND,
                 message=f"Item não encontrado: {item_id}",
             )
-        if item.lifecycle_state in (LifecycleState.REVOKED, LifecycleState.SUPERSEDED):
+        if item.lifecycle_state not in (LifecycleState.REVIEW_REQUIRED, LifecycleState.APPROVED):
             return ServiceResult(
                 status=ServiceStatus.CONFLICT,
-                message=f"Não é possível revalidar item em estado '{item.lifecycle_state.value}'.",
+                message=(
+                    f"Não é possível revalidar item em estado '{item.lifecycle_state.value}'. "
+                    "Apenas itens em 'review_required' ou 'approved' podem ser confirmados."
+                ),
+                details={"reason": "invalid_item_state", "lifecycle_state": item.lifecycle_state.value},
             )
 
         evidences = self.repo.list_evidence_for_context_item(item_id)
         evidence_updates: list[tuple[str, str | None, str | None, str | None]] = []
+        expected_evidence_hashes: dict[str, tuple[str | None, str | None]] = {}
 
         for ev in evidences:
             if ev.source_type != EvidenceSourceType.LOCAL_FILE:
@@ -320,37 +426,66 @@ class GovernanceService:
                 evidence_updates.append(
                     (ev.id, current_file_hash, current_excerpt_hash, ev.content_hash)
                 )
+                expected_evidence_hashes[ev.id] = (ev.content_hash, ev.excerpt_hash)
             else:
-                # Se a evidência veio do manifest_scanner mas não pôde receber backfill de excerpt_hash
-                # (ex.: rescan pré-migração sobrescreveu discovered_candidates), validamos contra evidence.notes
-                # tanto em itens não editados ("Trecho extraído: ") quanto editados ("Trecho original: ").
+                # ADR-017 (Ponto 1): evidências de manifest_scanner_v1 sem selector/excerpt_hash
+                # NUNCA podem cair no fallback de hash integral se o trecho original ou o seletor
+                # não puderem ser resolvidos deterministicamente.
                 if ev.verification_method == "manifest_scanner_v1":
                     orig_excerpt: str | None = None
                     if "Trecho extraído: " in ev.notes:
                         orig_excerpt = ev.notes.split("Trecho extraído: ", 1)[1]
                     elif "Trecho original: " in ev.notes:
                         orig_excerpt = ev.notes.split("Trecho original: ", 1)[1]
-                    if orig_excerpt is not None:
-                        inferred_sel = infer_manifest_selector(ev.locator, item.title, orig_excerpt)
-                        if inferred_sel:
-                            _, current_excerpt, _ = extract_manifest_selector_excerpt(
-                                path, ev.locator, inferred_sel
-                            )
-                            if current_excerpt != orig_excerpt:
-                                return ServiceResult(
-                                    status=ServiceStatus.CONFLICT,
-                                    message=(
-                                        f"O trecho original em '{ev.locator}' mudou ou foi removido. "
-                                        "Substitua ou aposente o item em vez de confirmar o antigo."
-                                    ),
-                                    details={
-                                        "reason": "excerpt_changed",
-                                        "evidence_id": ev.id,
-                                        "selector": inferred_sel,
-                                        "before": orig_excerpt,
-                                        "after": current_excerpt,
-                                    },
-                                )
+                    if orig_excerpt is None:
+                        return ServiceResult(
+                            status=ServiceStatus.CONFLICT,
+                            message=(
+                                f"Não foi possível identificar o trecho original da evidência em '{ev.locator}'. "
+                                "Substitua ou aposente o item em vez de confirmar."
+                            ),
+                            details={
+                                "reason": "selector_unresolvable",
+                                "evidence_id": ev.id,
+                                "locator": ev.locator,
+                                "before": ev.notes,
+                                "after": None,
+                            },
+                        )
+                    inferred_sel = infer_manifest_selector(ev.locator, item.title, orig_excerpt)
+                    if not inferred_sel:
+                        return ServiceResult(
+                            status=ServiceStatus.CONFLICT,
+                            message=(
+                                f"O seletor do trecho original em '{ev.locator}' não pôde ser identificado com segurança. "
+                                "Substitua ou aposente o item em vez de confirmar."
+                            ),
+                            details={
+                                "reason": "selector_unresolvable",
+                                "evidence_id": ev.id,
+                                "locator": ev.locator,
+                                "before": orig_excerpt,
+                                "after": None,
+                            },
+                        )
+                    _, current_excerpt, _ = extract_manifest_selector_excerpt(
+                        path, ev.locator, inferred_sel
+                    )
+                    if current_excerpt != orig_excerpt:
+                        return ServiceResult(
+                            status=ServiceStatus.CONFLICT,
+                            message=(
+                                f"O trecho original em '{ev.locator}' mudou ou foi removido. "
+                                "Substitua ou aposente o item em vez de confirmar o antigo."
+                            ),
+                            details={
+                                "reason": "excerpt_changed",
+                                "evidence_id": ev.id,
+                                "selector": inferred_sel,
+                                "before": orig_excerpt,
+                                "after": current_excerpt,
+                            },
+                        )
                 try:
                     current_file_hash = compute_file_sha256(str(path))
                 except OSError:
@@ -360,12 +495,25 @@ class GovernanceService:
                         details={"reason": "file_unreadable", "evidence_id": ev.id},
                     )
                 evidence_updates.append((ev.id, current_file_hash, None, ev.content_hash))
+                expected_evidence_hashes[ev.id] = (ev.content_hash, ev.excerpt_hash)
 
-        updated = self.repo.revalidate_item_evidence_atomic(
-            item_id=item.id,
-            evidence_updates=evidence_updates,
-            actor=actor,
-        )
+        try:
+            updated = self.repo.revalidate_item_evidence_atomic(
+                item_id=item.id,
+                evidence_updates=evidence_updates,
+                actor=actor,
+                expected_item_state=item.lifecycle_state,
+                expected_evidence_hashes=expected_evidence_hashes,
+            )
+        except ConcurrentModificationError:
+            return ServiceResult(
+                status=ServiceStatus.CONFLICT,
+                message=(
+                    "O item ou sua evidência foram alterados concorrentemente durante a revalidação. "
+                    "Recarregue o estado atual e tente novamente."
+                ),
+                details={"reason": "concurrent_modification", "item_id": item.id},
+            )
         return ServiceResult(
             status=ServiceStatus.OK,
             message="Evidência confirmada e item restaurado para aprovado.",
@@ -374,9 +522,14 @@ class GovernanceService:
         )
 
     def retire_context_item(
-        self, item_id: str, *, rationale: str, actor: str = "human"
+        self,
+        item_id: str,
+        *,
+        rationale: str,
+        actor: str = "human",
+        stage_id: str | None = None,
     ) -> ServiceResult[ContextItem]:
-        """Aposenta um item com justificativa humana, preservando histórico e destravando compilação (ADR-016)."""
+        """Aposenta um item com justificativa humana, preservando histórico e destravando compilação (ADR-016/017)."""
         clean_rationale = rationale.strip()
         if not clean_rationale:
             return ServiceResult(
@@ -398,15 +551,56 @@ class GovernanceService:
                 status=ServiceStatus.NOT_FOUND,
                 message=f"Item não encontrado: {item_id}",
             )
-        if item.lifecycle_state in (LifecycleState.SUPERSEDED, LifecycleState.REVOKED):
+        if stage_id is not None:
+            stage_obj = self.repo.get_stage(stage_id)
+            if not stage_obj or stage_obj.project_id != item.project_id:
+                return ServiceResult(
+                    status=ServiceStatus.INVALID_INPUT,
+                    message="A etapa informada deve existir e pertencer ao mesmo projeto do item.",
+                )
+
+        if item.lifecycle_state == LifecycleState.REVOKED:
             return ServiceResult(
                 status=ServiceStatus.CONFLICT,
                 message=f"Item já está em estado '{item.lifecycle_state.value}'.",
             )
 
+        target_stage_id = stage_id if stage_id is not None else item.stage_id
+
+        if item.lifecycle_state == LifecycleState.SUPERSEDED:
+            # ADR-017: permite aposentar item legado em 'superseded' SOMENTE quando ele não
+            # possuir sucessor aprovado aplicável à etapa alvo (evitando bloqueio sem saída).
+            all_items = self.repo.list_context_items(item.project_id)
+            items_by_id = {i.id: i for i in all_items}
+            covered_for_target = False
+            for cand_succ in all_items:
+                if cand_succ.lifecycle_state != LifecycleState.APPROVED or not cand_succ.supersedes_id:
+                    continue
+                applies_to_target = cand_succ.stage_id is None or (
+                    target_stage_id is not None and cand_succ.stage_id == target_stage_id
+                )
+                if not applies_to_target:
+                    continue
+                curr: str | None = cand_succ.supersedes_id
+                seen: set[str] = set()
+                while curr and curr not in seen:
+                    if curr == item.id:
+                        covered_for_target = True
+                        break
+                    seen.add(curr)
+                    parent = items_by_id.get(curr)
+                    curr = parent.supersedes_id if parent else None
+                if covered_for_target:
+                    break
+            if covered_for_target:
+                return ServiceResult(
+                    status=ServiceStatus.CONFLICT,
+                    message="Item já está em estado 'superseded' e coberto por sucessor aprovado.",
+                )
+
         successor = ContextItem(
             project_id=item.project_id,
-            stage_id=item.stage_id,
+            stage_id=target_stage_id,
             item_type=ContextItemType.NARRATIVE_SUMMARY,
             title=f"Aposentadoria: {item.title}",
             payload={
@@ -429,7 +623,11 @@ class GovernanceService:
             status=ServiceStatus.OK,
             message="Item aposentado com justificativa registrada e histórico preservado.",
             data=saved,
-            details={"retired_item_id": item.id, "successor_item_id": saved.id},
+            details={
+                "retired_item_id": item.id,
+                "successor_item_id": saved.id,
+                "stage_id": target_stage_id,
+            },
         )
 
     def approve_and_freeze_package(
@@ -1047,6 +1245,41 @@ class GovernanceService:
         prev_item = self.repo.get_context_item(previous_item_id) if previous_item_id else None
         effective_stage_id = stage_id if stage_id is not None else (prev_item.stage_id if prev_item else None)
         effective_mandatory = mandatory or (prev_item.mandatory if prev_item else False)
+
+        # ADR-017 (Ponto 4): prevenção obrigatória contra substituição que restrinja ou troque a etapa
+        if prev_item is not None:
+            if prev_item.stage_id is None and effective_stage_id is not None:
+                return ServiceResult(
+                    status=ServiceStatus.CONFLICT,
+                    message=(
+                        "Não é possível substituir um item global por um item restrito a uma etapa específica, "
+                        "pois isso deixaria outras etapas sem o requisito. Mantenha stage_id nulo (global)."
+                    ),
+                    details={
+                        "reason": "incompatible_stage_narrowing",
+                        "previous_item_id": prev_item.id,
+                        "previous_stage_id": None,
+                        "requested_stage_id": effective_stage_id,
+                    },
+                )
+            if (
+                prev_item.stage_id is not None
+                and effective_stage_id is not None
+                and effective_stage_id != prev_item.stage_id
+            ):
+                return ServiceResult(
+                    status=ServiceStatus.CONFLICT,
+                    message=(
+                        "Não é possível substituir um item de uma etapa por um item de outra etapa distinta. "
+                        "Mantenha a etapa original ou promova como global (stage_id nulo)."
+                    ),
+                    details={
+                        "reason": "incompatible_stage_switch",
+                        "previous_item_id": prev_item.id,
+                        "previous_stage_id": prev_item.stage_id,
+                        "requested_stage_id": effective_stage_id,
+                    },
+                )
 
         item = ContextItem(
             project_id=cand.project_id,
