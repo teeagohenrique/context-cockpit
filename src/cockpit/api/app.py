@@ -265,14 +265,17 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
 
     @app.patch("/api/items/{item_id}/state")
     def update_item_state(item_id: str, body: ItemStateUpdateRequest) -> dict[str, Any]:
-        updated = repo.update_context_item_state(
+        res = gov.update_context_item_state(
             item_id,
             lifecycle_state=body.lifecycle_state,
             verification_state=body.verification_state,
         )
-        if not updated:
-            raise HTTPException(status_code=404, detail="Item não encontrado.")
-        return updated.model_dump()
+        if res.status.value == "not_found":
+            raise HTTPException(status_code=404, detail=res.message)
+        if res.status.value == "conflict":
+            raise HTTPException(status_code=409, detail=res.message)
+        assert res.data is not None
+        return res.data.model_dump()
 
     @app.post("/api/items/{item_id}/confirm-evidence")
     def confirm_item_evidence(item_id: str) -> Any:

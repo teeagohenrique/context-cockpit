@@ -687,3 +687,74 @@ def test_p4_legacy_cross_stage_superseded_item_unblocks_via_retire_api(tmp_path:
         if c["decision"] == SelectionDecision.INCLUDED.value
     }
     assert item_s1.id in included_ids_stg1
+
+
+def test_p3_verify_local_sources_flags_stale_source_even_without_active_items(tmp_path: Path) -> None:
+    """Evidência divergente sem itens ativos (ou ligada só a item superseded) não pode retornar OK."""
+    _, _, store, _, gov, project, stg1, _ = _make_env(tmp_path)
+    changed_file = tmp_path / "orphan.txt"
+    changed_file.write_text("v1\n", encoding="utf-8")
+
+    ev_stale = store.create_evidence(
+        Evidence(
+            project_id=project.id,
+            source_type=EvidenceSourceType.LOCAL_FILE,
+            locator=str(changed_file),
+            content_hash=compute_file_sha256(str(changed_file)),
+        )
+    )
+    superseded_item = store.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stg1.id,
+            item_type=ContextItemType.HARD_FACT,
+            title="Item já substituído",
+            payload={"v": 1},
+            lifecycle_state=LifecycleState.SUPERSEDED,
+        )
+    )
+    store.link_evidence(
+        ContextItemEvidence(
+            evidence_id=ev_stale.id,
+            context_item_id=superseded_item.id,
+            relation_type=EvidenceRelationType.SUPPORTS,
+        )
+    )
+    changed_file.write_text("v2\n", encoding="utf-8")
+
+    res = gov.verify_local_sources(project.id)
+    assert res.status == ServiceStatus.STALE_SOURCE
+    assert res.data == []
+    assert res.details["stale_evidence_ids"] == [ev_stale.id]
+    assert "divergente" in res.message.lower()
+    assert res.message != "Todas as fontes locais verificadas estão íntegras."
+    # Item superseded não foi revertido para review_required
+    reloaded = store.get_context_item(superseded_item.id)
+    assert reloaded is not None and reloaded.lifecycle_state == LifecycleState.SUPERSEDED
+
+
+def test_p4_patch_item_state_blocks_direct_reactivation_of_superseded_item(tmp_path: Path) -> None:
+    """PATCH /api/items/{id}/state deve recusar (409) a transição superseded -> approved."""
+    db_path, _, store, _, _, project, stg1, _ = _make_env(tmp_path)
+    superseded_item = store.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stg1.id,
+            item_type=ContextItemType.CONSTRAINT,
+            title="Restrição substituída",
+            payload={"rule": "old"},
+            lifecycle_state=LifecycleState.SUPERSEDED,
+            mandatory=True,
+        )
+    )
+
+    client = TestClient(create_app(db_path))
+    resp = client.patch(
+        f"/api/items/{superseded_item.id}/state",
+        json={"lifecycle_state": "approved"},
+    )
+    assert resp.status_code == 409
+
+    reloaded = store.get_context_item(superseded_item.id)
+    assert reloaded is not None
+    assert reloaded.lifecycle_state == LifecycleState.SUPERSEDED

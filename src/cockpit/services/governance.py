@@ -159,6 +159,45 @@ class GovernanceService:
         saved = self.repo.create_context_item(item)
         return ServiceResult(status=ServiceStatus.OK, message="Item cadastrado.", data=saved)
 
+    def update_context_item_state(
+        self,
+        item_id: str,
+        *,
+        lifecycle_state: LifecycleState | None = None,
+        verification_state: VerificationState | None = None,
+    ) -> ServiceResult[ContextItem]:
+        """Atualiza estado de um item respeitando imutabilidade de itens superseded (ADR-017)."""
+        existing = self.repo.get_context_item(item_id)
+        if not existing:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Item não encontrado: {item_id}",
+            )
+        if (
+            existing.lifecycle_state == LifecycleState.SUPERSEDED
+            and lifecycle_state is not None
+            and lifecycle_state != LifecycleState.SUPERSEDED
+        ):
+            return ServiceResult(
+                status=ServiceStatus.CONFLICT,
+                message=(
+                    "Itens em estado 'superseded' não podem ter o estado alterado diretamente. "
+                    "Use substituição ou aposentadoria com justificativa."
+                ),
+                details={
+                    "reason": "superseded_state_immutable",
+                    "item_id": existing.id,
+                    "current_state": existing.lifecycle_state.value,
+                    "requested_state": lifecycle_state.value,
+                },
+            )
+        updated = self.repo.update_context_item_state(
+            item_id,
+            lifecycle_state=lifecycle_state,
+            verification_state=verification_state,
+        )
+        return ServiceResult(status=ServiceStatus.OK, message="Estado atualizado.", data=updated)
+
     def resolve_item_by_title(self, project_id: str, title: str) -> ServiceResult[ContextItem]:
         """Resolve item por título sem jamais mutar em caso de ambiguidade."""
         matches = self.repo.find_context_items_by_title(project_id, title)
@@ -268,9 +307,23 @@ class GovernanceService:
             "unhashed_evidence_ids": unhashed_evidence_ids,
             "non_local_count": non_local_count,
         }
-        status = ServiceStatus.STALE_SOURCE if flagged_item_ids else ServiceStatus.OK
+        has_source_issues = bool(
+            flagged_item_ids or stale_evidence_ids or unverifiable_evidence_ids
+        )
+        status = ServiceStatus.STALE_SOURCE if has_source_issues else ServiceStatus.OK
         if flagged_item_ids:
             message = f"{len(flagged_item_ids)} item(ns) marcados como review_required por alteração de fonte."
+            if unhashed_evidence_ids:
+                message += (
+                    f" Atenção: {len(unhashed_evidence_ids)} evidência(s) local(is) sem hash "
+                    "não puderam ser verificadas."
+                )
+        elif stale_evidence_ids or unverifiable_evidence_ids:
+            issue_count = len(stale_evidence_ids) + len(unverifiable_evidence_ids)
+            message = (
+                f"{issue_count} evidência(s) local(is) divergente(s) ou inverificável(is) "
+                "detectada(s) (sem itens ativos afetados)."
+            )
             if unhashed_evidence_ids:
                 message += (
                     f" Atenção: {len(unhashed_evidence_ids)} evidência(s) local(is) sem hash "

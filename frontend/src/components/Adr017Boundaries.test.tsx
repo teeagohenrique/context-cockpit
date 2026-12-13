@@ -140,6 +140,9 @@ describe("ADR-017 — Fronteiras na Interface", () => {
       tapHandler.fn({ target: { data: (key: string) => (key === "raw" ? legacyBlockedNode : undefined) } });
     });
 
+    // Controles genéricos de estado ficam desabilitados para item superseded (impede bypass da aposentadoria)
+    expect(screen.getByRole("button", { name: /Aprovar/i })).toBeDisabled();
+
     fireEvent.click(screen.getByRole("button", { name: /Aposentar item nesta etapa/i }));
     fireEvent.change(
       screen.getByPlaceholderText(/Explique por que este item está sendo aposentado nesta etapa/i),

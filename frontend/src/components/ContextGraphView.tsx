@@ -863,7 +863,10 @@ export function ContextGraphView({
                     <div className="flex gap-2">
                       <button
                         type="button"
-                        disabled={selectedNode.lifecycleState === "approved"}
+                        disabled={
+                          selectedNode.lifecycleState === "approved" ||
+                          selectedNode.lifecycleState === "superseded"
+                        }
                         onClick={() => onUpdateItemState(selectedNode.id, "approved")}
                         className="flex flex-1 items-center justify-center gap-1 rounded-md bg-emerald-500/20 py-1.5 text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-50 dark:text-emerald-300"
                       >
@@ -874,7 +877,10 @@ export function ContextGraphView({
                       </button>
                       <button
                         type="button"
-                        disabled={selectedNode.lifecycleState === "review_required"}
+                        disabled={
+                          selectedNode.lifecycleState === "review_required" ||
+                          selectedNode.lifecycleState === "superseded"
+                        }
                         onClick={() => onUpdateItemState(selectedNode.id, "review_required")}
                         className="flex flex-1 items-center justify-center gap-1 rounded-md bg-amber-500/20 py-1.5 text-amber-300 hover:bg-amber-500/30 disabled:opacity-50 dark:text-amber-300"
                       >
@@ -882,7 +888,10 @@ export function ContextGraphView({
                       </button>
                       <button
                         type="button"
-                        disabled={selectedNode.lifecycleState === "revoked"}
+                        disabled={
+                          selectedNode.lifecycleState === "revoked" ||
+                          selectedNode.lifecycleState === "superseded"
+                        }
                         onClick={() => onUpdateItemState(selectedNode.id, "revoked")}
                         className="flex items-center justify-center gap-1 rounded-md bg-rose-500/15 px-2.5 py-1.5 text-rose-700 hover:bg-rose-500/25 disabled:opacity-50 dark:text-rose-300"
                       >
