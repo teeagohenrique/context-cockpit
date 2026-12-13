@@ -1000,6 +1000,69 @@ export function ContextGraphView({
                     </div>
                   )}
 
+                {selectedNode.nodeType !== "stage" &&
+                  selectedNode.nodeType !== "skill" &&
+                  selectedNode.nodeType !== "evidence" &&
+                  selectedNode.nodeType !== "decision" &&
+                  selectedNode.lifecycleState === "superseded" &&
+                  onRetireItem &&
+                  (graph?.blockingReasons ?? []).some((reason) => reason.includes(selectedNode.id)) && (
+                    <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px]">
+                      <p className="text-amber-900 dark:text-amber-200">
+                        Este item substituído ainda bloqueia esta etapa (o sucessor pertence a outra etapa).
+                        Aposente-o nesta etapa com justificativa para destravar sem alterar a outra etapa.
+                      </p>
+                      {!retireOpen ? (
+                        <button
+                          type="button"
+                          onClick={() => setRetireOpen(true)}
+                          className="flex w-full items-center justify-center gap-1.5 rounded-md border border-borderSubtle bg-canvas px-3 py-1.5 text-xs font-medium text-ink-primary hover:border-brand-500"
+                        >
+                          Aposentar item nesta etapa
+                        </button>
+                      ) : (
+                        <div className="space-y-1.5">
+                          <textarea
+                            value={retireRationale}
+                            onChange={(e) => setRetireRationale(e.target.value)}
+                            rows={2}
+                            placeholder="Explique por que este item está sendo aposentado nesta etapa..."
+                            className="w-full rounded-md border border-borderSubtle bg-canvas px-2 py-1.5 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
+                          />
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              disabled={!retireRationale.trim() || retireBusy}
+                              onClick={async () => {
+                                setRetireBusy(true);
+                                try {
+                                  await onRetireItem(selectedNode.id, retireRationale.trim());
+                                  setRetireOpen(false);
+                                  setRetireRationale("");
+                                } finally {
+                                  setRetireBusy(false);
+                                }
+                              }}
+                              className="flex-1 rounded-md bg-brand-600 py-1.5 text-[11px] font-semibold text-white hover:bg-brand-500 disabled:opacity-40"
+                            >
+                              Confirmar aposentadoria
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRetireOpen(false);
+                                setRetireRationale("");
+                              }}
+                              className="rounded-md border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs text-ink-secondary"
+                            >
+                              {t.common.cancel}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                 {selectedNode.nodeType === "decision" &&
                   selectedNode.lifecycleState !== "revoked" &&
                   onRevokeDecision && (

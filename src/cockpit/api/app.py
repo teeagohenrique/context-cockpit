@@ -123,6 +123,12 @@ class DecisionRevokeRequest(BaseModel):
     rationale: str = Field(min_length=1)
 
 
+class ItemRetireRequest(BaseModel):
+    rationale: str = Field(min_length=1)
+    actor: str = "human"
+    stage_id: str | None = None
+
+
 class ProjectSourceRootRequest(BaseModel):
     source_root: str = Field(min_length=1)
 
@@ -278,8 +284,13 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
         return res.model_dump()
 
     @app.post("/api/items/{item_id}/retire")
-    def retire_item(item_id: str, body: DecisionRevokeRequest) -> dict[str, Any]:
-        res = gov.retire_context_item(item_id, rationale=body.rationale, actor="human")
+    def retire_item(item_id: str, body: ItemRetireRequest) -> dict[str, Any]:
+        res = gov.retire_context_item(
+            item_id,
+            rationale=body.rationale,
+            actor=body.actor,
+            stage_id=body.stage_id,
+        )
         if res.status.value == "not_found":
             raise HTTPException(status_code=404, detail=res.message)
         if res.status.value == "conflict":

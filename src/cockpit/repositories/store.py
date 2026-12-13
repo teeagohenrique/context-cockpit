@@ -43,6 +43,10 @@ from cockpit.domain.models import (
 from cockpit.repositories.database import Database
 
 
+class ConcurrentModificationError(RuntimeError):
+    """Sinaliza que o registro alvo foi alterado concorrentemente antes da gravação atômica."""
+
+
 class CockpitRepository:
     """Operações CRUD determinísticas sobre SQLite (sem regras de negócio do compilador)."""
 
@@ -368,35 +372,78 @@ class CockpitRepository:
         item_id: str,
         evidence_updates: list[tuple[str, str | None, str | None, str | None]],
         actor: str,
+        expected_item_state: LifecycleState | None = None,
+        expected_evidence_hashes: dict[str, tuple[str | None, str | None]] | None = None,
     ) -> ContextItem | None:
-        """Atualiza hashes/auditoria das evidências e restaura SOMENTE o item alvo em transação única."""
+        """Atualiza hashes/auditoria das evidências e restaura SOMENTE o item alvo em transação única (com guarda otimista)."""
         now = utc_now_iso()
         with self.db.transaction() as conn:
             for ev_id, new_content_hash, new_excerpt_hash, prev_content_hash in evidence_updates:
-                conn.execute(
+                if expected_evidence_hashes is not None and ev_id in expected_evidence_hashes:
+                    exp_content_hash, exp_excerpt_hash = expected_evidence_hashes[ev_id]
+                    cur_ev = conn.execute(
+                        """
+                        UPDATE evidence
+                        SET content_hash = ?, excerpt_hash = COALESCE(?, excerpt_hash),
+                            revalidated_by = ?, revalidated_at = ?, previous_content_hash = ?
+                        WHERE id = ? AND content_hash IS ? AND excerpt_hash IS ?
+                        """,
+                        (
+                            new_content_hash,
+                            new_excerpt_hash,
+                            actor,
+                            now,
+                            prev_content_hash,
+                            ev_id,
+                            exp_content_hash,
+                            exp_excerpt_hash,
+                        ),
+                    )
+                else:
+                    cur_ev = conn.execute(
+                        """
+                        UPDATE evidence
+                        SET content_hash = ?, excerpt_hash = COALESCE(?, excerpt_hash),
+                            revalidated_by = ?, revalidated_at = ?, previous_content_hash = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            new_content_hash,
+                            new_excerpt_hash,
+                            actor,
+                            now,
+                            prev_content_hash,
+                            ev_id,
+                        ),
+                    )
+                if cur_ev.rowcount != 1:
+                    raise ConcurrentModificationError(
+                        f"Conflito concorrente: evidência '{ev_id}' foi alterada antes da gravação."
+                    )
+
+            if expected_item_state is not None:
+                cur_item = conn.execute(
                     """
-                    UPDATE evidence
-                    SET content_hash = ?, excerpt_hash = COALESCE(?, excerpt_hash),
-                        revalidated_by = ?, revalidated_at = ?, previous_content_hash = ?
+                    UPDATE context_items
+                    SET lifecycle_state = ?, updated_at = ?
+                    WHERE id = ? AND lifecycle_state = ?
+                    """,
+                    (LifecycleState.APPROVED.value, now, item_id, expected_item_state.value),
+                )
+            else:
+                cur_item = conn.execute(
+                    """
+                    UPDATE context_items
+                    SET lifecycle_state = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (
-                        new_content_hash,
-                        new_excerpt_hash,
-                        actor,
-                        now,
-                        prev_content_hash,
-                        ev_id,
-                    ),
+                    (LifecycleState.APPROVED.value, now, item_id),
                 )
-            conn.execute(
-                """
-                UPDATE context_items
-                SET lifecycle_state = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (LifecycleState.APPROVED.value, now, item_id),
-            )
+            if cur_item.rowcount != 1:
+                raise ConcurrentModificationError(
+                    f"Conflito concorrente: estado do item '{item_id}' mudou antes da gravação."
+                )
+
             row = conn.execute(
                 "SELECT * FROM context_items WHERE id = ?", (item_id,)
             ).fetchone()

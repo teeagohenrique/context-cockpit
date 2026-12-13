@@ -247,11 +247,16 @@ class ContextCompiler:
         eligible_decisions: dict[str, Decision] = {}
         eligible_skills: dict[str, Skill] = {}
 
-        # ADR-016: itens superseded com sucessor aprovado (direto ou transitivo A -> B -> C) não bloqueiam
+        # ADR-016 + ADR-017: itens superseded só são liberados se houver sucessor aprovado
+        # (direto ou transitivo A -> B -> C) cuja ponta ativa se aplique à etapa compilada.
         items_by_id = {i.id: i for i in all_items}
         superseded_with_approved_successor: set[str] = set()
         for i in all_items:
-            if i.lifecycle_state == LifecycleState.APPROVED and i.supersedes_id:
+            if (
+                i.lifecycle_state == LifecycleState.APPROVED
+                and i.supersedes_id
+                and (i.stage_id is None or i.stage_id == stage.id)
+            ):
                 curr: str | None = i.supersedes_id
                 seen: set[str] = set()
                 while curr and curr not in seen:
