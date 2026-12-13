@@ -87,6 +87,13 @@ export const ptBR = {
     situationHint: "Autorização humana — muda ao clicar em Aprovar, Revisar ou Revogar.",
     verification: "Conferência",
     verificationHint: "Comprovação técnica por evidência ou teste — não muda ao aprovar.",
+    hashState: "Hash da fonte",
+    hashStateValues: {
+      hashed: "Hash SHA-256 registrado",
+      unhashed: "Sem hash registrado",
+    },
+    hashStateHint:
+      "Indica apenas se há hash SHA-256 registrado para comparação futura — não valida o arquivo atual nem confere o conteúdo.",
     reasonLabel: "Por que entrou ou saiu",
     contentLabel: "Conteúdo",
     rawJson: "Dados brutos (JSON)",
