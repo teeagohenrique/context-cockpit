@@ -277,3 +277,106 @@ def scan_project_manifests(project_id: str, root_dir: str | Path) -> ScanReport:
         report.secret_blocked.extend(blocked)
 
     return report
+
+
+def infer_manifest_selector(relative_path: str, title: str, excerpt: str) -> str | None:
+    """Infere o seletor determinístico de um candidato de manifesto (ADR-016)."""
+    if excerpt.startswith("requires-python = "):
+        return "pyproject.requires-python"
+    if excerpt.startswith("dependencies = "):
+        return "pyproject.dependencies"
+    if title.startswith("Configuração de testes e lint Python"):
+        return "pyproject.quality"
+    if title.startswith("Comandos de teste e build"):
+        return "package.scripts"
+    if title.startswith("Dependências principais JS/TS"):
+        return "package.dependencies"
+    return None
+
+
+def extract_manifest_selector_excerpt(
+    file_path: Path, relative_path: str, selector: str
+) -> tuple[str | None, str | None, str | None]:
+    """Lê o arquivo uma única vez e extrai (file_hash, excerpt, excerpt_hash) para o selector dado."""
+    if not file_path.is_file():
+        return None, None, None
+    try:
+        raw_bytes = file_path.read_bytes()
+    except OSError:
+        return None, None, None
+
+    file_hash = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+
+    try:
+        if selector.startswith("pyproject."):
+            data = tomllib.loads(raw_bytes.decode("utf-8"))
+            proj = data.get("project", {}) if isinstance(data.get("project"), dict) else {}
+            tool = data.get("tool", {}) if isinstance(data.get("tool"), dict) else {}
+
+            if selector == "pyproject.requires-python":
+                req_py = proj.get("requires-python")
+                if not isinstance(req_py, str) or not req_py.strip():
+                    return file_hash, None, None
+                excerpt = f'requires-python = "{req_py.strip()}"'
+                payload = {"requires_python": req_py.strip(), "manifest": relative_path}
+                return file_hash, excerpt, compute_content_hash({"excerpt": excerpt, "payload": payload})
+
+            if selector == "pyproject.dependencies":
+                deps = proj.get("dependencies")
+                if not isinstance(deps, list) or not deps:
+                    return file_hash, None, None
+                clean_deps = [str(d).strip() for d in deps if str(d).strip()]
+                if not clean_deps:
+                    return file_hash, None, None
+                excerpt = "dependencies = " + json.dumps(clean_deps, ensure_ascii=False)
+                payload = {"dependencies": clean_deps, "manifest": relative_path}
+                return file_hash, excerpt, compute_content_hash({"excerpt": excerpt, "payload": payload})
+
+            if selector == "pyproject.quality":
+                quality_cfg: dict[str, Any] = {}
+                if isinstance(tool.get("pytest"), dict):
+                    quality_cfg["pytest"] = tool["pytest"]
+                if isinstance(tool.get("ruff"), dict):
+                    quality_cfg["ruff"] = tool["ruff"]
+                if not quality_cfg:
+                    return file_hash, None, None
+                excerpt = json.dumps(quality_cfg, ensure_ascii=False, sort_keys=True)
+                payload = {
+                    "tools": sorted(quality_cfg.keys()),
+                    "config": quality_cfg,
+                    "manifest": relative_path,
+                }
+                return file_hash, excerpt, compute_content_hash({"excerpt": excerpt, "payload": payload})
+
+        elif selector.startswith("package."):
+            raw_loaded = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(raw_loaded, dict):
+                return file_hash, None, None
+
+            if selector == "package.scripts":
+                scripts = raw_loaded.get("scripts")
+                if not isinstance(scripts, dict) or not scripts:
+                    return file_hash, None, None
+                key_scripts = {
+                    k: str(v)
+                    for k, v in scripts.items()
+                    if k in ("test", "build", "lint", "typecheck", "dev")
+                }
+                if not key_scripts:
+                    return file_hash, None, None
+                excerpt = json.dumps(key_scripts, ensure_ascii=False, sort_keys=True)
+                payload = {"scripts": key_scripts, "manifest": relative_path}
+                return file_hash, excerpt, compute_content_hash({"excerpt": excerpt, "payload": payload})
+
+            if selector == "package.dependencies":
+                deps = raw_loaded.get("dependencies")
+                if not isinstance(deps, dict) or not deps:
+                    return file_hash, None, None
+                clean_deps = {str(k): str(v) for k, v in sorted(deps.items())}
+                excerpt = json.dumps(clean_deps, ensure_ascii=False, sort_keys=True)
+                payload = {"dependencies": clean_deps, "manifest": relative_path}
+                return file_hash, excerpt, compute_content_hash({"excerpt": excerpt, "payload": payload})
+    except (UnicodeDecodeError, ValueError, tomllib.TOMLDecodeError):
+        return file_hash, None, None
+
+    return file_hash, None, None

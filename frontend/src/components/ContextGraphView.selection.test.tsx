@@ -122,4 +122,36 @@ describe("ContextGraphView — painel de detalhes", () => {
 
     expect(screen.getByText(/Clique em qualquer nó do mapa/i)).toBeInTheDocument();
   });
+
+  it("exibe botão Continua válido em review_required e mostra Antes/Depois quando trecho mudou", async () => {
+    const node = makeNode("review_required");
+    const onConfirmItemEvidence = vi.fn().mockResolvedValue({
+      status: "conflict",
+      message: "O trecho mudou. Substitua o item.",
+      details: {
+        before: 'requires-python = ">=3.11"',
+        after: 'requires-python = ">=3.12"',
+      },
+    });
+    render(
+      <ContextGraphView
+        graph={makeGraph([node])}
+        route="focus"
+        budgetLimit={1200}
+        onRouteChange={vi.fn()}
+        onBudgetChange={vi.fn()}
+        onUpdateItemState={vi.fn().mockResolvedValue(undefined)}
+        onConfirmItemEvidence={onConfirmItemEvidence}
+      />
+    );
+
+    tapNode(node);
+    const btn = screen.getByRole("button", { name: /Continua válido/i });
+    fireEvent.click(btn);
+
+    expect(onConfirmItemEvidence).toHaveBeenCalledWith("ctx_1");
+    expect(await screen.findByText(/O trecho mudou\. Substitua o item\./i)).toBeInTheDocument();
+    expect(screen.getByText(/requires-python = ">=3\.11"/i)).toBeInTheDocument();
+    expect(screen.getByText(/requires-python = ">=3\.12"/i)).toBeInTheDocument();
+  });
 });

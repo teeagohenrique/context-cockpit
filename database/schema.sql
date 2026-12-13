@@ -2,7 +2,7 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -117,7 +117,12 @@ CREATE TABLE IF NOT EXISTS evidence (
     content_hash TEXT NULL,
     observed_at TEXT NOT NULL,
     verification_method TEXT NOT NULL DEFAULT 'manual_inspection',
-    notes TEXT NOT NULL DEFAULT ''
+    notes TEXT NOT NULL DEFAULT '',
+    selector TEXT NULL,
+    excerpt_hash TEXT NULL,
+    revalidated_by TEXT NULL,
+    revalidated_at TEXT NULL,
+    previous_content_hash TEXT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_evidence_project ON evidence(project_id);

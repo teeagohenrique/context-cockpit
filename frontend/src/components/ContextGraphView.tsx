@@ -31,6 +31,11 @@ interface Props {
   onRouteChange: (route: "focus" | "coverage") => void;
   onBudgetChange: (limit: number) => void;
   onUpdateItemState: (itemId: string, state: string) => Promise<void>;
+  onConfirmItemEvidence?: (itemId: string) => Promise<{
+    status: string;
+    message: string;
+    details?: { before?: string; after?: string | null; reason?: string; selector?: string };
+  }>;
   onRevokeDecision?: (decisionId: string, rationale: string) => Promise<void>;
   onGoToDecisionRoom?: () => void;
 }
@@ -68,6 +73,7 @@ export function ContextGraphView({
   onRouteChange,
   onBudgetChange,
   onUpdateItemState,
+  onConfirmItemEvidence,
   onRevokeDecision,
   onGoToDecisionRoom,
 }: Props) {
@@ -87,11 +93,19 @@ export function ContextGraphView({
   const [revokingOpen, setRevokingOpen] = useState(false);
   const [revokeRationale, setRevokeRationale] = useState("");
   const [revokingBusy, setRevokingBusy] = useState(false);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [revalFeedback, setRevalFeedback] = useState<{
+    status: string;
+    message: string;
+    before?: string;
+    after?: string | null;
+  } | null>(null);
   const [showLegendGuide, setShowLegendGuide] = useState(false);
 
   useEffect(() => {
     setRevokingOpen(false);
     setRevokeRationale("");
+    setRevalFeedback(null);
   }, [selectedNodeId]);
 
   useEffect(() => {
@@ -867,6 +881,63 @@ export function ContextGraphView({
                       >
                         <Ban className="h-3.5 w-3.5" /> {t.graph.revokeItem}
                       </button>
+                    </div>
+                  )}
+
+                {selectedNode.nodeType !== "stage" &&
+                  selectedNode.nodeType !== "skill" &&
+                  selectedNode.nodeType !== "evidence" &&
+                  selectedNode.nodeType !== "decision" &&
+                  selectedNode.lifecycleState === "review_required" &&
+                  onConfirmItemEvidence && (
+                    <div className="space-y-2 rounded-lg border border-brand-500/40 bg-brand-600/10 p-2.5 text-[11px]">
+                      <button
+                        type="button"
+                        disabled={confirmBusy}
+                        onClick={async () => {
+                          setConfirmBusy(true);
+                          setRevalFeedback(null);
+                          try {
+                            const res = await onConfirmItemEvidence(selectedNode.id);
+                            setRevalFeedback({
+                              status: res.status,
+                              message: res.message,
+                              before: res.details?.before,
+                              after: res.details?.after,
+                            });
+                          } finally {
+                            setConfirmBusy(false);
+                          }
+                        }}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-md bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-brand-500 disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" /> Continua válido
+                      </button>
+                      {revalFeedback && (
+                        <div
+                          className={`space-y-1.5 rounded-md border p-2 ${
+                            revalFeedback.status === "ok"
+                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+                              : "border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200"
+                          }`}
+                        >
+                          <p className="font-medium">{revalFeedback.message}</p>
+                          {(revalFeedback.before !== undefined || revalFeedback.after !== undefined) && (
+                            <div className="space-y-1 font-mono text-[10px]">
+                              <div className="rounded bg-canvas p-1.5">
+                                <span className="font-semibold text-ink-muted">Antes: </span>
+                                <span className="text-ink-primary">{revalFeedback.before ?? "—"}</span>
+                              </div>
+                              <div className="rounded bg-canvas p-1.5">
+                                <span className="font-semibold text-ink-muted">Depois: </span>
+                                <span className="text-ink-primary">
+                                  {revalFeedback.after ?? "Trecho removido do arquivo"}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
 

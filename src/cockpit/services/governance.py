@@ -37,6 +37,10 @@ from cockpit.domain.models import (
 )
 from cockpit.domain.security import compute_content_hash, compute_file_sha256, detect_secrets
 from cockpit.export.renderer import render_package_markdown
+from cockpit.ingestion.manifest_scanner import (
+    extract_manifest_selector_excerpt,
+    infer_manifest_selector,
+)
 from cockpit.ingestion.manifest_scanner import scan_project_manifests as _scan_manifests
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.compiler import ContextCompiler
@@ -170,40 +174,66 @@ class GovernanceService:
             )
         return ServiceResult(status=ServiceStatus.OK, message="Item localizado.", data=matches[0])
 
+    @staticmethod
+    def _resolve_local_evidence_path(ev: Evidence) -> Path | None:
+        """Resolve o caminho de uma evidência local garantindo contenção em source_root."""
+        try:
+            if ev.source_root:
+                root = Path(ev.source_root).resolve(strict=True)
+                path = (root / ev.locator).resolve(strict=True)
+                if not path.is_relative_to(root) or not path.is_file():
+                    return None
+                return path
+            path = Path(ev.locator)
+            return path if path.is_file() else None
+        except OSError:
+            return None
+
     def verify_local_sources(self, project_id: str) -> ServiceResult[list[str]]:
-        """Recalcula SHA-256 de fontes locais e marca itens ligados como review_required se o hash mudou."""
+        """Revalida evidências locais (por trecho quando há selector+excerpt_hash; arquivo inteiro caso contrário)."""
         evidences = self.repo.list_evidence(project_id)
         flagged_item_ids: list[str] = []
 
         for ev in evidences:
             if ev.source_type != EvidenceSourceType.LOCAL_FILE or not ev.content_hash:
                 continue
-            try:
-                if ev.source_root:
-                    root = Path(ev.source_root).resolve(strict=True)
-                    path = (root / ev.locator).resolve(strict=True)
-                    if not path.is_relative_to(root):
-                        source_changed = True
-                    else:
-                        source_changed = (not path.is_file()) or (
-                            compute_file_sha256(str(path)) != ev.content_hash
-                        )
-                else:
-                    path = Path(ev.locator)
-                    source_changed = (not path.is_file()) or (
-                        compute_file_sha256(str(path)) != ev.content_hash
-                    )
-            except OSError:
+            path = self._resolve_local_evidence_path(ev)
+            if path is None:
                 source_changed = True
+            elif ev.selector and ev.excerpt_hash:
+                _, _, current_excerpt_hash = extract_manifest_selector_excerpt(
+                    path, ev.locator, ev.selector
+                )
+                source_changed = (current_excerpt_hash is None) or (
+                    current_excerpt_hash != ev.excerpt_hash
+                )
+            else:
+                try:
+                    source_changed = compute_file_sha256(str(path)) != ev.content_hash
+                except OSError:
+                    source_changed = True
+
             if source_changed:
                 links = self.repo.list_evidence_links_for_evidence(ev.id)
                 for link in links:
                     if link.context_item_id:
+                        ci = self.repo.get_context_item(link.context_item_id)
+                        if ci is None or ci.lifecycle_state in (
+                            LifecycleState.REVOKED,
+                            LifecycleState.SUPERSEDED,
+                        ):
+                            continue
                         self.repo.update_context_item_state(
                             link.context_item_id, lifecycle_state=LifecycleState.REVIEW_REQUIRED
                         )
                         flagged_item_ids.append(link.context_item_id)
                     elif link.decision_id:
+                        dec = self.repo.get_decision(link.decision_id)
+                        if dec is None or dec.lifecycle_state in (
+                            LifecycleState.REVOKED,
+                            LifecycleState.SUPERSEDED,
+                        ):
+                            continue
                         self.repo.update_decision_state(
                             link.decision_id, lifecycle_state=LifecycleState.REVIEW_REQUIRED
                         )
@@ -216,6 +246,101 @@ class GovernanceService:
             else "Todas as fontes locais verificadas estão íntegras."
         )
         return ServiceResult(status=status, message=message, data=flagged_item_ids)
+
+    def confirm_item_evidence_revalidation(
+        self, item_id: str, *, actor: str = "human"
+    ) -> ServiceResult[ContextItem]:
+        """Confirma 'Continua válido' somente se o trecho original permanecer igual (ADR-016)."""
+        item = self.repo.get_context_item(item_id)
+        if not item:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Item não encontrado: {item_id}",
+            )
+        if item.lifecycle_state in (LifecycleState.REVOKED, LifecycleState.SUPERSEDED):
+            return ServiceResult(
+                status=ServiceStatus.CONFLICT,
+                message=f"Não é possível revalidar item em estado '{item.lifecycle_state.value}'.",
+            )
+
+        evidences = self.repo.list_evidence_for_context_item(item_id)
+        evidence_updates: list[tuple[str, str | None, str | None, str | None]] = []
+
+        for ev in evidences:
+            if ev.source_type != EvidenceSourceType.LOCAL_FILE:
+                continue
+            path = self._resolve_local_evidence_path(ev)
+            if path is None:
+                return ServiceResult(
+                    status=ServiceStatus.CONFLICT,
+                    message=f"Arquivo-fonte '{ev.locator}' não encontrado. Substitua o item em vez de confirmar.",
+                    details={
+                        "reason": "file_not_found",
+                        "evidence_id": ev.id,
+                        "locator": ev.locator,
+                        "before": ev.notes,
+                        "after": None,
+                    },
+                )
+            if ev.selector and ev.excerpt_hash:
+                current_file_hash, current_excerpt, current_excerpt_hash = (
+                    extract_manifest_selector_excerpt(path, ev.locator, ev.selector)
+                )
+                if current_excerpt_hash is None:
+                    return ServiceResult(
+                        status=ServiceStatus.CONFLICT,
+                        message=(
+                            f"O trecho '{ev.selector}' não existe mais em '{ev.locator}'. "
+                            "Substitua o item para preservar o histórico."
+                        ),
+                        details={
+                            "reason": "selector_not_found",
+                            "evidence_id": ev.id,
+                            "selector": ev.selector,
+                            "before": ev.notes,
+                            "after": None,
+                        },
+                    )
+                if current_excerpt_hash != ev.excerpt_hash:
+                    return ServiceResult(
+                        status=ServiceStatus.CONFLICT,
+                        message=(
+                            f"O trecho '{ev.selector}' mudou em '{ev.locator}'. "
+                            "Promova ou crie um item substituto em vez de confirmar o antigo."
+                        ),
+                        details={
+                            "reason": "excerpt_changed",
+                            "evidence_id": ev.id,
+                            "selector": ev.selector,
+                            "before": ev.notes,
+                            "after": current_excerpt,
+                        },
+                    )
+                evidence_updates.append(
+                    (ev.id, current_file_hash, current_excerpt_hash, ev.content_hash)
+                )
+            else:
+                try:
+                    current_file_hash = compute_file_sha256(str(path))
+                except OSError:
+                    return ServiceResult(
+                        status=ServiceStatus.CONFLICT,
+                        message=f"Não foi possível ler '{ev.locator}' para revalidação.",
+                        details={"reason": "file_unreadable", "evidence_id": ev.id},
+                    )
+                evidence_updates.append((ev.id, current_file_hash, None, ev.content_hash))
+
+        updated = self.repo.revalidate_item_evidence_atomic(
+            item_id=item.id,
+            evidence_updates=evidence_updates,
+            actor=actor,
+        )
+        return ServiceResult(
+            status=ServiceStatus.OK,
+            message="Evidência confirmada e item restaurado para aprovado.",
+            data=updated,
+            details={"revalidated_evidence_count": len(evidence_updates), "actor": actor},
+        )
 
     def approve_and_freeze_package(
         self,
@@ -829,17 +954,20 @@ class GovernanceService:
             or final_scope != cand.scope
         )
         previous_item_id = cand.promoted_item_id
+        prev_item = self.repo.get_context_item(previous_item_id) if previous_item_id else None
+        effective_stage_id = stage_id if stage_id is not None else (prev_item.stage_id if prev_item else None)
+        effective_mandatory = mandatory or (prev_item.mandatory if prev_item else False)
 
         item = ContextItem(
             project_id=cand.project_id,
-            stage_id=stage_id,
+            stage_id=effective_stage_id,
             item_type=cand.candidate_type,
             title=final_title,
             payload=final_payload,
             scope=final_scope,
             lifecycle_state=LifecycleState.APPROVED,
             verification_state=VerificationState.UNVERIFIED,
-            mandatory=mandatory,
+            mandatory=effective_mandatory,
             author=author,
             supersedes_id=previous_item_id,
         )
@@ -871,6 +999,7 @@ class GovernanceService:
             if payload_edited
             else f"Trecho extraído: {cand.excerpt}"
         )
+        selector = infer_manifest_selector(cand.relative_path, cand.title, cand.excerpt)
         ev = Evidence(
             project_id=cand.project_id,
             source_type=EvidenceSourceType.LOCAL_FILE,
@@ -879,6 +1008,8 @@ class GovernanceService:
             content_hash=cand.source_hash,
             verification_method="manifest_scanner_v1",
             notes=ev_notes,
+            selector=selector,
+            excerpt_hash=cand.excerpt_hash if selector else None,
         )
         link = ContextItemEvidence(
             evidence_id=ev.id,

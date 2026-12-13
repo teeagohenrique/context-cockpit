@@ -128,6 +128,11 @@ class Evidence(BaseModel):
     observed_at: str = Field(default_factory=utc_now_iso)
     verification_method: str = "manual_inspection"
     notes: str = ""
+    selector: str | None = None
+    excerpt_hash: str | None = None
+    revalidated_by: str | None = None
+    revalidated_at: str | None = None
+    previous_content_hash: str | None = None
 
 
 class ContextItemEvidence(BaseModel):

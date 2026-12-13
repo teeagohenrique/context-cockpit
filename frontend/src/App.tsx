@@ -512,6 +512,13 @@ export default function App() {
             await api.updateItemState(itemId, state);
             await loadStageData(project, stage, budgetLimit, route, overrides);
           }}
+          onConfirmItemEvidence={async (itemId) => {
+            const res = await api.confirmItemEvidence(itemId);
+            if (res.status === "ok" && project && stage) {
+              await loadStageData(project, stage, budgetLimit, route, overrides);
+            }
+            return res;
+          }}
           onRevokeDecision={async (decisionId, rationale) => {
             if (!project || !stage) return;
             await api.revokeDecision(decisionId, rationale);
