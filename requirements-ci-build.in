@@ -1,0 +1,2 @@
+# Dependência de build necessária para `pip install --no-deps --no-build-isolation -e .` no CI
+setuptools>=68.0
