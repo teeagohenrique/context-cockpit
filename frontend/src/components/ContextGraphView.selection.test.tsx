@@ -154,4 +154,30 @@ describe("ContextGraphView — painel de detalhes", () => {
     expect(screen.getByText(/requires-python = ">=3\.11"/i)).toBeInTheDocument();
     expect(screen.getByText(/requires-python = ">=3\.12"/i)).toBeInTheDocument();
   });
+
+  it("permite aposentar item em review_required com justificativa pela tela", async () => {
+    const node = makeNode("review_required");
+    const onRetireItem = vi.fn().mockResolvedValue(undefined);
+    render(
+      <ContextGraphView
+        graph={makeGraph([node])}
+        route="focus"
+        budgetLimit={1200}
+        onRouteChange={vi.fn()}
+        onBudgetChange={vi.fn()}
+        onUpdateItemState={vi.fn().mockResolvedValue(undefined)}
+        onConfirmItemEvidence={vi.fn().mockResolvedValue({ status: "conflict", message: "Removido" })}
+        onRetireItem={onRetireItem}
+      />
+    );
+
+    tapNode(node);
+    fireEvent.click(screen.getByRole("button", { name: /Aposentar item/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Explique por que este item está sendo aposentado/i), {
+      target: { value: "Trecho removido do pyproject.toml" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Confirmar aposentadoria/i }));
+
+    expect(onRetireItem).toHaveBeenCalledWith("ctx_1", "Trecho removido do pyproject.toml");
+  });
 });

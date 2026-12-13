@@ -9,6 +9,7 @@ from pathlib import Path
 from cockpit import COMPILER_VERSION, SCHEMA_VERSION
 from cockpit.domain.enums import (
     CandidateStatus,
+    ContextItemType,
     ContextRelationType,
     ContextSufficiency,
     EvidenceRelationType,
@@ -320,6 +321,32 @@ class GovernanceService:
                     (ev.id, current_file_hash, current_excerpt_hash, ev.content_hash)
                 )
             else:
+                # Se a evidência veio do manifest_scanner mas não pôde receber backfill de excerpt_hash
+                # (ex.: rescan pré-migração sobrescreveu discovered_candidates), ainda validamos contra evidence.notes.
+                if ev.verification_method == "manifest_scanner_v1" and ev.notes.startswith(
+                    "Trecho extraído: "
+                ):
+                    orig_excerpt = ev.notes.removeprefix("Trecho extraído: ")
+                    inferred_sel = infer_manifest_selector(ev.locator, item.title, orig_excerpt)
+                    if inferred_sel:
+                        _, current_excerpt, _ = extract_manifest_selector_excerpt(
+                            path, ev.locator, inferred_sel
+                        )
+                        if current_excerpt != orig_excerpt:
+                            return ServiceResult(
+                                status=ServiceStatus.CONFLICT,
+                                message=(
+                                    f"O trecho original em '{ev.locator}' mudou ou foi removido. "
+                                    "Substitua ou aposente o item em vez de confirmar o antigo."
+                                ),
+                                details={
+                                    "reason": "excerpt_changed",
+                                    "evidence_id": ev.id,
+                                    "selector": inferred_sel,
+                                    "before": orig_excerpt,
+                                    "after": current_excerpt,
+                                },
+                            )
                 try:
                     current_file_hash = compute_file_sha256(str(path))
                 except OSError:
@@ -340,6 +367,65 @@ class GovernanceService:
             message="Evidência confirmada e item restaurado para aprovado.",
             data=updated,
             details={"revalidated_evidence_count": len(evidence_updates), "actor": actor},
+        )
+
+    def retire_context_item(
+        self, item_id: str, *, rationale: str, actor: str = "human"
+    ) -> ServiceResult[ContextItem]:
+        """Aposenta um item com justificativa humana, preservando histórico e destravando compilação (ADR-016)."""
+        clean_rationale = rationale.strip()
+        if not clean_rationale:
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Justificativa curta é obrigatória para aposentar um item.",
+            )
+        findings = detect_secrets({"rationale": clean_rationale, "actor": actor}, "retire_item")
+        if findings:
+            rules = [f"{f.rule_name} ({f.field_path})" for f in findings]
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Possível segredo detectado na justificativa. Remova credenciais antes de salvar.",
+                details={"findings": rules},
+            )
+
+        item = self.repo.get_context_item(item_id)
+        if not item:
+            return ServiceResult(
+                status=ServiceStatus.NOT_FOUND,
+                message=f"Item não encontrado: {item_id}",
+            )
+        if item.lifecycle_state in (LifecycleState.SUPERSEDED, LifecycleState.REVOKED):
+            return ServiceResult(
+                status=ServiceStatus.CONFLICT,
+                message=f"Item já está em estado '{item.lifecycle_state.value}'.",
+            )
+
+        successor = ContextItem(
+            project_id=item.project_id,
+            stage_id=item.stage_id,
+            item_type=ContextItemType.NARRATIVE_SUMMARY,
+            title=f"Aposentadoria: {item.title}",
+            payload={
+                "retired_item_id": item.id,
+                "retired_title": item.title,
+                "rationale": clean_rationale,
+            },
+            scope=item.scope,
+            lifecycle_state=LifecycleState.APPROVED,
+            verification_state=VerificationState.NOT_APPLICABLE,
+            mandatory=False,
+            author=actor,
+            supersedes_id=item.id,
+        )
+        saved = self.repo.retire_context_item_atomic(
+            retired_item_id=item.id,
+            successor_item=successor,
+        )
+        return ServiceResult(
+            status=ServiceStatus.OK,
+            message="Item aposentado com justificativa registrada e histórico preservado.",
+            data=saved,
+            details={"retired_item_id": item.id, "successor_item_id": saved.id},
         )
 
     def approve_and_freeze_package(

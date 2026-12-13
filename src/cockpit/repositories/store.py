@@ -402,6 +402,53 @@ class CockpitRepository:
             ).fetchone()
         return self._row_to_context_item(row) if row else None
 
+    def retire_context_item_atomic(
+        self,
+        *,
+        retired_item_id: str,
+        successor_item: ContextItem,
+    ) -> ContextItem:
+        """Aposenta um item marcando-o como superseded e criando um sucessor explicativo em transação única."""
+        now = utc_now_iso()
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO context_items (
+                    id, project_id, stage_id, item_type, title, payload_json, scope_json,
+                    lifecycle_state, verification_state, mandatory, author, version,
+                    supersedes_id, content_hash, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    successor_item.id,
+                    successor_item.project_id,
+                    successor_item.stage_id,
+                    successor_item.item_type.value,
+                    successor_item.title,
+                    json.dumps(successor_item.payload, sort_keys=True, ensure_ascii=False),
+                    json.dumps(successor_item.scope, ensure_ascii=False),
+                    successor_item.lifecycle_state.value,
+                    successor_item.verification_state.value,
+                    int(successor_item.mandatory),
+                    successor_item.author,
+                    successor_item.version,
+                    successor_item.supersedes_id,
+                    successor_item.content_hash,
+                    successor_item.created_at,
+                    successor_item.updated_at,
+                ),
+            )
+            conn.execute(
+                """
+                UPDATE context_items
+                SET lifecycle_state = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (LifecycleState.SUPERSEDED.value, now, retired_item_id),
+            )
+        return successor_item
+
     # --- Relations ---
 
     def create_relation(self, relation: ContextRelation) -> ContextRelation:

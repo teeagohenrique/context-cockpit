@@ -433,3 +433,153 @@ def test_confirm_revalidation_rolls_back_atomically_on_mid_transaction_failure(
     reloaded_item = store.get_context_item(item_id)
     assert reloaded_item is not None and reloaded_item.lifecycle_state == LifecycleState.REVIEW_REQUIRED
 
+
+def test_v7_rescan_before_migration_008_does_not_approve_stale_fact(tmp_path: Path) -> None:
+    """RED 1: v7 promove >=3.11, muda para >=3.12, rescan sobrescreve candidate, depois migra v7->v8."""
+    repo_root = tmp_path / "rescan_legacy_repo"
+    repo_root.mkdir()
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "legacy-rescan"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n',
+        encoding="utf-8",
+    )
+
+    db_file = tmp_path / "legacy_rescan_v7.db"
+    db_init = Database(db_file)
+    store_init = CockpitRepository(db_init)
+    project = store_init.create_project(
+        Project(name="Legacy Rescan", north_star="Não aprovar fato antigo", source_root=str(repo_root))
+    )
+    stage = store_init.create_stage(
+        Stage(
+            project_id=project.id,
+            title="Etapa Rescan",
+            objective="Garantir revisão após rescan pré-migração",
+            scope=["python"],
+        )
+    )
+    gov_init = GovernanceService(store_init, ContextCompiler(store_init))
+    gov_init.scan_project_manifests(project.id, repo_root)
+    req_cand = next(
+        c for c in store_init.list_discovered_candidates(project.id) if "requires-python" in c.excerpt
+    )
+    prom = gov_init.promote_candidate(req_cand.id, stage_id=None)
+    assert prom.data is not None
+    old_item_id = prom.data.id
+
+    # Arquivo muda para >=3.12 e usuário roda novo scan ANTES da migração (sobrescreve discovered_candidates!)
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "legacy-rescan"\nversion = "0.1.0"\nrequires-python = ">=3.12"\n',
+        encoding="utf-8",
+    )
+    gov_init.scan_project_manifests(project.id, repo_root)
+
+    # Simula estado exato de banco v7 (sem colunas da 008)
+    raw = sqlite3.connect(db_file)
+    for col in ("selector", "excerpt_hash", "revalidated_by", "revalidated_at", "previous_content_hash"):
+        raw.execute(f"ALTER TABLE evidence DROP COLUMN {col};")
+    raw.execute("PRAGMA user_version = 7;")
+    raw.commit()
+    raw.close()
+
+    # Roda Migration 008 (v7 -> v8)
+    db_v8 = Database(db_file)
+    store_v8 = CockpitRepository(db_v8)
+    comp_v8 = ContextCompiler(store_v8)
+    gov_v8 = GovernanceService(store_v8, comp_v8)
+
+    # O item antigo (>=3.11) DEVE pedir revisão, recusar "Continua válido" e impedir aprovação
+    ver = gov_v8.verify_local_sources(project.id)
+    assert ver.status == ServiceStatus.STALE_SOURCE
+    assert old_item_id in (ver.data or [])
+
+    confirm = gov_v8.confirm_item_evidence_revalidation(old_item_id, actor="human")
+    assert confirm.status == ServiceStatus.CONFLICT
+
+    comp_blocked = comp_v8.compile_route(stage.id, RouteType.FOCUS, 1200)
+    assert comp_blocked.can_approve is False
+
+    # Só destrava promovendo o substituto (>=3.12)
+    new_cand = next(
+        c for c in store_v8.list_discovered_candidates(project.id) if ">=3.12" in c.excerpt
+    )
+    prom_new = gov_v8.promote_candidate(new_cand.id, stage_id=None)
+    assert prom_new.status == ServiceStatus.OK
+
+    comp_ok = comp_v8.compile_route(stage.id, RouteType.FOCUS, 1200)
+    assert comp_ok.can_approve is True
+
+
+def test_removed_excerpt_can_be_unblocked_via_api_retire_without_store(tmp_path: Path) -> None:
+    """RED 2: trecho removido do manifesto é destravado usando APENAS a API (sem chamar store)."""
+    from fastapi.testclient import TestClient
+
+    from cockpit.api.app import create_app
+
+    repo_root = tmp_path / "api_retire_repo"
+    repo_root.mkdir()
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "api-retire"\nversion = "0.1.0"\nrequires-python = ">=3.11"\n',
+        encoding="utf-8",
+    )
+
+    app = create_app(tmp_path / "api_retire.db")
+    client = TestClient(app)
+
+    prj = client.post(
+        "/api/projects",
+        json={"name": "API Retire", "north_star": "Destravar via API"},
+    ).json()
+    stg = client.post(
+        f"/api/projects/{prj['id']}/stages",
+        json={"title": "Etapa 1", "objective": "Aprovar via API", "scope": ["python"]},
+    ).json()
+    assert client.patch(
+        f"/api/projects/{prj['id']}/source-root",
+        json={"source_root": str(repo_root)},
+    ).status_code == 200
+    assert client.post(f"/api/projects/{prj['id']}/candidates/scan").status_code == 200
+
+    cands = client.get(f"/api/projects/{prj['id']}/candidates?stage_id={stg['id']}").json()["data"]["items"]
+    req_cand = next(c for c in cands if "requires-python" in c["excerpt"])
+    prom = client.post(f"/api/candidates/{req_cand['id']}/promote", json={"stage_id": None}).json()
+    item_id = prom["data"]["id"]
+
+    # Remove requires-python do arquivo e verifica fontes pela API
+    (repo_root / "pyproject.toml").write_text(
+        '[project]\nname = "api-retire"\nversion = "0.1.0"\n',
+        encoding="utf-8",
+    )
+    ver = client.post(f"/api/projects/{prj['id']}/verify-sources").json()
+    assert ver["status"] == "stale_source"
+
+    # "Continua válido" via API -> 409 Conflict
+    conf = client.post(f"/api/items/{item_id}/confirm-evidence")
+    assert conf.status_code == 409
+
+    # Aposenta o item com justificativa via API -> 200 e destrava a aprovação do pacote
+    retire = client.post(
+        f"/api/items/{item_id}/retire",
+        json={"rationale": "Restrição requires-python removida do pyproject.toml."},
+    )
+    assert retire.status_code == 200
+
+    comp = client.post(
+        f"/api/stages/{stg['id']}/compile",
+        json={"budget_limit": 1200, "optional_overrides": {}},
+    ).json()
+    assert comp["focus"]["can_approve"] is True
+
+    app_res = client.post(
+        f"/api/stages/{stg['id']}/approve",
+        headers={"Idempotency-Key": "api-retire-approve-1"},
+        json={
+            "route": "focus",
+            "budget_limit": 1200,
+            "rationale": "Item aposentado via API após remoção do trecho.",
+            "optional_overrides": {},
+            "expected_compilation_fingerprint": comp["focus"]["compilation_fingerprint"],
+        },
+    ).json()
+    assert app_res["status"] == "ok"
+
+

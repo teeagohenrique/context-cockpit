@@ -36,6 +36,7 @@ interface Props {
     message: string;
     details?: { before?: string; after?: string | null; reason?: string; selector?: string };
   }>;
+  onRetireItem?: (itemId: string, rationale: string) => Promise<void>;
   onRevokeDecision?: (decisionId: string, rationale: string) => Promise<void>;
   onGoToDecisionRoom?: () => void;
 }
@@ -74,6 +75,7 @@ export function ContextGraphView({
   onBudgetChange,
   onUpdateItemState,
   onConfirmItemEvidence,
+  onRetireItem,
   onRevokeDecision,
   onGoToDecisionRoom,
 }: Props) {
@@ -94,6 +96,9 @@ export function ContextGraphView({
   const [revokeRationale, setRevokeRationale] = useState("");
   const [revokingBusy, setRevokingBusy] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [retireOpen, setRetireOpen] = useState(false);
+  const [retireRationale, setRetireRationale] = useState("");
+  const [retireBusy, setRetireBusy] = useState(false);
   const [revalFeedback, setRevalFeedback] = useState<{
     status: string;
     message: string;
@@ -106,6 +111,8 @@ export function ContextGraphView({
     setRevokingOpen(false);
     setRevokeRationale("");
     setRevalFeedback(null);
+    setRetireOpen(false);
+    setRetireRationale("");
   }, [selectedNodeId]);
 
   useEffect(() => {
@@ -933,6 +940,58 @@ export function ContextGraphView({
                                 <span className="text-ink-primary">
                                   {revalFeedback.after ?? "Trecho removido do arquivo"}
                                 </span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {onRetireItem && (
+                        <div className="border-t border-borderSubtle pt-2">
+                          {!retireOpen ? (
+                            <button
+                              type="button"
+                              onClick={() => setRetireOpen(true)}
+                              className="flex w-full items-center justify-center gap-1.5 rounded-md border border-borderSubtle bg-canvas px-3 py-1.5 text-xs font-medium text-ink-primary hover:border-brand-500"
+                            >
+                              Aposentar item (trecho removido)
+                            </button>
+                          ) : (
+                            <div className="space-y-1.5">
+                              <textarea
+                                value={retireRationale}
+                                onChange={(e) => setRetireRationale(e.target.value)}
+                                rows={2}
+                                placeholder="Explique por que este item está sendo aposentado..."
+                                className="w-full rounded-md border border-borderSubtle bg-canvas px-2 py-1.5 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
+                              />
+                              <div className="flex gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={!retireRationale.trim() || retireBusy}
+                                  onClick={async () => {
+                                    setRetireBusy(true);
+                                    try {
+                                      await onRetireItem(selectedNode.id, retireRationale.trim());
+                                      setRetireOpen(false);
+                                      setRetireRationale("");
+                                    } finally {
+                                      setRetireBusy(false);
+                                    }
+                                  }}
+                                  className="flex-1 rounded-md bg-brand-600 py-1.5 text-[11px] font-semibold text-white hover:bg-brand-500 disabled:opacity-40"
+                                >
+                                  Confirmar aposentadoria
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRetireOpen(false);
+                                    setRetireRationale("");
+                                  }}
+                                  className="rounded-md border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs text-ink-secondary"
+                                >
+                                  {t.common.cancel}
+                                </button>
                               </div>
                             </div>
                           )}

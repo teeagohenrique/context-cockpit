@@ -519,6 +519,11 @@ export default function App() {
             }
             return res;
           }}
+          onRetireItem={async (itemId, rationale) => {
+            if (!project || !stage) return;
+            await api.retireItem(itemId, rationale);
+            await loadStageData(project, stage, budgetLimit, route, overrides);
+          }}
           onRevokeDecision={async (decisionId, rationale) => {
             if (!project || !stage) return;
             await api.revokeDecision(decisionId, rationale);
