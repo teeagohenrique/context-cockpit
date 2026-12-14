@@ -19,6 +19,7 @@ from cockpit.domain.enums import (
     PackageStatus,
     PrecisionType,
     ReasonCode,
+    ResourceAuthorizationState,
     RouteType,
     SelectionDecision,
     StageStatus,
@@ -37,6 +38,8 @@ from cockpit.domain.models import (
     Project,
     ProjectSkill,
     Skill,
+    SkillResourceAuthorization,
+    SkillResourceRevocation,
     Stage,
     utc_now_iso,
 )
@@ -1405,3 +1408,134 @@ class CockpitRepository:
             discovered_at=row["discovered_at"],
             updated_at=row["updated_at"],
         )
+
+    # --- Autorização granular append-only de recursos N3 (ADR-018) ---------------------
+
+    def record_skill_resource_authorization(
+        self, auth: SkillResourceAuthorization
+    ) -> SkillResourceAuthorization:
+        """Insere decisão humana append-only em skill_resource_authorizations."""
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO skill_resource_authorizations (
+                    id, project_id, skill_id, resource_path,
+                    authorized_skill_commit_sha, content_hash, state,
+                    decided_by, decided_at, rationale
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    auth.id,
+                    auth.project_id,
+                    auth.skill_id,
+                    auth.resource_path,
+                    auth.authorized_skill_commit_sha,
+                    auth.content_hash,
+                    auth.state.value,
+                    auth.decided_by,
+                    auth.decided_at,
+                    auth.rationale,
+                ),
+            )
+            seq = cur.lastrowid
+        return auth.model_copy(update={"seq": seq})
+
+    def record_skill_resource_revocation(
+        self, revocation: SkillResourceRevocation
+    ) -> SkillResourceRevocation:
+        """Insere revogação append-only vinculada ao decision_id específico."""
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO skill_resource_revocations (
+                    id, decision_id, revoked_by, revoked_at, rationale
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    revocation.id,
+                    revocation.decision_id,
+                    revocation.revoked_by,
+                    revocation.revoked_at,
+                    revocation.rationale,
+                ),
+            )
+            seq = cur.lastrowid
+        return revocation.model_copy(update={"seq": seq})
+
+    def list_skill_resource_authorizations(
+        self,
+        project_id: str,
+        skill_id: str,
+        resource_path: str,
+    ) -> list[SkillResourceAuthorization]:
+        """Retorna o histórico completo ordenado por seq ascendente."""
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM skill_resource_authorizations
+                WHERE project_id = ? AND skill_id = ? AND resource_path = ?
+                ORDER BY seq ASC
+                """,
+                (project_id, skill_id, resource_path),
+            ).fetchall()
+        return [
+            SkillResourceAuthorization(
+                seq=row["seq"],
+                id=row["id"],
+                project_id=row["project_id"],
+                skill_id=row["skill_id"],
+                resource_path=row["resource_path"],
+                authorized_skill_commit_sha=row["authorized_skill_commit_sha"],
+                content_hash=row["content_hash"],
+                state=ResourceAuthorizationState(row["state"]),
+                decided_by=row["decided_by"],
+                decided_at=row["decided_at"],
+                rationale=row["rationale"],
+            )
+            for row in rows
+        ]
+
+    def get_latest_skill_resource_authorization(
+        self,
+        project_id: str,
+        skill_id: str,
+        resource_path: str,
+        content_hash: str,
+    ) -> SkillResourceAuthorization | None:
+        """Retorna a decisão mais recente (por seq) para a identidade completa."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM skill_resource_authorizations
+                WHERE project_id = ? AND skill_id = ? AND resource_path = ? AND content_hash = ?
+                ORDER BY seq DESC
+                LIMIT 1
+                """,
+                (project_id, skill_id, resource_path, content_hash),
+            ).fetchone()
+        if not row:
+            return None
+        return SkillResourceAuthorization(
+            seq=row["seq"],
+            id=row["id"],
+            project_id=row["project_id"],
+            skill_id=row["skill_id"],
+            resource_path=row["resource_path"],
+            authorized_skill_commit_sha=row["authorized_skill_commit_sha"],
+            content_hash=row["content_hash"],
+            state=ResourceAuthorizationState(row["state"]),
+            decided_by=row["decided_by"],
+            decided_at=row["decided_at"],
+            rationale=row["rationale"],
+        )
+
+    def is_skill_resource_decision_revoked(self, decision_id: str) -> bool:
+        """Verifica se o decision_id específico possui registro de revogação."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM skill_resource_revocations WHERE decision_id = ? LIMIT 1",
+                (decision_id,),
+            ).fetchone()
+        return row is not None

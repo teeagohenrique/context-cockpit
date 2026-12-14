@@ -22,6 +22,7 @@ from cockpit.domain.enums import (
     PackageStatus,
     PrecisionType,
     ReasonCode,
+    ResourceAuthorizationState,
     RouteType,
     SelectionDecision,
     ServiceStatus,
@@ -316,6 +317,7 @@ class CompilationCandidate(BaseModel):
     reason_text: str
     estimated_tokens: int = 0
     origin: str = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class BlockingReason(BaseModel):
@@ -396,3 +398,52 @@ class DiscoveredCandidate(BaseModel):
     evidence_id: str | None = None
     discovered_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class SkillResourceAuthorization(BaseModel):
+    """Decisão humana append-only de autorização de um recurso N3 (ADR-018)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int | None = None
+    id: str = Field(default_factory=lambda: new_id("sra"))
+    project_id: str = Field(min_length=1)
+    skill_id: str = Field(min_length=1)
+    resource_path: str = Field(min_length=1)
+    authorized_skill_commit_sha: str = Field(min_length=1)
+    content_hash: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    state: ResourceAuthorizationState
+    decided_by: str = "human"
+    decided_at: str = Field(default_factory=utc_now_iso)
+    rationale: str = ""
+
+    @model_validator(mode="after")
+    def _validate_policy(self) -> SkillResourceAuthorization:
+        from cockpit.ingestion.skill_resources import validate_resource_path
+
+        validate_resource_path(self.resource_path)
+        if self.state == ResourceAuthorizationState.REVOKED:
+            raise ValueError("Revogação deve ser registrada via SkillResourceRevocation.")
+        if self.state == ResourceAuthorizationState.DENIED and not self.rationale.strip():
+            raise ValueError("Justificativa (rationale) é obrigatória ao negar um recurso N3.")
+        return self
+
+
+class SkillResourceRevocation(BaseModel):
+    """Registro append-only de revogação vinculado a um decision_id específico."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int | None = None
+    id: str = Field(default_factory=lambda: new_id("srr"))
+    decision_id: str = Field(min_length=1)
+    revoked_by: str = "human"
+    revoked_at: str = Field(default_factory=utc_now_iso)
+    rationale: str = Field(min_length=1)
+
+    @field_validator("rationale")
+    @classmethod
+    def _validate_non_blank_rationale(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Justificativa (rationale) não pode ser vazia na revogação.")
+        return value

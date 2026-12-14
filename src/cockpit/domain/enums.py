@@ -99,6 +99,7 @@ class ReasonCode(StrEnum):
     DEPENDENCY_OF_SELECTED_ITEM = "dependency_of_selected_item"
     INCLUDED_FOR_COVERAGE = "included_for_coverage"
     DOWNGRADED_FOR_COVERAGE = "downgraded_for_coverage"
+    DOWNGRADED_BUDGET = "downgraded_budget"
     HUMAN_INCLUDED = "human_included"
     HUMAN_EXCLUDED = "human_excluded"
     EXCLUDED_LOW_RELEVANCE = "excluded_low_relevance"
@@ -108,6 +109,10 @@ class ReasonCode(StrEnum):
     CONFLICT_UNRESOLVED = "conflict_unresolved"
     INCOMPATIBLE_SKILL = "incompatible_skill"
     DUPLICATE_OR_SUPERSEDED = "duplicate_or_superseded"
+    RESOURCE_INCLUDED = "resource_included"
+    EXCLUDED_NOT_AUTHORIZED = "excluded_not_authorized"
+    EXCLUDED_INTEGRITY_MISMATCH = "excluded_integrity_mismatch"
+    EXCLUDED_SECRET_SUSPECTED = "excluded_secret_suspected"
 
 
 class ServiceStatus(StrEnum):
@@ -156,3 +161,11 @@ class CandidateStatus(StrEnum):
     SUGGESTED = "suggested"
     PROMOTED = "promoted"
     DISMISSED = "dismissed"
+
+
+class ResourceAuthorizationState(StrEnum):
+    NOT_REVIEWED = "not_reviewed"
+    PENDING = "pending"
+    AUTHORIZED = "authorized"
+    DENIED = "denied"
+    REVOKED = "revoked"
