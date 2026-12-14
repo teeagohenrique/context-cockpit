@@ -24,6 +24,7 @@ import type {
   Project,
   ProjectMetrics,
   ProjectSkillRecord,
+  ResourceSelectionInput,
   Stage,
   StageGraphResponse,
 } from "./types";
@@ -50,6 +51,9 @@ export default function App() {
   const [route, setRoute] = useState<"focus" | "coverage">("focus");
   const [budgetLimit, setBudgetLimit] = useState(1200);
   const [overrides, setOverrides] = useState<Record<string, "included" | "excluded">>({});
+  const [resourceSelections, setResourceSelections] = useState<
+    Record<string, ResourceSelectionInput[]>
+  >({});
   const [compiled, setCompiled] = useState<{
     focus: CompiledRouteResult;
     coverage: CompiledRouteResult;
@@ -86,13 +90,14 @@ export default function App() {
       stg: Stage,
       limit: number,
       activeRoute: "focus" | "coverage",
-      ov: Record<string, "included" | "excluded">
+      ov: Record<string, "included" | "excluded">,
+      resSel?: Record<string, ResourceSelectionInput[]>
     ) => {
       try {
         setError(null);
         const [g, comp, skls, pkgs, met] = await Promise.all([
           api.getStageGraph(stg.id, limit, activeRoute),
-          api.compileStage(stg.id, limit, ov),
+          api.compileStage(stg.id, limit, ov, resSel),
           api.listProjectSkills(prj.id),
           api.listPackages(stg.id),
           api.getProjectMetrics(prj.id),
@@ -131,6 +136,7 @@ export default function App() {
       const prj = list.find((p) => p.id === projectId) ?? null;
       setProject(prj);
       setOverrides({});
+      setResourceSelections({});
       if (!prj) return;
       const stgs = await api.listStages(prj.id);
       setStages(stgs);
@@ -167,9 +173,9 @@ export default function App() {
 
   useEffect(() => {
     if (project && stage) {
-      void loadStageData(project, stage, budgetLimit, route, overrides);
+      void loadStageData(project, stage, budgetLimit, route, overrides, resourceSelections);
     }
-  }, [project, stage, budgetLimit, route, overrides, loadStageData]);
+  }, [project, stage, budgetLimit, route, overrides, resourceSelections, loadStageData]);
 
   const handleToggleOverride = (entityId: string, decision: "included" | "excluded") => {
     setOverrides((prev) => ({ ...prev, [entityId]: decision }));
@@ -190,13 +196,14 @@ export default function App() {
         rationale,
         overrides,
         expectedCompilationFingerprint,
-        idempotencyKey
+        idempotencyKey,
+        resourceSelections
       );
       if (res.status !== "ok") {
         setError(`${res.message} ${JSON.stringify(res.details ?? {})}`);
         return false;
       }
-      await loadStageData(project, stage, budgetLimit, chosenRoute, overrides);
+      await loadStageData(project, stage, budgetLimit, chosenRoute, overrides, resourceSelections);
       setTab("package");
       return true;
     } catch (err) {
@@ -365,18 +372,20 @@ export default function App() {
                 </select>
               </div>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                setTab("overview");
-                setOpenNewProjectNonce((n) => n + 1);
-              }}
-              aria-label={t.overview.createProjectTitle}
-              className="flex items-center gap-1.5 rounded-lg border border-brand-500/60 bg-brand-600/15 px-2.5 py-1.5 text-xs font-semibold text-ink-primary transition hover:bg-brand-600 hover:text-white focus:outline-none focus:ring-2 focus:ring-brand-500"
-            >
-              <FolderPlus className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />
-              <span>{t.overview.newProjectBtn}</span>
-            </button>
+            {project && (
+              <button
+                type="button"
+                onClick={() => {
+                  setTab("overview");
+                  setOpenNewProjectNonce((n) => n + 1);
+                }}
+                aria-label={t.overview.createProjectTitle}
+                className="flex items-center gap-1.5 rounded-lg border border-brand-500/60 bg-brand-600/15 px-2.5 py-1.5 text-xs font-semibold text-ink-primary transition hover:bg-brand-600 hover:text-white focus:outline-none focus:ring-2 focus:ring-brand-500"
+              >
+                <FolderPlus className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />
+                <span>{t.overview.newProjectBtn}</span>
+              </button>
+            )}
             {stages.length > 0 && (
               <div className="flex items-center gap-1.5">
                 <span className="hidden text-[11px] font-medium text-ink-muted sm:inline">
@@ -388,8 +397,9 @@ export default function App() {
                   onChange={(e) => {
                     const stg = stages.find((s) => s.id === e.target.value) ?? null;
                     setOverrides({});
+                    setResourceSelections({});
                     setStage(stg);
-                    if (project && stg) void loadStageData(project, stg, budgetLimit, route, {});
+                    if (project && stg) void loadStageData(project, stg, budgetLimit, route, {}, {});
                   }}
                   className="max-w-[260px] rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-brand-600 focus:border-brand-500 focus:outline-none dark:text-accent-cyan"
                 >
@@ -542,6 +552,17 @@ export default function App() {
           onToggleOverride={handleToggleOverride}
           onApprove={handleApprove}
           onGoToMap={() => setTab("graph")}
+          projectId={project?.id ?? null}
+          skills={skills}
+          resourceSelections={resourceSelections}
+          onResourceSelectionsChange={(skillId, next) =>
+            setResourceSelections((prev) => ({ ...prev, [skillId]: next }))
+          }
+          onResourceCatalogChanged={async () => {
+            if (project && stage) {
+              await loadStageData(project, stage, budgetLimit, route, overrides, resourceSelections);
+            }
+          }}
         />
       )}
 

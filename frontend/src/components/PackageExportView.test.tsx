@@ -117,4 +117,52 @@ describe("PackageExportView (exportação imutável, hash e diff)", () => {
     fireEvent.click(screen.getByRole("button", { name: /Criar próxima etapa/i }));
     expect(onGoToNextStage).toHaveBeenCalledTimes(1);
   });
+
+  it("exibe selected_resources incluídos e exclusões N3 (B-skip / integridade / segredo) no pacote", () => {
+    const pkgWithN3: PackageRecord = {
+      ...pkgV1,
+      snapshot: {
+        schema_version: "1.0",
+        route: "focus",
+        skills: [
+          {
+            id: "skl_1",
+            name: "auth-skill",
+            selected_resources: [
+              {
+                resource_path: "references/guide.md",
+                priority: 0,
+                estimated_tokens: 80,
+                content_hash: "sha256:gui2",
+                authorized_skill_commit_sha: "abc1234",
+                observed_skill_commit_sha: "abc1234",
+              },
+            ],
+            excluded_resources: [
+              { resource_path: "references/heavy.md", reason_code: "excluded_budget" },
+              { resource_path: "references/secret.md", reason_code: "excluded_secret_suspected" },
+            ],
+          },
+        ],
+      },
+    };
+
+    render(
+      <I18nProvider>
+        <PackageExportView
+          packages={[pkgWithN3]}
+          activePackage={pkgWithN3}
+          diff={null}
+          onSelectPackage={vi.fn()}
+        />
+      </I18nProvider>
+    );
+
+    expect(screen.getByText("references/guide.md")).toBeTruthy();
+    expect(screen.getByText(/80 tokens/i)).toBeTruthy();
+    expect(screen.getByText("references/heavy.md")).toBeTruthy();
+    expect(screen.getByText(/Ficou fora do limite de tamanho/i)).toBeTruthy();
+    expect(screen.getByText("references/secret.md")).toBeTruthy();
+    expect(screen.getByText(/Suspeita de segredo no recurso/i)).toBeTruthy();
+  });
 });

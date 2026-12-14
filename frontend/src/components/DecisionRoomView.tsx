@@ -1,8 +1,15 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, X, ShieldAlert, CheckCircle2, ShieldCheck, ArrowRight } from "lucide-react";
-import type { CompiledRouteResult } from "../types";
+import { api } from "../api";
+import type {
+  CompiledRouteResult,
+  ProjectSkillRecord,
+  ResourceSelectionInput,
+  SkillResourceCatalogResponse,
+} from "../types";
 import { humanReason, humanStatus } from "../utils/labels";
 import { useI18n } from "../contexts/I18nContext";
+import { SkillResourcesPanel } from "./SkillResourcesPanel";
 
 interface Props {
   focus: CompiledRouteResult | null;
@@ -18,6 +25,11 @@ interface Props {
     idempotencyKey: string
   ) => Promise<boolean>;
   onGoToMap?: () => void;
+  projectId?: string | null;
+  skills?: ProjectSkillRecord[];
+  resourceSelections?: Record<string, ResourceSelectionInput[]>;
+  onResourceSelectionsChange?: (skillId: string, next: ResourceSelectionInput[]) => void;
+  onResourceCatalogChanged?: () => Promise<void>;
 }
 
 export function DecisionRoomView({
@@ -29,11 +41,46 @@ export function DecisionRoomView({
   onToggleOverride,
   onApprove,
   onGoToMap,
+  projectId = null,
+  skills = [],
+  resourceSelections = {},
+  onResourceSelectionsChange,
+  onResourceCatalogChanged,
 }: Props) {
   const { t } = useI18n();
   const [selectedRoute, setSelectedRoute] = useState<"focus" | "coverage">("focus");
   const [rationale, setRationale] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [catalogs, setCatalogs] = useState<Record<string, SkillResourceCatalogResponse>>({});
+  const [n3Error, setN3Error] = useState<string | null>(null);
+
+  const enabledSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
+
+  const loadCatalogs = useCallback(async () => {
+    if (!projectId || enabledSkills.length === 0) {
+      setCatalogs({});
+      return;
+    }
+    const entries = await Promise.all(
+      enabledSkills.map(async (skl) => {
+        try {
+          const cat = await api.listSkillResources(projectId, skl.id);
+          return [skl.id, cat] as const;
+        } catch {
+          return [skl.id, null] as const;
+        }
+      })
+    );
+    const next: Record<string, SkillResourceCatalogResponse> = {};
+    for (const [id, cat] of entries) {
+      if (cat) next[id] = cat;
+    }
+    setCatalogs(next);
+  }, [projectId, enabledSkills]);
+
+  useEffect(() => {
+    void loadCatalogs();
+  }, [loadCatalogs]);
 
   const activeRouteData = selectedRoute === "focus" ? focus : coverage;
   const canApproveActive = Boolean(activeRouteData?.can_approve);
@@ -406,6 +453,59 @@ export function DecisionRoomView({
           </button>
         </div>
       </div>
+
+      {projectId && enabledSkills.length > 0 && (
+        <div className="space-y-3">
+          {n3Error && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+              {n3Error}
+            </div>
+          )}
+          {enabledSkills.map((skl) => {
+            const cat = catalogs[skl.id];
+            if (!cat) return null;
+            return (
+              <SkillResourcesPanel
+                key={skl.id}
+                catalog={cat}
+                selections={resourceSelections[skl.id] ?? []}
+                onAuthorize={async (resourcePath, state, authRationale) => {
+                  setN3Error(null);
+                  try {
+                    await api.authorizeSkillResource(projectId, skl.id, {
+                      resource_path: resourcePath,
+                      state,
+                      rationale: authRationale ?? "",
+                    });
+                    await loadCatalogs();
+                    if (onResourceCatalogChanged) await onResourceCatalogChanged();
+                  } catch (err) {
+                    setN3Error(err instanceof Error ? err.message : "Erro ao autorizar recurso N3.");
+                  }
+                }}
+                onRevoke={async (decisionId, revokeRationale) => {
+                  setN3Error(null);
+                  try {
+                    await api.revokeSkillResource(projectId, skl.id, {
+                      decision_id: decisionId,
+                      rationale: revokeRationale,
+                    });
+                    await loadCatalogs();
+                    if (onResourceCatalogChanged) await onResourceCatalogChanged();
+                  } catch (err) {
+                    setN3Error(err instanceof Error ? err.message : "Erro ao revogar autorização N3.");
+                  }
+                }}
+                onSelectionsChange={(next) => {
+                  if (onResourceSelectionsChange) {
+                    onResourceSelectionsChange(skl.id, next);
+                  }
+                }}
+              />
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

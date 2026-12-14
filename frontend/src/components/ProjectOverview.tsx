@@ -238,17 +238,19 @@ export function ProjectOverview({
           {t.overview.captureSubtitle}
         </span>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setShowNewProject((v) => !v);
-              setShowNewStage(false);
-            }}
-            className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink-primary hover:border-brand-500"
-          >
-            <FolderPlus className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />{" "}
-            {t.overview.newProjectBtn}
-          </button>
+          {project && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowNewProject((v) => !v);
+                setShowNewStage(false);
+              }}
+              className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink-primary hover:border-brand-500"
+            >
+              <FolderPlus className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />{" "}
+              {t.overview.newProjectBtn}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

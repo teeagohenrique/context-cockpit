@@ -243,4 +243,11 @@ describe("ProjectOverview e Central de Próximas Ações", () => {
 
     expect(screen.getByPlaceholderText(/Nome do projeto/i)).toBeTruthy();
   });
+
+  it("não exibe botão redundante de Novo Projeto quando não há projeto ativo", () => {
+    renderOverview({ project: null, stage: null });
+
+    expect(screen.getByRole("button", { name: /Criar Novo Projeto/i })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Novo projeto$/i })).toBeNull();
+  });
 });

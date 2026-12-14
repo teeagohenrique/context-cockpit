@@ -8,6 +8,10 @@ import type {
   Project,
   ProjectMetrics,
   ProjectSkillRecord,
+  ResourceSelectionInput,
+  SkillResourceAuthorizeRequest,
+  SkillResourceCatalogResponse,
+  SkillResourceRevokeRequest,
   Stage,
   StageGraphResponse,
 } from "./types";
@@ -98,7 +102,9 @@ export const api = {
   compileStage: (
     stageId: string,
     budgetLimit: number,
-    optionalOverrides: Record<string, "included" | "excluded">
+    optionalOverrides: Record<string, "included" | "excluded">,
+    resourceSelections?: Record<string, ResourceSelectionInput[]>,
+    resourceOverrides?: Record<string, Record<string, "included" | "excluded">>
   ) =>
     request<{ focus: CompiledRouteResult; coverage: CompiledRouteResult }>(
       `/stages/${stageId}/compile`,
@@ -107,6 +113,12 @@ export const api = {
         body: JSON.stringify({
           budget_limit: budgetLimit,
           optional_overrides: optionalOverrides,
+          ...(resourceSelections && Object.keys(resourceSelections).length > 0
+            ? { resource_selections: resourceSelections }
+            : {}),
+          ...(resourceOverrides && Object.keys(resourceOverrides).length > 0
+            ? { resource_overrides: resourceOverrides }
+            : {}),
         }),
       }
     ),
@@ -117,7 +129,9 @@ export const api = {
     rationale: string,
     optionalOverrides: Record<string, "included" | "excluded">,
     expectedCompilationFingerprint: string,
-    idempotencyKey: string
+    idempotencyKey: string,
+    resourceSelections?: Record<string, ResourceSelectionInput[]>,
+    resourceOverrides?: Record<string, Record<string, "included" | "excluded">>
   ) => {
     const res = await fetch(`${BASE}/stages/${stageId}/approve`, {
       method: "POST",
@@ -131,6 +145,12 @@ export const api = {
         rationale,
         optional_overrides: optionalOverrides,
         expected_compilation_fingerprint: expectedCompilationFingerprint,
+        ...(resourceSelections && Object.keys(resourceSelections).length > 0
+          ? { resource_selections: resourceSelections }
+          : {}),
+        ...(resourceOverrides && Object.keys(resourceOverrides).length > 0
+          ? { resource_overrides: resourceOverrides }
+          : {}),
       }),
     });
     const payload = (await res.json()) as {
@@ -210,6 +230,56 @@ export const api = {
       data: unknown;
       details?: { was_edited?: boolean; payload_edited?: boolean; evidence_relation?: string };
     }>(`/candidates/${candidateId}/promote`, { method: "POST", body: JSON.stringify(body) }),
+  listSkillResources: (projectId: string, skillId: string, commitSha?: string) => {
+    const qs = commitSha ? `?commit_sha=${encodeURIComponent(commitSha)}` : "";
+    return request<SkillResourceCatalogResponse>(
+      `/projects/${projectId}/skills/${skillId}/resources${qs}`
+    );
+  },
+  authorizeSkillResource: async (
+    projectId: string,
+    skillId: string,
+    body: SkillResourceAuthorizeRequest
+  ) => {
+    const res = await fetch(`${BASE}/projects/${projectId}/skills/${skillId}/resources/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { detail?: { message?: string } | string };
+      const msg =
+        typeof err.detail === "object" && err.detail?.message
+          ? err.detail.message
+          : typeof err.detail === "string"
+            ? err.detail
+            : `HTTP ${res.status}`;
+      throw new Error(msg);
+    }
+    return res.json();
+  },
+  revokeSkillResource: async (
+    projectId: string,
+    skillId: string,
+    body: SkillResourceRevokeRequest
+  ) => {
+    const res = await fetch(`${BASE}/projects/${projectId}/skills/${skillId}/resources/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { detail?: { message?: string } | string };
+      const msg =
+        typeof err.detail === "object" && err.detail?.message
+          ? err.detail.message
+          : typeof err.detail === "string"
+            ? err.detail
+            : `HTTP ${res.status}`;
+      throw new Error(msg);
+    }
+    return res.json();
+  },
   dismissCandidate: (candidateId: string, reviewDurationSeconds?: number | null) =>
     request<{ status: string; message: string; data: DiscoveredCandidateRecord | null }>(
       `/candidates/${candidateId}/dismiss`,

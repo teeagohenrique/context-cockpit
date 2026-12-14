@@ -218,6 +218,76 @@ export interface DiscoveredCandidateRecord {
   updated_at: string;
 }
 
+export type ResourceAuthorizationState =
+  | "not_reviewed"
+  | "pending"
+  | "authorized"
+  | "denied"
+  | "revoked";
+
+export interface ResourceSelectionInput {
+  resource_path: string;
+  priority: number;
+  observed_commit_sha?: string | null;
+}
+
+export interface SkillResourceCatalogItem {
+  resource_path: string;
+  size_bytes: number;
+  estimated_tokens: number | null;
+  origin_type: "O1(a)";
+  observed_commit_sha: string;
+  skill_tree_oid: string;
+  blob_git_oid: string;
+  content_hash: string | null;
+  effective_state: ResourceAuthorizationState;
+  latest_decision_id: string | null;
+  authorized_skill_commit_sha: string | null;
+  preview: string | null;
+  preview_truncated: boolean;
+  preview_status: "ok" | "blocked_secret" | "blocked_size" | "blocked_integrity";
+  error_code: string | null;
+  status_note: string;
+}
+
+export interface SkillResourceCatalogResponse {
+  project_id: string;
+  skill_id: string;
+  skill_name: string;
+  observed_commit_sha: string;
+  max_resource_bytes: number;
+  max_selected_per_skill: number;
+  resources: SkillResourceCatalogItem[];
+}
+
+export interface SkillResourceAuthorizeRequest {
+  resource_path: string;
+  state: "pending" | "authorized" | "denied";
+  rationale?: string;
+  decided_by?: string;
+}
+
+export interface SkillResourceRevokeRequest {
+  decision_id: string;
+  rationale: string;
+  revoked_by?: string;
+}
+
+export interface SnapshotSkillResource {
+  resource_path: string;
+  priority?: number;
+  estimated_tokens?: number;
+  content_hash?: string;
+  authorized_skill_commit_sha?: string;
+  observed_skill_commit_sha?: string;
+}
+
+export interface SnapshotExcludedResource {
+  resource_path: string;
+  reason_code: string;
+  reason_text?: string;
+}
+
 export interface CandidateBatchResponse {
   items: DiscoveredCandidateRecord[];
   remaining_in_status: number;

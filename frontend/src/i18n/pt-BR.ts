@@ -354,6 +354,27 @@ export const ptBR = {
       budget: { label: "Orçamento de tokens", ok: "Pacote dentro do limite configurado." },
     },
   },
+  n3Resources: {
+    title: "Recursos N3 da Skill",
+    subtitle: "Autorize anexos individualmente com origem O1(a), prévia segura e prioridade S1",
+    originLabel: "Origem",
+    decisionLabel: "Decisão",
+    authorizeBtn: "Autorizar",
+    pendingBtn: "Pendente",
+    denyBtn: "Negar",
+    revokeBtn: "Revogar",
+    confirmDenyBtn: "Confirmar negação",
+    confirmRevokeBtn: "Confirmar revogação",
+    cancelBtn: "Cancelar",
+    denyPlaceholder: "Justificativa obrigatória para negar este recurso",
+    revokePlaceholder: "Motivo da revogação (obrigatório)",
+    includeInCompile: "Selecionar na compilação (S1)",
+    priorityUp: "Subir prioridade",
+    priorityDown: "Descer prioridade",
+    packageIncludedTitle: "Recursos N3 incluídos",
+    packageExcludedTitle: "Recursos N3 excluídos",
+    emptyCatalog: "Nenhum recurso N3 elegível descoberto para esta skill.",
+  },
 } as const;
 
 export type Dictionary = typeof ptBR;
