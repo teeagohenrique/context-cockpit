@@ -121,12 +121,15 @@ def check_case_collisions(paths: list[str]) -> None:
 
 
 def _run_git(repo_dir: Path, *args: str, binary: bool = False) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env["GIT_LITERAL_PATHSPECS"] = "1"
     return subprocess.run(
         ["git", "-C", str(repo_dir), *args],
         capture_output=True,
         text=not binary,
         encoding=None if binary else "utf-8",
         check=False,
+        env=env,
     )
 
 
@@ -156,7 +159,7 @@ def _git_tree_entry(repo_root: Path, commit_sha: str, repo_rel_path: str) -> tup
     entry = ls.stdout.split("\x00")[0]
     if not entry:
         raise GitOriginError(f"Entrada Git inválida para: {repo_rel_path}")
-    meta, _, _path = entry.partition("\t")
+    meta, _, returned_path = entry.partition("\t")
     parts = meta.split()
     if len(parts) < 3:
         raise GitOriginError(f"Metadados Git inválidos para: {repo_rel_path}")
@@ -164,6 +167,10 @@ def _git_tree_entry(repo_root: Path, commit_sha: str, repo_rel_path: str) -> tup
     if obj_type != "blob" or mode not in _REGULAR_GIT_MODES:
         raise UnsafeFileHandleError(
             f"Modo Git não regular rejeitado em N3 ({mode}/{obj_type}): {repo_rel_path}"
+        )
+    if returned_path != repo_rel_path:
+        raise GitOriginError(
+            f"Caminho Git não corresponde exatamente ao solicitado: {repo_rel_path}"
         )
     return mode, oid
 
@@ -341,6 +348,7 @@ def load_verified_skill_resource(
     skill_path: str,
     resource_path: str,
     commit_sha: str,
+    check_secrets: bool = True,
 ) -> ValidatedSkillResource:
     """Resolve, valida e lê recurso N3 via O1(a) com leitura única em memória."""
     clean_skill_path = validate_resource_path(skill_path)
@@ -409,7 +417,7 @@ def load_verified_skill_resource(
             f"Recurso binário ou UTF-8 inválido rejeitado: {clean_resource_path}"
         ) from exc
 
-    findings = detect_secrets(text, clean_resource_path)
+    findings = detect_secrets(text, clean_resource_path) if check_secrets else []
     if findings:
         rules = ", ".join(sorted({f.rule_name for f in findings}))
         raise SecretSuspectedError(

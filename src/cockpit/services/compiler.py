@@ -167,6 +167,11 @@ class ContextCompiler:
                 "budget_limit": budget_limit,
                 "target_harness": target_harness,
                 "overrides": {k: v.value for k, v in sorted(overrides.items())},
+                "resource_selections": resource_selections or {},
+                "resource_overrides": {
+                    skill_id: {path: decision.value for path, decision in overrides.items()}
+                    for skill_id, overrides in sorted((resource_overrides or {}).items())
+                },
                 "project": {
                     "id": project.id,
                     "name": project.name,

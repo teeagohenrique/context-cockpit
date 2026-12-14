@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 from cockpit import COMPILER_VERSION, SCHEMA_VERSION
 from cockpit.domain.enums import (
@@ -640,6 +641,8 @@ class GovernanceService:
         actor: str = "human",
         target_harness: str | None = None,
         optional_overrides: dict[str, SelectionDecision] | None = None,
+        resource_selections: dict[str, list[dict[str, Any]]] | None = None,
+        resource_overrides: dict[str, dict[str, SelectionDecision]] | None = None,
         expected_compilation_fingerprint: str | None = None,
         idempotency_key: str | None = None,
     ) -> ServiceResult[Package]:
@@ -660,6 +663,11 @@ class GovernanceService:
                 "target_harness": target_harness,
                 "optional_overrides": {
                     k: v.value for k, v in sorted((optional_overrides or {}).items())
+                },
+                "resource_selections": resource_selections or {},
+                "resource_overrides": {
+                    skill_id: {path: decision.value for path, decision in overrides.items()}
+                    for skill_id, overrides in sorted((resource_overrides or {}).items())
                 },
                 "expected_compilation_fingerprint": expected_compilation_fingerprint,
             }
@@ -701,6 +709,8 @@ class GovernanceService:
             budget_limit,
             target_harness=target_harness,
             optional_overrides=optional_overrides,
+            resource_selections=resource_selections,
+            resource_overrides=resource_overrides,
         )
 
         if (

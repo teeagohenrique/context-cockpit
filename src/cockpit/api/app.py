@@ -90,6 +90,8 @@ class CompileRequest(BaseModel):
     budget_limit: int = Field(default=1200, ge=50)
     target_harness: str | None = None
     optional_overrides: dict[str, SelectionDecision] = Field(default_factory=dict)
+    resource_selections: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    resource_overrides: dict[str, dict[str, SelectionDecision]] = Field(default_factory=dict)
 
 
 class ApproveRequest(BaseModel):
@@ -99,6 +101,8 @@ class ApproveRequest(BaseModel):
     actor: str = "human"
     target_harness: str | None = None
     optional_overrides: dict[str, SelectionDecision] = Field(default_factory=dict)
+    resource_selections: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    resource_overrides: dict[str, dict[str, SelectionDecision]] = Field(default_factory=dict)
     expected_compilation_fingerprint: str = Field(min_length=1)
     idempotency_key: str | None = None
 
@@ -555,6 +559,8 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
             body.budget_limit,
             target_harness=body.target_harness,
             optional_overrides=body.optional_overrides,
+            resource_selections=body.resource_selections,
+            resource_overrides=body.resource_overrides,
         )
         return {
             "focus": routes[RouteType.FOCUS].model_dump(),
@@ -581,6 +587,8 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
             actor=body.actor,
             target_harness=body.target_harness,
             optional_overrides=body.optional_overrides,
+            resource_selections=body.resource_selections,
+            resource_overrides=body.resource_overrides,
             expected_compilation_fingerprint=body.expected_compilation_fingerprint,
             idempotency_key=effective_key,
         )

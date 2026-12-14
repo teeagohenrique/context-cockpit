@@ -1,6 +1,6 @@
 # ADR-018 — Governança do N3 e Autorização de Recursos de Skill
 
-- **Status:** Aceito para 1ª Entrega N3 *(Decisões bloqueadoras fechadas em 14/12/2026; aguardando aprovação do plano de TDD antes de iniciar implementação)*
+- **Status:** Implementado na branch `docs/adr-018-governanca-n3` *(Decisões bloqueadoras fechadas em 14/12/2026; implementação e contratos técnicos no commit `dbeec22`; sujeito à revisão final antes de integração)*
 - **Data:** 13 de dezembro de 2026
 - **Branch:** `docs/adr-018-governanca-n3` (a partir de `main` `131c633`)
 - **Relacionado a:** `docs/PRODUCT_SPEC.md` (Seções 5, 9.4, 10.2 e 10.3), `ADR-014`, `ADR-016`, `ADR-017`, `docs/PROPOSTA_MARCO_5.md`, baseline isolada em `test/progressive-disclosure-contract` (`86f8f90`, `tests/test_progressive_disclosure_contract.py`), `COMPILER_VERSION = "0.4.0"`, `__version__ = "0.4.2"`
@@ -27,7 +27,7 @@ A síntese das cinco pendências identificadas na auditoria de `131c633` e sua r
 | **B** | Recursos N3 não chegam ao Markdown | **Contrato `xfail`** (`test_markdown_delivers_same_resources_as_json_snapshot_for_n3`, `@pytest.mark.xfail(strict=True, raises=AssertionError)`) + inspeção: `format_skill_payload()` (`src/cockpit/export/renderer.py:64-65`) inclui `base["resources"]` no snapshot JSON em `N3`, mas `render_package_markdown()` (`L302-320`) renderiza apenas `description`, `notice` ou `body_markdown`. | Divergência estrutural entre JSON e Markdown (o teste ainda precisará ser reformulado para equivalência semântica de `selected_resources`). |
 | **C** | Inexistência de autorização granular por recurso | **Achado exclusivo de inspeção estática** (não coberto diretamente pela suíte atual): `Skill` (`src/cockpit/domain/models.py:180-225`) armazena `resources`, `permissions_declared` (`L195`) e `risk_notes` (`L197`), mas o compilador valida apenas `skl.review_state == LifecycleState.APPROVED` (`compiler.py:385`) e `compatible_harnesses` (`L400-413`). | Aprovar uma skill não distingue aprovação do `SKILL.md` de autorização individual de recurso, e `permissions_declared` não constitui permissão humana. |
 | **D** | Estimador de orçamento ignora recursos N3 | **Contrato `xfail`** (`test_estimator_counts_resources_when_level_is_n3`, `@pytest.mark.xfail(strict=True, raises=AssertionError)`) + inspeção: `_estimate_skill()` (`src/cockpit/services/compiler.py:1160-1176`) monta o bloco de medição usando apenas `description` e `body_markdown` quando `body_included` é verdadeiro. | Pela leitura do código, `N3` teria a mesma estimativa que `N2`, impedindo controle orçamentário. Nota: `CharDiv4Estimator` (`renderer.py:45`, `ceil(len(text)/4)`) gera estimativa aproximada (`PrecisionType.ESTIMATED`, `models.py:266`), não consumo real medido pelo harness (`Outcome.actual_tokens`, `models.py:286-287`). |
-| **E** | Motivo de rebaixamento na Rota de Foco é impreciso | **Contrato `xfail`** (`test_focus_budget_downgrade_does_not_claim_coverage_reason`, `@pytest.mark.xfail(strict=True, raises=AssertionError)`) + inspeção: em `src/cockpit/services/compiler.py:827-839`, grava `ReasonCode.DOWNGRADED_FOR_COVERAGE` mesmo com o texto `"Skill rebaixada para N1 (corpo N2 não enviado) para caber no orçamento."`. Na UI, `frontend/src/utils/labels.ts:25` também traduz `downgraded_for_coverage` como `"Versão resumida para caber no limite"`. | Mistura rebaixamento por orçamento com estratégia da Rota de Cobertura no backend e na interface. **Independente de N3** (pode ser corrigida em entrega própria). |
+| **E** | Motivo de rebaixamento na Rota de Foco distinto de estratégia de cobertura | Separado pelo enum `ReasonCode.DOWNGRADED_BUDGET` no compilador e pelo rótulo correspondente na interface. Independente de N3 e coberto pela suíte atual. |
 
 ### Auditoria de `Evidence.content_hash` (constatação confirmada, fora do escopo de N3)
 A inspeção direta de `src/cockpit/domain/models.py:118-136` confirma que `Evidence.content_hash` (`L127`), `excerpt_hash` (`L132`) e `previous_content_hash` (`L135`) são declarados como `str | None = None`, sem `@field_validator` de formato `sha256:...`. Esse ponto **não** pertence à governança de `N3` e permanece explicitamente fora do escopo deste ADR, tratado como PR de higiene separado (Seção 10.2).
@@ -183,7 +183,7 @@ Para não misturar dados de origem, governança e histórico, o modelo deve dist
 
 ## 6. Renderização e Coerência JSON vs. Markdown
 
-Para corrigir a Pendência B quando o `N3` for implementado:
+Com o `N3` implementado, a consistência JSON/Markdown deve manter esta regra:
 
 1. **Fonte única de verdade (`selected_resources`):** `format_skill_payload()` (`src/cockpit/export/renderer.py:48-66`) e `build_canonical_snapshot()` (`L69-199`) devem receber e serializar apenas `selected_resources` efetivamente autorizados e selecionados na compilação, preservando retrocompatibilidade para chamadas legadas `N1`/`N2`.
 2. **Equivalência semântica obrigatória JSON == Markdown:** o snapshot JSON e o artefato Markdown renderizado por `render_package_markdown()` (`L302-320`) devem entregar **exatamente os mesmos recursos selecionados, na mesma ordem, com caminhos relativos e hashes SHA-256 correspondentes**.
@@ -203,7 +203,7 @@ Para corrigir a Pendência B quando o `N3` for implementado:
 ### 7.1. Taxonomia de `ReasonCode`
 | Categoria | Situação | `ReasonCode` | Escopo |
 | :--- | :--- | :--- | :--- |
-| **Rebaixamento (orçamento)** | Skill reduzida `N2 -> N1` por falta de orçamento | `downgraded_budget` *(proposto)* | Corrige **Pendência E** em `compiler.py:832` e separa rótulos em `labels.ts:25` (independente de N3). |
+| **Rebaixamento (orçamento)** | Skill reduzida `N2 -> N1` por falta de orçamento | `downgraded_budget` | Separado da estratégia da Rota de Cobertura (independente de N3). |
 | **Rebaixamento (estratégia)** | Skill reduzida `N2 -> N1` pela Rota de Cobertura | `downgraded_for_coverage` *(existente)* | Restrito às linhas de cobertura (`compiler.py:907,970`). |
 | **Inclusão (recurso N3)** | Recurso autorizado e selecionado | `resource_included` *(proposto)* | Registra o sinal explícito de seleção e custo estimado. |
 | **Exclusão (autorização)** | Recurso sem autorização válida (`not_reviewed`/`pending`/`denied`/`revoked`) | `excluded_not_authorized` *(proposto)* | **Proibido override manual.** |
@@ -261,7 +261,7 @@ O ADR não trata mecanismos técnicos como garantias absolutas e define explicit
 ## 9. Validação Técnica e Alinhamento ao Protocolo Aprovado do Marco 5
 
 ### 9.1. Critérios de aceitação técnica (pré-habilitação do N3)
-1. **Pendência E (entrega independente de N3):** novo `ReasonCode.DOWNGRADED_BUDGET`, atualização do compilador/consumidores/rótulos em `labels.ts`, testes RED -> GREEN e remoção do marcador `xfail` correspondente quando integrada à baseline de contrato.
+1. **Rebaixamento por orçamento (`E`, entrega independente de N3):** `ReasonCode.DOWNGRADED_BUDGET`, compilador/consumidores/rótulos em `labels.ts` e contratos da baseline alinhados.
 2. **Contratos D e B reformulados (removendo `xfail` apenas após implementar N3):**
    - Teste D valida estimativa aproximada apenas dos `selected_resources` no formato exatamente exportado, distinguindo explicitamente `estimated_tokens` de consumo real do harness.
    - Teste B valida **equivalência semântica** entre snapshot JSON e Markdown: mesmos recursos selecionados, mesma ordem, caminhos relativos e hashes correspondentes.

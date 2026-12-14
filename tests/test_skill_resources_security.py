@@ -18,6 +18,7 @@ from cockpit.ingestion.skill_resources import (
     ResourceTooLargeError,
     SecretSuspectedError,
     UnsafeFileHandleError,
+    _git_tree_entry,
     check_case_collisions,
     discover_skill_resources,
     load_verified_skill_resource,
@@ -343,3 +344,14 @@ def test_discover_skill_resources_lists_all_items_beyond_selection_limit(tmp_pat
     assert len(discovered) == 8  # checklist.md + 7 item_*.md (exclui SKILL.md)
     assert "SKILL.md" not in paths
     assert "references/checklist.md" in paths
+
+
+def test_git_tree_entry_treats_resource_path_as_literal_path(tmp_path: Path) -> None:
+    repo, commit_sha = _init_skill_repo(tmp_path)
+
+    with pytest.raises(GitOriginError, match="Caminho ausente|não corresponde"):
+        _git_tree_entry(
+            repo,
+            commit_sha,
+            "skills/auth/references/checklist*.md",
+        )

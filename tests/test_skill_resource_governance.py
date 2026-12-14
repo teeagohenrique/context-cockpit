@@ -382,3 +382,35 @@ def test_v2_authorization_is_strictly_isolated_by_project_id_and_skill_id(tmp_pa
     )
     assert verdict_other_skill.eligible is False
     assert verdict_other_skill.reason_code == ReasonCode.EXCLUDED_NOT_AUTHORIZED
+
+
+def test_record_authorization_rejects_unverifiable_commit(tmp_path: Path) -> None:
+    repo_dir, c1, store, project, skill, gov, content_hash = _setup_repo_and_store(tmp_path)
+
+    with pytest.raises(ForbiddenResourceOverrideError, match="proveniência"):
+        gov.record_authorization(
+            SkillResourceAuthorization(
+                project_id=project.id,
+                skill_id=skill.id,
+                resource_path="references/checklist.md",
+                authorized_skill_commit_sha="deadbeef",
+                content_hash=content_hash,
+                state=ResourceAuthorizationState.AUTHORIZED,
+            )
+        )
+
+
+def test_record_authorization_rejects_mismatched_content_hash(tmp_path: Path) -> None:
+    repo_dir, c1, store, project, skill, gov, content_hash = _setup_repo_and_store(tmp_path)
+
+    with pytest.raises(ForbiddenResourceOverrideError, match="content_hash"):
+        gov.record_authorization(
+            SkillResourceAuthorization(
+                project_id=project.id,
+                skill_id=skill.id,
+                resource_path="references/checklist.md",
+                authorized_skill_commit_sha=c1,
+                content_hash="sha256:" + ("0" * 64),
+                state=ResourceAuthorizationState.AUTHORIZED,
+            )
+        )

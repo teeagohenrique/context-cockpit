@@ -64,6 +64,38 @@ class SkillResourceGovernanceService:
     def record_authorization(
         self, auth: SkillResourceAuthorization
     ) -> SkillResourceAuthorization:
+        project = self.repo.get_project(auth.project_id)
+        skill = self.repo.get_skill(auth.skill_id)
+        if project is None:
+            raise InvalidResourcePathError("Projeto da autorização não encontrado.")
+        if skill is None:
+            raise InvalidResourcePathError("Skill da autorização não encontrada.")
+        if not project.source_root:
+            raise GitOriginError("Projeto sem source_root para verificar o commit autorizado.")
+        try:
+            loaded = load_verified_skill_resource(
+                source_root=Path(project.source_root),
+                skill_path=skill.skill_path,
+                resource_path=auth.resource_path,
+                commit_sha=auth.authorized_skill_commit_sha,
+                check_secrets=False,
+            )
+        except (
+            IntegrityMismatchError,
+            ResourceTooLargeError,
+            UnsafeFileHandleError,
+            InvalidResourcePathError,
+            GitOriginError,
+            UnsupportedPlatformError,
+            SecretSuspectedError,
+        ) as exc:
+            raise ForbiddenResourceOverrideError(
+                f"Não foi possível verificar a proveniência da autorização: {exc}"
+            ) from exc
+        if loaded.content_hash != auth.content_hash:
+            raise ForbiddenResourceOverrideError(
+                "O content_hash da autorização não corresponde ao conteúdo do commit autorizado."
+            )
         return self.repo.record_skill_resource_authorization(auth)
 
     def record_revocation(
