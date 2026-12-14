@@ -155,3 +155,19 @@ PRAGMA user_version = 8;
             raise
         finally:
             conn.close()
+
+    @contextmanager
+    def immediate_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Transação SQLite iniciada com BEGIN IMMEDIATE para serializar escritas concorrentes."""
+        conn = self.connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            yield conn
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()

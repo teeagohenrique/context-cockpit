@@ -2,7 +2,7 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 9;
+PRAGMA user_version = 10;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -290,7 +290,7 @@ CREATE TABLE IF NOT EXISTS skill_resource_revocations (
     CHECK (length(trim(rationale)) > 0)
 );
 
-CREATE INDEX IF NOT EXISTS idx_srr_decision ON skill_resource_revocations(decision_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_srr_decision_unique ON skill_resource_revocations(decision_id);
 
 CREATE TRIGGER IF NOT EXISTS trg_sra_no_update
 BEFORE UPDATE ON skill_resource_authorizations

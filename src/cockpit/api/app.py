@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cockpit import __version__
 from cockpit.domain.enums import (
@@ -20,6 +20,7 @@ from cockpit.domain.enums import (
     ContextSufficiency,
     LifecycleState,
     OutcomeResult,
+    ResourceAuthorizationState,
     RouteType,
     SelectionDecision,
     VerificationState,
@@ -30,12 +31,37 @@ from cockpit.domain.models import (
     Outcome,
     Project,
     ProjectSkill,
+    Skill,
+    SkillResourceAuthorization,
+    SkillResourceRevocation,
     Stage,
+)
+from cockpit.export.renderer import CharDiv4Estimator, format_skill_resource_block
+from cockpit.ingestion.skill_resources import (
+    MAX_RESOURCE_BYTES,
+    MAX_SELECTED_RESOURCES_PER_SKILL,
+    GitOriginError,
+    IntegrityMismatchError,
+    InvalidResourcePathError,
+    ResourceTooLargeError,
+    SecretSuspectedError,
+    UnsafeFileHandleError,
+    UnsupportedPlatformError,
+    _resolve_git_context,
+    discover_skill_resources,
+    load_verified_skill_resource,
+    validate_resource_path,
 )
 from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.compiler import ContextCompiler
 from cockpit.services.governance import GovernanceService
+from cockpit.services.skill_resource_governance import (
+    DecisionNotRevocableError,
+    ForbiddenResourceOverrideError,
+    ResourceNotFoundError,
+    SkillResourceGovernanceService,
+)
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[3] / "data" / "cockpit.db"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[3] / "frontend" / "dist"
@@ -86,11 +112,105 @@ class SkillToggleRequest(BaseModel):
     approved_by: str = "human"
 
 
+class ResourceSelectionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_path: str = Field(min_length=1)
+    priority: int = Field(default=0, ge=0)
+    observed_commit_sha: str | None = None
+
+    @field_validator("resource_path")
+    @classmethod
+    def _canonical_path(cls, value: str) -> str:
+        try:
+            return validate_resource_path(value)
+        except InvalidResourcePathError as exc:
+            raise ValueError(str(exc)) from exc
+
+
+class SkillResourceCatalogItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_path: str
+    size_bytes: int
+    estimated_tokens: int | None = None
+    origin_type: Literal["O1(a)"] = "O1(a)"
+    observed_commit_sha: str
+    skill_tree_oid: str
+    blob_git_oid: str
+    content_hash: str | None = None
+    effective_state: ResourceAuthorizationState
+    latest_decision_id: str | None = None
+    authorized_skill_commit_sha: str | None = None
+    preview: str | None = None
+    preview_truncated: bool = False
+    preview_status: Literal["ok", "blocked_secret", "blocked_size", "blocked_integrity"]
+    error_code: str | None = None
+    status_note: str = ""
+
+
+class SkillResourceCatalogResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str
+    skill_id: str
+    skill_name: str
+    observed_commit_sha: str
+    max_resource_bytes: int = MAX_RESOURCE_BYTES
+    max_selected_per_skill: int = MAX_SELECTED_RESOURCES_PER_SKILL
+    resources: list[SkillResourceCatalogItem]
+
+
+class SkillResourceAuthorizeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_path: str = Field(min_length=1)
+    state: Literal[
+        ResourceAuthorizationState.PENDING,
+        ResourceAuthorizationState.AUTHORIZED,
+        ResourceAuthorizationState.DENIED,
+    ]
+    rationale: str = ""
+    decided_by: str = "human"
+
+    @model_validator(mode="after")
+    def _validate_request(self) -> SkillResourceAuthorizeRequest:
+        try:
+            validate_resource_path(self.resource_path)
+        except InvalidResourcePathError as exc:
+            raise ValueError(str(exc)) from exc
+        if self.state == ResourceAuthorizationState.DENIED and not self.rationale.strip():
+            raise ValueError("Justificativa obrigatória ao negar um recurso N3.")
+        return self
+
+
+class SkillResourceRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision_id: str = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    revoked_by: str = "human"
+
+    @field_validator("rationale")
+    @classmethod
+    def _non_blank_rationale(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Justificativa não pode ser vazia na revogação.")
+        return value
+
+
+class SkillResourceRevokeResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revocation: SkillResourceRevocation
+    effective_state: Literal[ResourceAuthorizationState.REVOKED] = ResourceAuthorizationState.REVOKED
+
+
 class CompileRequest(BaseModel):
     budget_limit: int = Field(default=1200, ge=50)
     target_harness: str | None = None
     optional_overrides: dict[str, SelectionDecision] = Field(default_factory=dict)
-    resource_selections: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    resource_selections: dict[str, list[ResourceSelectionInput]] = Field(default_factory=dict)
     resource_overrides: dict[str, dict[str, SelectionDecision]] = Field(default_factory=dict)
 
 
@@ -101,7 +221,7 @@ class ApproveRequest(BaseModel):
     actor: str = "human"
     target_harness: str | None = None
     optional_overrides: dict[str, SelectionDecision] = Field(default_factory=dict)
-    resource_selections: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    resource_selections: dict[str, list[ResourceSelectionInput]] = Field(default_factory=dict)
     resource_overrides: dict[str, dict[str, SelectionDecision]] = Field(default_factory=dict)
     expected_compilation_fingerprint: str = Field(min_length=1)
     idempotency_key: str | None = None
@@ -367,6 +487,260 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
         )
         return ps.model_dump()
 
+    def _require_project_skill_context(project_id: str, skill_id: str) -> tuple[Project, Skill]:
+        project = repo.get_project(project_id)
+        skill = repo.get_skill(skill_id)
+        if not project or not skill or not repo.has_project_skill(project_id, skill_id):
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "resource_not_found", "message": "Recurso, projeto ou skill não encontrado."},
+            )
+        if not project.source_root:
+            raise HTTPException(
+                status_code=422,
+                detail={"error_code": "origin_not_verifiable", "message": "Origem Git verificável indisponível para o projeto/commit."},
+            )
+        return project, skill
+
+    def _validate_stage_resource_commits(
+        stage_id: str, selections: dict[str, list[ResourceSelectionInput]]
+    ) -> None:
+        if not selections:
+            return
+        stage = repo.get_stage(stage_id)
+        if not stage:
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "stage_not_found", "message": "Etapa não encontrada."},
+            )
+        project = repo.get_project(stage.project_id)
+        if not project or not project.source_root:
+            raise HTTPException(
+                status_code=422,
+                detail={"error_code": "origin_not_verifiable", "message": "Origem Git verificável indisponível para o projeto/commit."},
+            )
+        root_path = Path(project.source_root)
+        for items in selections.values():
+            for item in items:
+                if item.observed_commit_sha:
+                    try:
+                        _resolve_git_context(root_path, item.observed_commit_sha)
+                    except GitOriginError as exc:
+                        raise HTTPException(
+                            status_code=422,
+                            detail={"error_code": "origin_not_verifiable", "message": "Origem Git verificável indisponível para o projeto/commit."},
+                        ) from exc
+
+    @app.get("/api/projects/{project_id}/skills/{skill_id}/resources")
+    def list_skill_resources(
+        project_id: str,
+        skill_id: str,
+        commit_sha: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        project, skill = _require_project_skill_context(project_id, skill_id)
+        root_path = Path(project.source_root or "")
+        try:
+            _, observed_commit = _resolve_git_context(root_path, commit_sha or "HEAD")
+            discovered = discover_skill_resources(
+                source_root=root_path,
+                skill_path=skill.skill_path,
+                commit_sha=observed_commit,
+            )
+        except (GitOriginError, InvalidResourcePathError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error_code": "origin_not_verifiable", "message": "Origem Git verificável indisponível para o projeto/commit."},
+            ) from exc
+
+        res_gov = SkillResourceGovernanceService(repo)
+        estimator = CharDiv4Estimator()
+        items: list[SkillResourceCatalogItem] = []
+
+        for entry in discovered:
+            content_hash: str | None = None
+            est_tokens: int | None = None
+            preview: str | None = None
+            preview_truncated = False
+            preview_status: Literal["ok", "blocked_secret", "blocked_size", "blocked_integrity"] = "ok"
+            error_code: str | None = None
+            status_note = ""
+
+            try:
+                loaded = load_verified_skill_resource(
+                    source_root=root_path,
+                    skill_path=skill.skill_path,
+                    resource_path=entry.resource_path,
+                    commit_sha=observed_commit,
+                    check_secrets=False,
+                )
+                content_hash = loaded.content_hash
+                try:
+                    loaded_checked = load_verified_skill_resource(
+                        source_root=root_path,
+                        skill_path=skill.skill_path,
+                        resource_path=entry.resource_path,
+                        commit_sha=observed_commit,
+                        check_secrets=True,
+                    )
+                    est_tokens = estimator.count(
+                        format_skill_resource_block(
+                            skill.name,
+                            {
+                                "path": loaded_checked.resource_path,
+                                "sha256": loaded_checked.content_hash,
+                                "content": loaded_checked.text,
+                            },
+                        )
+                    )
+                    preview_truncated = len(loaded_checked.text) > 400
+                    preview = loaded_checked.text[:400]
+                except SecretSuspectedError:
+                    preview_status = "blocked_secret"
+                    error_code = "secret_suspected"
+                    status_note = "Prévia bloqueada: possível segredo detectado no recurso."
+            except ResourceTooLargeError:
+                preview_status = "blocked_size"
+                error_code = "resource_too_large"
+                status_note = "Recurso excede o limite de 65536 bytes."
+            except (
+                IntegrityMismatchError,
+                UnsafeFileHandleError,
+                InvalidResourcePathError,
+                GitOriginError,
+                UnsupportedPlatformError,
+            ):
+                preview_status = "blocked_integrity"
+                error_code = "integrity_or_handle_error"
+                status_note = "Falha na validação de integridade ou leitura segura do recurso."
+
+            effective_state, latest_id, auth_commit = res_gov.derive_effective_state(
+                project_id=project_id,
+                skill_id=skill_id,
+                resource_path=entry.resource_path,
+                content_hash=content_hash,
+            )
+            items.append(
+                SkillResourceCatalogItem(
+                    resource_path=entry.resource_path,
+                    size_bytes=entry.size_bytes,
+                    estimated_tokens=est_tokens,
+                    observed_commit_sha=observed_commit,
+                    skill_tree_oid=entry.skill_tree_oid,
+                    blob_git_oid=entry.blob_git_oid,
+                    content_hash=content_hash,
+                    effective_state=effective_state,
+                    latest_decision_id=latest_id,
+                    authorized_skill_commit_sha=auth_commit,
+                    preview=preview,
+                    preview_truncated=preview_truncated,
+                    preview_status=preview_status,
+                    error_code=error_code,
+                    status_note=status_note,
+                )
+            )
+
+        return SkillResourceCatalogResponse(
+            project_id=project_id,
+            skill_id=skill_id,
+            skill_name=skill.name,
+            observed_commit_sha=observed_commit,
+            resources=items,
+        ).model_dump()
+
+    @app.post("/api/projects/{project_id}/skills/{skill_id}/resources/authorize", status_code=201)
+    def authorize_skill_resource(
+        project_id: str,
+        skill_id: str,
+        body: SkillResourceAuthorizeRequest,
+    ) -> dict[str, Any]:
+        project, skill = _require_project_skill_context(project_id, skill_id)
+        root_path = Path(project.source_root or "")
+        try:
+            _, resolved_commit = _resolve_git_context(root_path, "HEAD")
+            loaded = load_verified_skill_resource(
+                source_root=root_path,
+                skill_path=skill.skill_path,
+                resource_path=body.resource_path,
+                commit_sha=resolved_commit,
+                check_secrets=(body.state == ResourceAuthorizationState.AUTHORIZED),
+            )
+        except SecretSuspectedError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error_code": "secret_suspected", "message": "Autorização bloqueada: possível segredo detectado no recurso."},
+            ) from exc
+        except ResourceTooLargeError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error_code": "resource_too_large", "message": "Recurso excede o limite de 65536 bytes."},
+            ) from exc
+        except GitOriginError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error_code": "origin_not_verifiable", "message": "Origem Git verificável indisponível para o projeto/commit."},
+            ) from exc
+        except (
+            IntegrityMismatchError,
+            UnsafeFileHandleError,
+            InvalidResourcePathError,
+            UnsupportedPlatformError,
+        ) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error_code": "integrity_or_handle_error", "message": "Falha na validação de integridade ou leitura segura do recurso."},
+            ) from exc
+
+        res_gov = SkillResourceGovernanceService(repo)
+        try:
+            saved = res_gov.record_authorization(
+                SkillResourceAuthorization(
+                    project_id=project_id,
+                    skill_id=skill_id,
+                    resource_path=loaded.resource_path,
+                    authorized_skill_commit_sha=loaded.repo_commit_sha,
+                    content_hash=loaded.content_hash,
+                    state=body.state,
+                    decided_by=body.decided_by,
+                    rationale=body.rationale,
+                )
+            )
+        except ForbiddenResourceOverrideError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error_code": "integrity_or_handle_error", "message": "Falha na validação de integridade ou leitura segura do recurso."},
+            ) from exc
+        return saved.model_dump()
+
+    @app.post("/api/projects/{project_id}/skills/{skill_id}/resources/revoke", status_code=201)
+    def revoke_skill_resource(
+        project_id: str,
+        skill_id: str,
+        body: SkillResourceRevokeRequest,
+    ) -> dict[str, Any]:
+        _require_project_skill_context(project_id, skill_id)
+        res_gov = SkillResourceGovernanceService(repo)
+        try:
+            saved = res_gov.revoke_active_authorization(
+                project_id=project_id,
+                skill_id=skill_id,
+                revocation=SkillResourceRevocation(
+                    decision_id=body.decision_id,
+                    revoked_by=body.revoked_by,
+                    rationale=body.rationale,
+                ),
+            )
+        except ResourceNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "resource_not_found", "message": "Recurso, projeto ou skill não encontrado."},
+            ) from exc
+        except DecisionNotRevocableError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"error_code": "decision_not_revocable", "message": "Somente a última autorização vigente pode ser revogada."},
+            ) from exc
+        return SkillResourceRevokeResponse(revocation=saved).model_dump()
+
     # --- Mapa Vivo de Contexto (Cytoscape.js) ---
 
     @app.get("/api/stages/{stage_id}/graph")
@@ -554,14 +928,28 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
 
     @app.post("/api/stages/{stage_id}/compile")
     def compile_stage(stage_id: str, body: CompileRequest) -> dict[str, Any]:
-        routes = compiler.compile_both_routes(
-            stage_id,
-            body.budget_limit,
-            target_harness=body.target_harness,
-            optional_overrides=body.optional_overrides,
-            resource_selections=body.resource_selections,
-            resource_overrides=body.resource_overrides,
-        )
+        _validate_stage_resource_commits(stage_id, body.resource_selections)
+        raw_selections = {
+            k: [item.model_dump() for item in items]
+            for k, items in body.resource_selections.items()
+        }
+        try:
+            routes = compiler.compile_both_routes(
+                stage_id,
+                body.budget_limit,
+                target_harness=body.target_harness,
+                optional_overrides=body.optional_overrides,
+                resource_selections=raw_selections,
+                resource_overrides=body.resource_overrides,
+            )
+        except ForbiddenResourceOverrideError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error_code": "forbidden_resource_override",
+                    "message": "Override humano não permitido para recurso N3 não autorizado, com divergência de integridade ou suspeita de segredo.",
+                },
+            ) from exc
         return {
             "focus": routes[RouteType.FOCUS].model_dump(),
             "coverage": routes[RouteType.COVERAGE].model_dump(),
@@ -579,19 +967,33 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
                 status_code=422,
                 detail="Idempotency-Key (header ou campo idempotency_key) é obrigatório na aprovação.",
             )
-        res = gov.approve_and_freeze_package(
-            stage_id=stage_id,
-            route=body.route,
-            budget_limit=body.budget_limit,
-            rationale=body.rationale,
-            actor=body.actor,
-            target_harness=body.target_harness,
-            optional_overrides=body.optional_overrides,
-            resource_selections=body.resource_selections,
-            resource_overrides=body.resource_overrides,
-            expected_compilation_fingerprint=body.expected_compilation_fingerprint,
-            idempotency_key=effective_key,
-        )
+        _validate_stage_resource_commits(stage_id, body.resource_selections)
+        raw_selections = {
+            k: [item.model_dump() for item in items]
+            for k, items in body.resource_selections.items()
+        }
+        try:
+            res = gov.approve_and_freeze_package(
+                stage_id=stage_id,
+                route=body.route,
+                budget_limit=body.budget_limit,
+                rationale=body.rationale,
+                actor=body.actor,
+                target_harness=body.target_harness,
+                optional_overrides=body.optional_overrides,
+                resource_selections=raw_selections,
+                resource_overrides=body.resource_overrides,
+                expected_compilation_fingerprint=body.expected_compilation_fingerprint,
+                idempotency_key=effective_key,
+            )
+        except ForbiddenResourceOverrideError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error_code": "forbidden_resource_override",
+                    "message": "Override humano não permitido para recurso N3 não autorizado, com divergência de integridade ou suspeita de segredo.",
+                },
+            ) from exc
         if res.status.value in ("conflict", "stale_source"):
             return JSONResponse(status_code=409, content=res.model_dump())
         return res.model_dump()

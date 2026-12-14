@@ -42,6 +42,14 @@ class ForbiddenResourceOverrideError(ValueError):
     """Bloqueio rígido de backend contra override humano em estado proibido."""
 
 
+class ResourceNotFoundError(LookupError):
+    """Projeto, skill, vínculo ou decisão inexistente."""
+
+
+class DecisionNotRevocableError(ValueError):
+    """Decisão não corresponde à última autorização vigente."""
+
+
 @dataclass(frozen=True)
 class ResourceGovernanceVerdict:
     """Resultado da avaliação de governança e integridade de um recurso N3."""
@@ -102,6 +110,51 @@ class SkillResourceGovernanceService:
         self, revocation: SkillResourceRevocation
     ) -> SkillResourceRevocation:
         return self.repo.record_skill_resource_revocation(revocation)
+
+    def revoke_active_authorization(
+        self,
+        *,
+        project_id: str,
+        skill_id: str,
+        revocation: SkillResourceRevocation,
+    ) -> SkillResourceRevocation:
+        """Revoga atomicamente apenas a última autorização vigente da identidade V2."""
+        status, saved = self.repo.revoke_latest_skill_resource_authorization_atomic(
+            project_id=project_id,
+            skill_id=skill_id,
+            revocation=revocation,
+        )
+        if status == "not_found":
+            raise ResourceNotFoundError("Recurso, projeto ou decisão não encontrada.")
+        if status == "conflict" or saved is None:
+            raise DecisionNotRevocableError(
+                "Somente a última autorização vigente pode ser revogada."
+            )
+        return saved
+
+    def derive_effective_state(
+        self,
+        *,
+        project_id: str,
+        skill_id: str,
+        resource_path: str,
+        content_hash: str | None,
+    ) -> tuple[ResourceAuthorizationState, str | None, str | None]:
+        """Deriva effective_state pela última decisão (seq) e revogação vinculada."""
+        if not content_hash:
+            return ResourceAuthorizationState.NOT_REVIEWED, None, None
+        latest = self.repo.get_latest_skill_resource_authorization(
+            project_id, skill_id, resource_path, content_hash
+        )
+        if latest is None:
+            return ResourceAuthorizationState.NOT_REVIEWED, None, None
+        if latest.state == ResourceAuthorizationState.PENDING:
+            return ResourceAuthorizationState.PENDING, latest.id, latest.authorized_skill_commit_sha
+        if latest.state == ResourceAuthorizationState.DENIED:
+            return ResourceAuthorizationState.DENIED, latest.id, latest.authorized_skill_commit_sha
+        if self.repo.is_skill_resource_decision_revoked(latest.id):
+            return ResourceAuthorizationState.REVOKED, latest.id, latest.authorized_skill_commit_sha
+        return ResourceAuthorizationState.AUTHORIZED, latest.id, latest.authorized_skill_commit_sha
 
     def get_active_authorization(
         self,

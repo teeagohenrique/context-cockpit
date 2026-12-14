@@ -1539,3 +1539,79 @@ class CockpitRepository:
                 (decision_id,),
             ).fetchone()
         return row is not None
+
+    def has_project_skill(self, project_id: str, skill_id: str) -> bool:
+        """Verifica se a skill está vinculada ao projeto em project_skills."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM project_skills WHERE project_id = ? AND skill_id = ? LIMIT 1",
+                (project_id, skill_id),
+            ).fetchone()
+        return row is not None
+
+    def revoke_latest_skill_resource_authorization_atomic(
+        self,
+        *,
+        project_id: str,
+        skill_id: str,
+        revocation: SkillResourceRevocation,
+    ) -> tuple[str, SkillResourceRevocation | None]:
+        """Verifica vínculo, vigência V2 (último seq) e grava revogação atomicamente."""
+        try:
+            with self.db.immediate_transaction() as conn:
+                target = conn.execute(
+                    """
+                    SELECT id, resource_path, content_hash, state
+                    FROM skill_resource_authorizations
+                    WHERE id = ? AND project_id = ? AND skill_id = ?
+                    """,
+                    (revocation.decision_id, project_id, skill_id),
+                ).fetchone()
+                if not target:
+                    return "not_found", None
+
+                latest = conn.execute(
+                    """
+                    SELECT id, state FROM skill_resource_authorizations
+                    WHERE project_id = ? AND skill_id = ? AND resource_path = ? AND content_hash = ?
+                    ORDER BY seq DESC
+                    LIMIT 1
+                    """,
+                    (project_id, skill_id, target["resource_path"], target["content_hash"]),
+                ).fetchone()
+                if (
+                    not latest
+                    or latest["id"] != revocation.decision_id
+                    or latest["state"] != ResourceAuthorizationState.AUTHORIZED.value
+                ):
+                    return "conflict", None
+
+                already_revoked = conn.execute(
+                    "SELECT 1 FROM skill_resource_revocations WHERE decision_id = ? LIMIT 1",
+                    (revocation.decision_id,),
+                ).fetchone()
+                if already_revoked:
+                    return "conflict", None
+
+                cur = conn.execute(
+                    """
+                    INSERT INTO skill_resource_revocations (
+                        id, decision_id, revoked_by, revoked_at, rationale
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        revocation.id,
+                        revocation.decision_id,
+                        revocation.revoked_by,
+                        revocation.revoked_at,
+                        revocation.rationale,
+                    ),
+                )
+                seq = cur.lastrowid
+            return "revoked", revocation.model_copy(update={"seq": seq})
+        except sqlite3.IntegrityError as exc:
+            msg = str(exc)
+            if "skill_resource_revocations.decision_id" in msg or "idx_srr_decision_unique" in msg:
+                return "conflict", None
+            raise
