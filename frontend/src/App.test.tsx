@@ -104,6 +104,14 @@ const h = vi.hoisted(() => {
 
   const api = {
     listProjects: vi.fn(async () => [project]),
+    createProject: vi.fn(async (body: { name: string; north_star: string }) => ({
+      id: "prj_2",
+      name: body.name,
+      north_star: body.north_star,
+      description: "",
+      created_at: "2026-12-15T10:00:00+00:00",
+      updated_at: "2026-12-15T10:00:00+00:00",
+    })),
     listStages: vi.fn(async (_projectId: string) => [stageA, stageB]),
     getStageGraph: vi.fn(async (stageId: string, _limit: number, _route: string) =>
       graph(stageId === "stg_b" ? stageB : stageA)
@@ -205,5 +213,83 @@ describe("App", () => {
 
     await screen.findByText(/HTTP 500/i);
     expect(input.value).toBe("Outra justificativa");
+  });
+
+  it("abre formulário de novo projeto pelo seletor com projeto ativo", async () => {
+    render(<App />);
+    const select = (await screen.findByRole("combobox", {
+      name: /Projeto Ativo/i,
+    })) as HTMLSelectElement;
+    expect(select.value).toBe("prj_1");
+
+    fireEvent.change(select, { target: { value: "__new__" } });
+
+    expect(await screen.findByPlaceholderText(/Nome do projeto/i)).toBeTruthy();
+    expect(select.value).toBe("prj_1");
+    expect(h.api.createProject).not.toHaveBeenCalled();
+  });
+
+  it("cancela criação de projeto, preserva projeto ativo e permite reabrir", async () => {
+    render(<App />);
+    const select = (await screen.findByRole("combobox", {
+      name: /Projeto Ativo/i,
+    })) as HTMLSelectElement;
+
+    fireEvent.change(select, { target: { value: "__new__" } });
+    const nameInput = (await screen.findByPlaceholderText(/Nome do projeto/i)) as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: "Rascunho" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /^Cancelar$/i }));
+
+    expect(screen.queryByPlaceholderText(/Nome do projeto/i)).toBeNull();
+    expect(select.value).toBe("prj_1");
+    expect(h.api.createProject).not.toHaveBeenCalled();
+
+    // Deve permitir reabrir o formulário após cancelar
+    fireEvent.change(select, { target: { value: "__new__" } });
+    const reopenedInput = (await screen.findByPlaceholderText(
+      /Nome do projeto/i
+    )) as HTMLInputElement;
+    expect(reopenedInput.value).toBe("");
+    expect(select.value).toBe("prj_1");
+  });
+
+  it("cria novo projeto pelo seletor e ativa o projeto criado", async () => {
+    render(<App />);
+    const select = (await screen.findByRole("combobox", {
+      name: /Projeto Ativo/i,
+    })) as HTMLSelectElement;
+
+    fireEvent.change(select, { target: { value: "__new__" } });
+    expect(await screen.findByPlaceholderText(/Nome do projeto/i)).toBeTruthy();
+
+    fireEvent.change(screen.getByPlaceholderText(/Nome do projeto/i), {
+      target: { value: "Novo Projeto Teste" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/Objetivo principal/i), {
+      target: { value: "Testar criação via seletor" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Salvar Projeto/i }));
+
+    await waitFor(() =>
+      expect(h.api.createProject).toHaveBeenCalledWith({
+        name: "Novo Projeto Teste",
+        north_star: "Testar criação via seletor",
+      })
+    );
+    await waitFor(() => expect(select.value).toBe("prj_2"));
+    expect(screen.queryByPlaceholderText(/Nome do projeto/i)).toBeNull();
+  });
+
+  it("oculta o seletor e botões duplicados quando não há projetos cadastrados", async () => {
+    h.api.listProjects.mockResolvedValueOnce([]);
+    render(<App />);
+
+    const ctaButtons = await screen.findAllByRole("button", {
+      name: /Criar Novo Projeto/i,
+    });
+    expect(ctaButtons).toHaveLength(1);
+    expect(screen.queryByRole("combobox", { name: /Projeto Ativo/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Novo Projeto$/i })).toBeNull();
   });
 });

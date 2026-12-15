@@ -361,30 +361,30 @@ export default function App() {
                 <select
                   aria-label={t.nav.activeProjectAria}
                   value={project?.id ?? ""}
-                  onChange={(e) => void selectProjectById(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === "__new__") {
+                      setTab("overview");
+                      setOpenNewProjectNonce((n) => n + 1);
+                      return;
+                    }
+                    void selectProjectById(val);
+                  }}
                   className="max-w-[180px] rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink-primary focus:border-brand-500 focus:outline-none"
                 >
+                  {!project && (
+                    <option value="" disabled>
+                      {locale === "en" ? "Select a project..." : "Selecione um projeto..."}
+                    </option>
+                  )}
                   {projects.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name}
                     </option>
                   ))}
+                  <option value="__new__">{t.overview.newProjectBtn}</option>
                 </select>
               </div>
-            )}
-            {project && (
-              <button
-                type="button"
-                onClick={() => {
-                  setTab("overview");
-                  setOpenNewProjectNonce((n) => n + 1);
-                }}
-                aria-label={t.overview.createProjectTitle}
-                className="flex items-center gap-1.5 rounded-lg border border-brand-500/60 bg-brand-600/15 px-2.5 py-1.5 text-xs font-semibold text-ink-primary transition hover:bg-brand-600 hover:text-white focus:outline-none focus:ring-2 focus:ring-brand-500"
-              >
-                <FolderPlus className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />
-                <span>{t.overview.newProjectBtn}</span>
-              </button>
             )}
             {stages.length > 0 && (
               <div className="flex items-center gap-1.5">
@@ -440,6 +440,7 @@ export default function App() {
       {tab === "overview" && (
         <ProjectOverview
           project={project}
+          hasProjects={projects.length > 0}
           stage={stage}
           graph={graph}
           skills={skills}
