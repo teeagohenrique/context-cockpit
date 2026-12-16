@@ -1,0 +1,615 @@
+"""Orquestrador da Entrega 3B: Execução governada de MissionEnvelope em Workspace Isolado + Harness."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from cockpit.domain.enums import (
+    EvidenceSourceType,
+    LifecycleState,
+    MissionEnvelopeStatus,
+)
+from cockpit.domain.models import (
+    CommandSpec,
+    Evidence,
+    MissionEnvelope,
+    MissionEnvelopeTransition,
+    MissionExecutionRecord,
+    utc_now_iso,
+)
+from cockpit.domain.security import redact_secrets
+from cockpit.harness.win_appcontainer import (
+    AppContainerConfig,
+    AppContainerResult,
+    TerminationState,
+    run_python_in_appcontainer,
+)
+from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
+from cockpit.services.mission_envelope import MissionEnvelopeService, normalize_workspace_relpath
+from cockpit.services.workspace_isolation import (
+    ScopeEnforcementResult,
+    WorkspaceDiffResult,
+    WorkspaceManifest,
+    _run_git_cmd,
+    _validate_base_ref,
+    enforce_envelope_scope,
+    inspect_workspace_changes,
+    materialize_isolated_workspace,
+)
+
+MAX_TIMEOUT_SECONDS = 300.0
+MIN_TIMEOUT_SECONDS = 1.0
+MAX_JOB_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
+MIN_ACTIVE_PROCESS_LIMIT = 4
+MAX_ACTIVE_PROCESS_LIMIT = 16
+MAX_OUTPUT_BYTES = 1024 * 1024
+
+
+class MissionExecutionError(RuntimeError):
+    """Erro base para despacho e execução governada de missões."""
+
+
+class ExecutionPreconditionError(MissionExecutionError):
+    """Pré-condição obrigatória de autorização ou referência não atendida."""
+
+
+class ExecutionIntegrityError(MissionExecutionError):
+    """Falha de integridade de envelope ou estado do workspace."""
+
+
+@dataclass(frozen=True)
+class CheckCommandResult:
+    """Resultado de um comando de verificação executado sob isolamento."""
+
+    executable: str
+    argv: list[str]
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    passed: bool
+
+
+HarnessRunner = Callable[..., AppContainerResult]
+CheckRunner = Callable[[Path, CommandSpec, AppContainerConfig], CheckCommandResult]
+
+
+def build_clamped_appcontainer_config(
+    base_config: AppContainerConfig,
+    resource_budget: dict[str, Any],
+) -> AppContainerConfig:
+    """Valida limites mínimos e aplica teto máximo seguro (clamp) sobre ``resource_budget``.
+
+    Nunca amplia um limite explícito abaixo do mínimo técnico (ex.: ``active_process_limit < 4``).
+    """
+    if "active_process_limit" in resource_budget:
+        explicit_procs = int(resource_budget["active_process_limit"])
+        if explicit_procs < MIN_ACTIVE_PROCESS_LIMIT:
+            raise ExecutionPreconditionError(
+                f"active_process_limit={explicit_procs} abaixo do mínimo técnico "
+                f"({MIN_ACTIVE_PROCESS_LIMIT}) para AppContainer."
+            )
+        proc_limit = min(explicit_procs, MAX_ACTIVE_PROCESS_LIMIT)
+    else:
+        proc_limit = max(
+            MIN_ACTIVE_PROCESS_LIMIT,
+            min(base_config.active_process_limit or 8, MAX_ACTIVE_PROCESS_LIMIT),
+        )
+
+    if "timeout_seconds" in resource_budget:
+        explicit_timeout = float(resource_budget["timeout_seconds"])
+        if explicit_timeout <= 0:
+            raise ExecutionPreconditionError("timeout_seconds deve ser > 0.")
+        timeout = min(explicit_timeout, MAX_TIMEOUT_SECONDS)
+    else:
+        timeout = max(MIN_TIMEOUT_SECONDS, min(base_config.timeout_seconds, MAX_TIMEOUT_SECONDS))
+
+    if "job_memory_limit_bytes" in resource_budget:
+        explicit_mem = int(resource_budget["job_memory_limit_bytes"])
+        if explicit_mem <= 0:
+            raise ExecutionPreconditionError("job_memory_limit_bytes deve ser > 0.")
+        mem_limit = min(explicit_mem, MAX_JOB_MEMORY_BYTES)
+    else:
+        mem_limit = max(
+            64 * 1024 * 1024,
+            min(base_config.job_memory_limit_bytes or (512 * 1024 * 1024), MAX_JOB_MEMORY_BYTES),
+        )
+
+    if "max_output_bytes" in resource_budget:
+        explicit_out = int(resource_budget["max_output_bytes"])
+        if explicit_out <= 0:
+            raise ExecutionPreconditionError("max_output_bytes deve ser > 0.")
+        out_limit = min(explicit_out, MAX_OUTPUT_BYTES)
+    else:
+        out_limit = max(1024, min(base_config.max_output_bytes, MAX_OUTPUT_BYTES))
+
+    return replace(
+        base_config,
+        timeout_seconds=timeout,
+        job_memory_limit_bytes=mem_limit,
+        active_process_limit=proc_limit,
+        max_output_bytes=out_limit,
+    )
+
+
+def _default_isolated_check_runner(
+    workspace_dir: Path,
+    cmd: CommandSpec,
+    config: AppContainerConfig,
+) -> CheckCommandResult:
+    """Executa check Python exclusivamente via AppContainer; falha fechado para outros executáveis."""
+    exe_name = Path(cmd.executable).name.lower()
+    if exe_name not in {"python", "python.exe"}:
+        return CheckCommandResult(
+            executable=cmd.executable,
+            argv=list(cmd.argv),
+            exit_code=None,
+            stdout="",
+            stderr=f"Executável não suportado no isolamento atual: {cmd.executable!r}",
+            passed=False,
+        )
+    res = run_python_in_appcontainer(
+        replace(config, timeout_seconds=min(config.timeout_seconds, cmd.timeout_seconds)),
+        list(cmd.argv),
+        working_subdir="repo",
+    )
+    passed = (
+        res.termination_state == TerminationState.TERMINATION_CONFIRMED
+        and not res.timed_out
+        and res.exit_code == 0
+    )
+    return CheckCommandResult(
+        executable=cmd.executable,
+        argv=list(cmd.argv),
+        exit_code=res.exit_code,
+        stdout=redact_secrets(res.stdout),
+        stderr=redact_secrets(res.stderr),
+        passed=passed,
+    )
+
+
+class MissionExecutorService:
+    """Orquestra despacho atômico, isolamento AppContainer, inspeção 3A e evidências."""
+
+    def __init__(
+        self,
+        repo: CockpitRepository,
+        *,
+        harness_runner: HarnessRunner = run_python_in_appcontainer,
+        check_runner: CheckRunner = _default_isolated_check_runner,
+    ) -> None:
+        self.repo = repo
+        self.envelope_svc = MissionEnvelopeService(repo)
+        self.harness_runner = harness_runner
+        self.check_runner = check_runner
+
+    def execute_envelope(
+        self,
+        envelope_id: str,
+        *,
+        repo_root: Path,
+        appcontainer_config: AppContainerConfig,
+        python_args: Sequence[str],
+        actor: str = "executor",
+        check_commands: Sequence[CommandSpec] = (),
+    ) -> MissionExecutionRecord:
+        """Executa missão autorizada em workspace isolado + AppContainer, falhando fechado."""
+        if not actor.strip():
+            raise ExecutionPreconditionError("actor não pode ser vazio.")
+
+        envelope, base_commit_sha = self._validate_preconditions(envelope_id, repo_root)
+        clamped_cfg = build_clamped_appcontainer_config(
+            appcontainer_config, envelope.resource_budget
+        )
+        for cmd in check_commands:
+            self._validate_check_command(cmd)
+
+        now = utc_now_iso()
+        claim_transition = MissionEnvelopeTransition(
+            envelope_id=envelope.id,
+            from_status=MissionEnvelopeStatus.AUTHORIZED,
+            to_status=MissionEnvelopeStatus.DISPATCHED,
+            actor=actor,
+            decision_ref=envelope.authorization_ref,
+            reason="Despacho atômico para execução isolada (Entrega 3B).",
+            recorded_at=now,
+        )
+        initial_record = MissionExecutionRecord(
+            project_id=envelope.project_id,
+            mission_id=envelope.mission_id,
+            envelope_id=envelope.id,
+            base_commit_sha=base_commit_sha,
+            final_status=MissionEnvelopeStatus.DISPATCHED,
+            started_at=now,
+        )
+
+        # Claim atômico AUTHORIZED -> DISPATCHED + criação do registro em uma única transação.
+        try:
+            dispatched_env, record = self.repo.claim_mission_execution_atomic(
+                envelope.id,
+                transition=claim_transition,
+                record=initial_record,
+            )
+        except ConcurrentModificationError as exc:
+            raise ExecutionPreconditionError(
+                f"MissionEnvelope {envelope.id} já foi reivindicado concorrentemente."
+            ) from exc
+
+        manifest_holder: list[WorkspaceManifest] = []
+        inspection_holder: list[WorkspaceDiffResult] = []
+        scope_holder: list[ScopeEnforcementResult] = []
+        checks_holder: list[CheckCommandResult] = []
+        post_check_error: list[str] = []
+        primary_result_holder: list[AppContainerResult] = []
+        finalized = False
+
+        def _pre_hook(process_cwd: Path) -> None:
+            manifest = materialize_isolated_workspace(
+                repo_root,
+                dispatched_env.base_ref,
+                process_cwd,
+                envelope=dispatched_env,
+            )
+            manifest_holder.append(manifest)
+
+        def _post_hook(process_cwd: Path, primary_res: AppContainerResult) -> None:
+            primary_result_holder.append(primary_res)
+            if (
+                primary_res.termination_state != TerminationState.TERMINATION_CONFIRMED
+                or primary_res.timed_out
+                or primary_res.exit_code != 0
+            ):
+                return
+
+            if not manifest_holder:
+                post_check_error.append("Manifesto base do workspace ausente após execução.")
+                return
+
+            inspection = inspect_workspace_changes(manifest_holder[0])
+            inspection_holder.append(inspection)
+
+            scope_res = enforce_envelope_scope(dispatched_env, inspection)
+            scope_holder.append(scope_res)
+            if not scope_res.allowed or scope_res.patch_discarded or inspection.diff_truncated:
+                return
+
+            for cmd in check_commands:
+                chk = self.check_runner(process_cwd, cmd, clamped_cfg)
+                checks_holder.append(
+                    CheckCommandResult(
+                        executable=chk.executable,
+                        argv=list(chk.argv),
+                        exit_code=chk.exit_code,
+                        stdout=redact_secrets(chk.stdout),
+                        stderr=redact_secrets(chk.stderr),
+                        passed=chk.passed,
+                    )
+                )
+                if not chk.passed:
+                    return
+
+            if check_commands:
+                post_inspection = inspect_workspace_changes(manifest_holder[0])
+                if post_inspection.result_state_hash != inspection.result_state_hash:
+                    post_check_error.append(
+                        "Workspace foi modificado indevidamente durante a execução de required_checks."
+                    )
+
+        try:
+            runner_res = self.harness_runner(
+                clamped_cfg,
+                list(python_args),
+                working_subdir="repo",
+                pre_execution_hook=_pre_hook,
+                post_execution_hook=_post_hook,
+            )
+            primary_res = primary_result_holder[0] if primary_result_holder else runner_res
+            safe_stdout = redact_secrets(primary_res.stdout)
+            safe_stderr = redact_secrets(primary_res.stderr)
+
+            inspection = inspection_holder[0] if inspection_holder else None
+            scope_res = scope_holder[0] if scope_holder else None
+            checks_ok = all(c.passed for c in checks_holder)
+            all_checks_ran = len(checks_holder) == len(check_commands)
+
+            succeeded = (
+                primary_res.termination_state == TerminationState.TERMINATION_CONFIRMED
+                and not primary_res.timed_out
+                and primary_res.exit_code == 0
+                and inspection is not None
+                and scope_res is not None
+                and scope_res.allowed
+                and not scope_res.patch_discarded
+                and not inspection.diff_truncated
+                and all_checks_ran
+                and checks_ok
+                and not post_check_error
+            )
+
+            now = utc_now_iso()
+            check_dicts = [
+                {
+                    "executable": c.executable,
+                    "argv": c.argv,
+                    "exit_code": c.exit_code,
+                    "stdout": c.stdout,
+                    "stderr": c.stderr,
+                    "passed": c.passed,
+                    "result_state_hash": inspection.result_state_hash if inspection else "",
+                }
+                for c in checks_holder
+            ]
+
+            if succeeded:
+                assert inspection is not None and scope_res is not None
+                evidence = Evidence(
+                    project_id=dispatched_env.project_id,
+                    source_type=EvidenceSourceType.GIT_COMMIT,
+                    locator=f"mission:{dispatched_env.mission_id}",
+                    commit_sha=base_commit_sha,
+                    content_hash=inspection.result_state_hash,
+                    verification_method="harness_appcontainer_v1",
+                    notes=(
+                        f"Envelope {dispatched_env.id} executado em AppContainer; "
+                        f"checks={len(checks_holder)}; termination={primary_res.termination_state.value}."
+                    ),
+                )
+                record = record.model_copy(
+                    update={
+                        "result_state_hash": inspection.result_state_hash,
+                        "termination_state": primary_res.termination_state.value,
+                        "exit_code": primary_res.exit_code,
+                        "stdout": safe_stdout,
+                        "stderr": safe_stderr,
+                        "output_truncated": primary_res.output_truncated,
+                        "timed_out": primary_res.timed_out,
+                        "scope_allowed": True,
+                        "patch_discarded": False,
+                        "diff_text": scope_res.unified_diff,
+                        "violations": [],
+                        "check_results": check_dicts,
+                        "evidence_ids": [evidence.id],
+                        "final_status": MissionEnvelopeStatus.COMPLETED,
+                        "error_message": "",
+                        "finished_at": now,
+                    }
+                )
+                complete_transition = MissionEnvelopeTransition(
+                    envelope_id=dispatched_env.id,
+                    from_status=MissionEnvelopeStatus.DISPATCHED,
+                    to_status=MissionEnvelopeStatus.COMPLETED,
+                    actor=actor,
+                    decision_ref=dispatched_env.authorization_ref,
+                    reason="Execução isolada, escopo e verificações concluídos com sucesso.",
+                    recorded_at=now,
+                )
+                self.repo.finalize_mission_execution_atomic(
+                    record,
+                    transition=complete_transition,
+                    evidence=evidence,
+                )
+                finalized = True
+                return record
+
+            # Falha controlada -> INTERRUPTED com descarte integral do patch.
+            violations_dicts = (
+                [
+                    {"rel_path": v.rel_path, "reason": redact_secrets(v.reason)}
+                    for v in scope_res.violations
+                ]
+                if scope_res is not None
+                else []
+            )
+            failure_reason = redact_secrets(
+                self._build_failure_reason(
+                    primary_res, scope_res, inspection, checks_holder, post_check_error
+                )
+            )
+            record = record.model_copy(
+                update={
+                    "result_state_hash": inspection.result_state_hash if inspection else "",
+                    "termination_state": primary_res.termination_state.value,
+                    "exit_code": primary_res.exit_code,
+                    "stdout": safe_stdout,
+                    "stderr": safe_stderr,
+                    "output_truncated": primary_res.output_truncated,
+                    "timed_out": primary_res.timed_out,
+                    "scope_allowed": bool(scope_res and scope_res.allowed),
+                    "patch_discarded": True,
+                    "diff_text": "",
+                    "violations": violations_dicts,
+                    "check_results": check_dicts,
+                    "evidence_ids": [],
+                    "final_status": MissionEnvelopeStatus.INTERRUPTED,
+                    "error_message": failure_reason,
+                    "finished_at": now,
+                }
+            )
+            interrupt_transition = MissionEnvelopeTransition(
+                envelope_id=dispatched_env.id,
+                from_status=MissionEnvelopeStatus.DISPATCHED,
+                to_status=MissionEnvelopeStatus.INTERRUPTED,
+                actor=actor,
+                decision_ref=dispatched_env.authorization_ref,
+                reason=failure_reason,
+                recorded_at=now,
+            )
+            self.repo.finalize_mission_execution_atomic(
+                record,
+                transition=interrupt_transition,
+            )
+            finalized = True
+            return record
+        except Exception as exc:  # noqa: BLE001
+            now = utc_now_iso()
+            safe_err = redact_secrets(f"Falha inesperada na execução: {exc}")
+            record = record.model_copy(
+                update={
+                    "termination_state": TerminationState.TERMINATION_UNCONFIRMED.value,
+                    "scope_allowed": False,
+                    "patch_discarded": True,
+                    "diff_text": "",
+                    "final_status": MissionEnvelopeStatus.INTERRUPTED,
+                    "error_message": safe_err,
+                    "finished_at": now,
+                }
+            )
+            exc_transition = MissionEnvelopeTransition(
+                envelope_id=dispatched_env.id,
+                from_status=MissionEnvelopeStatus.DISPATCHED,
+                to_status=MissionEnvelopeStatus.INTERRUPTED,
+                actor=actor,
+                decision_ref=dispatched_env.authorization_ref,
+                reason=safe_err,
+                recorded_at=now,
+            )
+            self.repo.finalize_mission_execution_atomic(
+                record,
+                transition=exc_transition,
+            )
+            finalized = True
+            return record
+        finally:
+            if not finalized:
+                current_env = self.repo.get_mission_envelope(dispatched_env.id)
+                if current_env is not None and current_env.status == MissionEnvelopeStatus.DISPATCHED:
+                    now = utc_now_iso()
+                    fallback_rec = record.model_copy(
+                        update={
+                            "patch_discarded": True,
+                            "diff_text": "",
+                            "final_status": MissionEnvelopeStatus.INTERRUPTED,
+                            "error_message": "Execução interrompida antes da finalização.",
+                            "finished_at": now,
+                        }
+                    )
+                    fallback_tr = MissionEnvelopeTransition(
+                        envelope_id=dispatched_env.id,
+                        from_status=MissionEnvelopeStatus.DISPATCHED,
+                        to_status=MissionEnvelopeStatus.INTERRUPTED,
+                        actor=actor,
+                        decision_ref=dispatched_env.authorization_ref,
+                        reason="Execução interrompida antes da finalização.",
+                        recorded_at=now,
+                    )
+                    self.repo.finalize_mission_execution_atomic(
+                        fallback_rec,
+                        transition=fallback_tr,
+                    )
+
+    def reconcile_abandoned_executions(
+        self,
+        *,
+        project_id: str | None = None,
+        actor: str = "reconciler",
+    ) -> list[MissionExecutionRecord]:
+        """Reconcilia execuções presas em ``DISPATCHED`` após queda abrupta do controlador."""
+        abandoned = self.repo.list_abandoned_executions(project_id)
+        reconciled: list[MissionExecutionRecord] = []
+        now = utc_now_iso()
+        for rec in abandoned:
+            updated = rec.model_copy(
+                update={
+                    "termination_state": TerminationState.TERMINATION_UNCONFIRMED.value,
+                    "scope_allowed": False,
+                    "patch_discarded": True,
+                    "diff_text": "",
+                    "final_status": MissionEnvelopeStatus.INTERRUPTED,
+                    "error_message": "Execução abandonada reconciliada para INTERRUPTED.",
+                    "finished_at": now,
+                }
+            )
+            env = self.repo.get_mission_envelope(rec.envelope_id)
+            if env is not None and env.status == MissionEnvelopeStatus.DISPATCHED:
+                tr = MissionEnvelopeTransition(
+                    envelope_id=env.id,
+                    from_status=MissionEnvelopeStatus.DISPATCHED,
+                    to_status=MissionEnvelopeStatus.INTERRUPTED,
+                    actor=actor,
+                    decision_ref=env.authorization_ref,
+                    reason="Reconciliação de execução abandonada em DISPATCHED.",
+                    recorded_at=now,
+                )
+                self.repo.finalize_mission_execution_atomic(updated, transition=tr)
+            else:
+                self.repo.update_mission_execution(updated)
+            reconciled.append(updated)
+        return reconciled
+
+    @staticmethod
+    def _validate_check_command(cmd: CommandSpec) -> None:
+        exe_name = Path(cmd.executable).name.lower()
+        if exe_name not in {"python", "python.exe"}:
+            raise ExecutionPreconditionError(
+                f"Executável de check não suportado no isolamento atual: {cmd.executable!r}"
+            )
+        if cmd.cwd_rel != ".":
+            normalize_workspace_relpath(cmd.cwd_rel)
+
+    def _validate_preconditions(
+        self, envelope_id: str, repo_root: Path
+    ) -> tuple[MissionEnvelope, str]:
+        envelope = self.repo.get_mission_envelope(envelope_id)
+        if envelope is None:
+            raise ExecutionPreconditionError(f"MissionEnvelope {envelope_id!r} não encontrado.")
+        if envelope.status != MissionEnvelopeStatus.AUTHORIZED:
+            raise ExecutionPreconditionError(
+                f"Despacho exige status AUTHORIZED; atual é {envelope.status.value!r}."
+            )
+        if not envelope.verify_integrity():
+            raise ExecutionIntegrityError(
+                f"Falha de integridade: envelope_hash de {envelope.id} diverge do conteúdo."
+            )
+
+        auth_ref = (envelope.authorization_ref or "").strip()
+        if not auth_ref:
+            raise ExecutionPreconditionError("authorization_ref obrigatório para despacho.")
+        if auth_ref.startswith("dec_"):
+            decision = self.repo.get_decision(auth_ref)
+            if decision is None:
+                raise ExecutionPreconditionError(
+                    f"Decisão autorizadora {auth_ref!r} não encontrada."
+                )
+            if decision.project_id != envelope.project_id:
+                raise ExecutionPreconditionError(
+                    f"Decisão autorizadora {auth_ref!r} pertence a outro projeto."
+                )
+            if decision.lifecycle_state != LifecycleState.APPROVED:
+                raise ExecutionPreconditionError(
+                    f"Decisão autorizadora {auth_ref!r} não está APPROVED."
+                )
+
+        safe_ref = _validate_base_ref(envelope.base_ref)
+        base_commit_sha = (
+            _run_git_cmd(repo_root, ["rev-parse", "--verify", f"{safe_ref}^{{commit}}"])
+            .decode("utf-8")
+            .strip()
+        )
+        return envelope, base_commit_sha
+
+    @staticmethod
+    def _build_failure_reason(
+        primary_res: AppContainerResult,
+        scope_res: ScopeEnforcementResult | None,
+        inspection: WorkspaceDiffResult | None,
+        checks_holder: list[CheckCommandResult],
+        post_check_error: list[str],
+    ) -> str:
+        if primary_res.termination_state != TerminationState.TERMINATION_CONFIRMED:
+            return f"Término não confirmado: {primary_res.termination_state.value}."
+        if primary_res.timed_out:
+            return "Execução excedeu o timeout configurado."
+        if primary_res.exit_code != 0:
+            return f"Processo retornou exit_code={primary_res.exit_code}."
+        if inspection is not None and inspection.diff_truncated:
+            return "Diff truncado excedeu o limite permitido; patch descartado."
+        if scope_res is not None and (not scope_res.allowed or scope_res.patch_discarded):
+            return "Violação de escopo ou segredo detectado no diff; patch descartado."
+        if any(not c.passed for c in checks_holder):
+            failed = [c.executable for c in checks_holder if not c.passed]
+            return f"Falha em required_checks: {', '.join(failed)}."
+        if post_check_error:
+            return post_check_error[0]
+        return "Execução interrompida por falha de verificação."

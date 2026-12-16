@@ -812,3 +812,32 @@ class GoalPlan(BaseModel):
     steps: list[GoalPlanStep] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class MissionExecutionRecord(BaseModel):
+    """Registro persistente do ciclo de vida e verificação de uma execução de missão (Entrega 3B)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: new_id("exe"))
+    project_id: str = Field(min_length=1)
+    mission_id: str = Field(min_length=1)
+    envelope_id: str = Field(min_length=1)
+    base_commit_sha: str = Field(min_length=1)
+    result_state_hash: str = ""
+    termination_state: str = "termination_unconfirmed"
+    exit_code: int | None = None
+    stdout: str = ""
+    stderr: str = ""
+    output_truncated: bool = False
+    timed_out: bool = False
+    scope_allowed: bool = False
+    patch_discarded: bool = True
+    diff_text: str = ""
+    violations: list[dict[str, Any]] = Field(default_factory=list)
+    check_results: list[dict[str, Any]] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
+    final_status: MissionEnvelopeStatus = MissionEnvelopeStatus.DISPATCHED
+    error_message: str = ""
+    started_at: str = Field(default_factory=utc_now_iso)
+    finished_at: str | None = None

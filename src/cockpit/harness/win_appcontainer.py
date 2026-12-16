@@ -32,7 +32,7 @@ import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
 from enum import StrEnum
@@ -419,10 +419,24 @@ def _poll_job_drained(
 def run_python_in_appcontainer(
     config: AppContainerConfig,
     python_args: Sequence[str],
+    *,
+    working_subdir: str | None = None,
+    pre_execution_hook: Callable[[Path], None] | None = None,
+    post_execution_hook: Callable[[Path, AppContainerResult], None] | None = None,
 ) -> AppContainerResult:
     """Execute ``python.exe -I <python_args>`` inside a 0-capability AppContainer."""
     if os.name != "nt":
         raise AppContainerExecutionError("AppContainer runner is only supported on Windows")
+    if working_subdir is not None and (
+        not working_subdir
+        or working_subdir in {".", "..", "_sb_localappdata"}
+        or "/" in working_subdir
+        or "\\" in working_subdir
+        or ":" in working_subdir
+        or "\x00" in working_subdir
+        or Path(working_subdir).is_absolute()
+    ):
+        raise AppContainerExecutionError(f"Invalid working_subdir: {working_subdir!r}")
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -443,6 +457,7 @@ def run_python_in_appcontainer(
     os.mkdir(cwd)
     os.mkdir(sb_localappdata)
     validate_handle_containment(cwd, work_root, allow_equal=False)
+    process_cwd = cwd / working_subdir if working_subdir is not None else cwd
 
     host_localappdata = os.environ.get("LOCALAPPDATA", "")
     if not host_localappdata:
@@ -506,6 +521,13 @@ def run_python_in_appcontainer(
         ac_rel = get_appcontainer_folder_relpath(ac_sid_str, host_localappdata)
         _, ac_temp_dir = prepare_appcontainer_localappdata_dirs(cwd, sb_localappdata, ac_rel)
         fs_status = PhaseStatus.VERIFIED
+
+        if pre_execution_hook is not None:
+            pre_execution_hook(process_cwd)
+        if working_subdir is not None:
+            if not process_cwd.exists():
+                os.mkdir(process_cwd)
+            validate_handle_containment(process_cwd, cwd, allow_equal=False)
 
         # 4. Build minimal 10-key UTF-16LE environment block (python_appcontainer_v1).
         system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
@@ -630,7 +652,7 @@ def run_python_in_appcontainer(
             True,
             creation_flags,
             env_buf,
-            str(cwd),
+            str(process_cwd),
             ctypes.byref(si),
             ctypes.byref(pi),
         )
@@ -729,6 +751,30 @@ def run_python_in_appcontainer(
         stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
         output_truncated = bool(out_state["truncated"] or err_state["truncated"])
+
+        if post_execution_hook is not None:
+            intermediate_result = AppContainerResult(
+                exit_code=exit_code,
+                stdout=stdout_text,
+                stderr=stderr_text,
+                output_truncated=output_truncated,
+                timed_out=timed_out,
+                termination_state=termination_state,
+                evidence=ExecutionEvidence(
+                    creation=creation_status,
+                    identity=identity_status,
+                    environment=env_status,
+                    filesystem=fs_status,
+                    network=PhaseStatus.NOT_APPLICABLE,
+                    termination=termination_state,
+                    cleanup=PhaseStatus.PENDING,
+                ),
+                cleanup_errors=(),
+                profile_name=profile_name,
+                work_root=work_root,
+                cwd=process_cwd,
+            )
+            post_execution_hook(process_cwd, intermediate_result)
     finally:
         _close_handle_safe(kernel32, h_thread)
         _close_handle_safe(kernel32, h_process)
@@ -779,5 +825,5 @@ def run_python_in_appcontainer(
         cleanup_errors=tuple(cleanup_errors),
         profile_name=profile_name,
         work_root=work_root,
-        cwd=cwd,
+        cwd=process_cwd,
     )
