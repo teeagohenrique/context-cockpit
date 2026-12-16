@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cockpit import __version__
+from cockpit.config import resolve_db_path
 from cockpit.domain.enums import (
     CandidateStatus,
     ContextItemType,
@@ -63,7 +64,6 @@ from cockpit.services.skill_resource_governance import (
     SkillResourceGovernanceService,
 )
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parents[3] / "data" / "cockpit.db"
 FRONTEND_DIST_DIR = Path(__file__).resolve().parents[3] / "frontend" / "dist"
 
 
@@ -272,7 +272,7 @@ class CandidateDismissRequest(BaseModel):
 
 
 def create_app(db_path: str | Path | None = None, *, port: int | None = None) -> FastAPI:
-    resolved_db = Path(db_path or os.environ.get("COCKPIT_DB_PATH", str(DEFAULT_DB_PATH)))
+    resolved_db = resolve_db_path(db_path)
     resolved_port = port if port is not None else int(os.environ.get("COCKPIT_PORT", "8000"))
     allowed_ports = {5173, 8000, resolved_port}
     allowed_origins = [
