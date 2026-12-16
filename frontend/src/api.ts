@@ -2,18 +2,25 @@ import type {
   CandidateBatchResponse,
   CompiledRouteResult,
   DiscoveredCandidateRecord,
+  EngineeringMemory,
+  MemoryEvent,
+  MemoryQueryParams,
+  MemoryTransitionPayload,
   OutcomeRecord,
   PackageDiff,
   PackageRecord,
   Project,
   ProjectMetrics,
   ProjectSkillRecord,
+  RecordMemoryPayload,
   ResourceSelectionInput,
+  ReviewMemoryPayload,
   SkillResourceAuthorizeRequest,
   SkillResourceCatalogResponse,
   SkillResourceRevokeRequest,
   Stage,
   StageGraphResponse,
+  SupersedeMemoryPayload,
 } from "./types";
 
 const BASE = "/api";
@@ -290,4 +297,43 @@ export const api = {
         }),
       }
     ),
+  listMemories: (projectId: string, params?: MemoryQueryParams) => {
+    const qs = new URLSearchParams();
+    if (params?.memory_type) qs.set("memory_type", params.memory_type);
+    if (params?.validity_status) qs.set("validity_status", params.validity_status);
+    if (params?.review_state) qs.set("review_state", params.review_state);
+    if (params?.tag) qs.set("tag", params.tag);
+    if (params?.scope_prefix) qs.set("scope_prefix", params.scope_prefix);
+    if (params?.envelope_id) qs.set("envelope_id", params.envelope_id);
+    if (params?.include_historical) qs.set("include_historical", "true");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<EngineeringMemory[]>(`/projects/${projectId}/memories${suffix}`);
+  },
+  listMemoryEvents: (memoryId: string) =>
+    request<MemoryEvent[]>(`/memories/${memoryId}/events`),
+  recordMemory: (projectId: string, body: RecordMemoryPayload) =>
+    request<EngineeringMemory>(`/projects/${projectId}/memories`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  reviewMemory: (memoryId: string, body: ReviewMemoryPayload) =>
+    request<EngineeringMemory>(`/memories/${memoryId}/review`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  markMemoryStale: (memoryId: string, body: MemoryTransitionPayload) =>
+    request<EngineeringMemory>(`/memories/${memoryId}/stale`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  retireMemory: (memoryId: string, body: MemoryTransitionPayload) =>
+    request<EngineeringMemory>(`/memories/${memoryId}/retire`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  supersedeMemory: (memoryId: string, body: SupersedeMemoryPayload) =>
+    request<EngineeringMemory>(`/memories/${memoryId}/supersede`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };

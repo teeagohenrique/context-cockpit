@@ -40,6 +40,7 @@ import { OutcomesView } from "./components/OutcomesView";
 import { OnboardingGuide } from "./components/OnboardingGuide";
 import { CommandPalette, type CommandPaletteItem } from "./components/CommandPalette";
 import { AreaPlaceholderView } from "./components/AreaPlaceholderView";
+import { EngineeringMemoryView } from "./components/EngineeringMemoryView";
 
 type TabId =
   | "overview"
@@ -710,19 +711,7 @@ export default function App() {
         />
       )}
 
-      {tab === "memory" && (
-        <AreaPlaceholderView
-          title={t.nav.memory}
-          subtitle={
-            locale === "en"
-              ? "Verified engineering facts, hypotheses, lessons and validity lifecycle."
-              : "Fatos verificados, hipóteses, lições aprendidas e ciclo de validade."
-          }
-          backendStatus="API 2B"
-          actionLabel={t.nav.intelligence}
-          onAction={() => setTab("intelligence")}
-        />
-      )}
+      {tab === "memory" && <EngineeringMemoryView projectId={project?.id ?? null} />}
 
       {tab === "planning" && (
         <AreaPlaceholderView

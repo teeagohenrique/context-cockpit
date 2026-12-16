@@ -126,6 +126,8 @@ const h = vi.hoisted(() => {
     listPackages: vi.fn(async (_stageId: string) => []),
     getProjectMetrics: vi.fn(async (_projectId: string) => ({ data: metrics })),
     listOutcomes: vi.fn(async (_packageId: string) => []),
+    listMemories: vi.fn(async (_projectId: string) => []),
+    listMemoryEvents: vi.fn(async (_memoryId: string) => []),
     diffPackages: vi.fn(async (_a: string, _b: string) => ({ data: null })),
     approveStage: vi.fn(async () => ({
       status: "ok",
@@ -315,6 +317,8 @@ describe("App", () => {
     expect(dialog).toBeInTheDocument();
 
     fireEvent.click(within(dialog).getByRole("button", { name: /Memória de engenharia/i }));
-    expect(await screen.findByText(/API 2B/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: /Memória de Engenharia/i })
+    ).toBeInTheDocument();
   });
 });

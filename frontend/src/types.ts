@@ -301,3 +301,119 @@ export interface CandidateBatchResponse {
     avg_review_seconds?: number | null;
   };
 }
+
+export type EngineeringMemoryType =
+  | "verified_fact"
+  | "hypothesis"
+  | "recommendation"
+  | "lesson_learned"
+  | "execution_failure"
+  | "regression"
+  | "fix_pattern";
+
+export type MemoryValidityStatus =
+  | "candidate"
+  | "active"
+  | "stale"
+  | "superseded"
+  | "retired";
+
+export type MemoryReviewState = "unreviewed" | "approved" | "rejected";
+
+export interface EngineeringMemory {
+  id: string;
+  project_id: string;
+  memory_type: EngineeringMemoryType;
+  title: string;
+  summary: string;
+  origin_kind: string;
+  origin_ref: string;
+  author: string;
+  mission_id: string | null;
+  envelope_id: string | null;
+  context_text: string;
+  cause_text: string;
+  fix_text: string;
+  applicability_scope: string[];
+  tags: string[];
+  evidence_ids: string[];
+  transient_env_failure: boolean;
+  validity_status: MemoryValidityStatus;
+  review_state: MemoryReviewState;
+  reviewed_by: string | null;
+  reviewed_at: string | null;
+  review_rationale: string | null;
+  supersedes_memory_id: string | null;
+  version: number;
+  content_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemoryEvent {
+  id: string;
+  memory_id: string;
+  seq: number;
+  event_type: string;
+  from_validity: MemoryValidityStatus | null;
+  to_validity: MemoryValidityStatus;
+  from_review: MemoryReviewState | null;
+  to_review: MemoryReviewState;
+  actor: string;
+  rationale: string;
+  recorded_at: string;
+}
+
+export interface MemoryQueryParams {
+  memory_type?: EngineeringMemoryType;
+  validity_status?: MemoryValidityStatus;
+  review_state?: MemoryReviewState;
+  tag?: string;
+  scope_prefix?: string;
+  envelope_id?: string;
+  include_historical?: boolean;
+}
+
+export interface RecordMemoryPayload {
+  memory_type: EngineeringMemoryType;
+  title: string;
+  summary: string;
+  origin_kind: string;
+  origin_ref: string;
+  author: string;
+  mission_id?: string | null;
+  envelope_id?: string | null;
+  context_text?: string;
+  cause_text?: string;
+  fix_text?: string;
+  applicability_scope?: string[];
+  tags?: string[];
+  evidence_ids?: string[];
+  transient_env_failure?: boolean;
+}
+
+export interface ReviewMemoryPayload {
+  approved: boolean;
+  reviewed_by: string;
+  review_rationale: string;
+}
+
+export interface MemoryTransitionPayload {
+  actor: string;
+  rationale: string;
+}
+
+export interface SupersedeMemoryPayload {
+  project_id: string;
+  actor: string;
+  rationale: string;
+  title?: string | null;
+  summary?: string | null;
+  context_text?: string | null;
+  cause_text?: string | null;
+  fix_text?: string | null;
+  applicability_scope?: string[] | null;
+  tags?: string[] | null;
+  evidence_ids?: string[] | null;
+  transient_env_failure?: boolean | null;
+}
