@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cockpit import __version__
+from cockpit.api.l2_routes import create_l2_router
 from cockpit.config import resolve_db_path
 from cockpit.domain.enums import (
     CandidateStatus,
@@ -1291,6 +1292,8 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
             "has_cleanup_errors": bool(res.cleanup_errors),
             "cleanup_errors_count": len(res.cleanup_errors),
         }
+
+    app.include_router(create_l2_router(repo))
 
     if FRONTEND_DIST_DIR.exists():
         app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend")
