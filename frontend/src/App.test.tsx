@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 
@@ -145,7 +145,7 @@ const compileCallsFor = (stageId: string) =>
 
 async function openDecisionRoom() {
   await waitFor(() => expect(h.api.compileStage).toHaveBeenCalled());
-  fireEvent.click(screen.getByRole("button", { name: /Sala de Decisão/i }));
+  fireEvent.click(screen.getByRole("button", { name: /Decisões e autorizações/i }));
   await screen.findByText(/Sala de Decisão — Foco vs Cobertura/i);
 }
 
@@ -291,5 +291,30 @@ describe("App", () => {
     expect(ctaButtons).toHaveLength(1);
     expect(screen.queryByRole("combobox", { name: /Projeto Ativo/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /^Novo Projeto$/i })).toBeNull();
+  });
+
+  it("exibe as 7 áreas, permite recolher a sidebar e abre Command Palette via Ctrl+K", async () => {
+    render(<App />);
+    for (const label of [
+      /Visão geral/i,
+      /Inteligência do projeto/i,
+      /Memória de engenharia/i,
+      /Planejamento/i,
+      /Decisões e autorizações/i,
+      /Execução/i,
+      /Evolução/i,
+    ]) {
+      expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: /Recolher menu lateral/i }));
+    expect(screen.getByRole("button", { name: /Expandir menu lateral/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const dialog = await screen.findByRole("dialog", { name: /Command Palette/i });
+    expect(dialog).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Memória de engenharia/i }));
+    expect(await screen.findByText(/API 2B/i)).toBeInTheDocument();
   });
 });

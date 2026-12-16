@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Compass,
   Network,
+  Brain,
+  GitBranch,
   Scale,
-  PackageCheck,
-  ClipboardList,
+  Terminal,
+  TrendingUp,
   HelpCircle,
   Sun,
   Moon,
   HardDrive,
   Languages,
-  FolderPlus,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
 } from "lucide-react";
 import { BrandLogo } from "./components/BrandLogo";
 import { useTheme } from "./contexts/ThemeContext";
@@ -34,13 +38,27 @@ import { DecisionRoomView } from "./components/DecisionRoomView";
 import { PackageExportView } from "./components/PackageExportView";
 import { OutcomesView } from "./components/OutcomesView";
 import { OnboardingGuide } from "./components/OnboardingGuide";
+import { CommandPalette, type CommandPaletteItem } from "./components/CommandPalette";
+import { AreaPlaceholderView } from "./components/AreaPlaceholderView";
 
-type TabId = "overview" | "graph" | "decision" | "package" | "outcomes";
+type TabId =
+  | "overview"
+  | "intelligence"
+  | "memory"
+  | "planning"
+  | "governance"
+  | "execution"
+  | "evolution";
+
+type LegacyTabTarget = "overview" | "graph" | "decision" | "package" | "outcomes";
 
 export default function App() {
   const { theme, toggleTheme } = useTheme();
   const { locale, setLocale, t } = useI18n();
-  const [tab, setTab] = useState<TabId>("graph");
+  const [tab, setTab] = useState<TabId>("intelligence");
+  const [evolutionSubTab, setEvolutionSubTab] = useState<"packages" | "outcomes">("packages");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
   const [stages, setStages] = useState<Stage[]>([]);
   const [project, setProject] = useState<Project | null>(null);
@@ -204,7 +222,8 @@ export default function App() {
         return false;
       }
       await loadStageData(project, stage, budgetLimit, chosenRoute, overrides, resourceSelections);
-      setTab("package");
+      setTab("evolution");
+      setEvolutionSubTab("packages");
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro inesperado ao aprovar pacote.");
@@ -212,36 +231,151 @@ export default function App() {
     }
   };
 
+  const navigateLegacyTab = useCallback((target: LegacyTabTarget) => {
+    if (target === "overview") setTab("overview");
+    else if (target === "graph") setTab("intelligence");
+    else if (target === "decision") setTab("governance");
+    else if (target === "package") {
+      setTab("evolution");
+      setEvolutionSubTab("packages");
+    } else if (target === "outcomes") {
+      setTab("evolution");
+      setEvolutionSubTab("outcomes");
+    }
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const navGroups: Array<{
     groupLabel: string;
-    items: Array<{ id: TabId; label: string; icon: typeof Compass }>;
+    items: Array<{ id: TabId; label: string; icon: typeof Compass; badge?: string }>;
   }> = [
     {
-      groupLabel: t.nav.groupProject,
+      groupLabel: t.nav.groupContext,
       items: [
         { id: "overview", label: t.nav.overview, icon: Compass },
-        { id: "graph", label: t.nav.graph, icon: Network },
+        { id: "intelligence", label: t.nav.intelligence, icon: Network },
       ],
     },
     {
-      groupLabel: t.nav.groupDev,
+      groupLabel: t.nav.groupKnowledge,
       items: [
-        { id: "decision", label: t.nav.decision, icon: Scale },
-        { id: "package", label: t.nav.package, icon: PackageCheck },
+        { id: "memory", label: t.nav.memory, icon: Brain, badge: "2B" },
+        { id: "planning", label: t.nav.planning, icon: GitBranch, badge: "2C" },
       ],
     },
     {
-      groupLabel: t.nav.groupTrack,
-      items: [{ id: "outcomes", label: t.nav.outcomes, icon: ClipboardList }],
+      groupLabel: t.nav.groupGovernance,
+      items: [{ id: "governance", label: t.nav.governance, icon: Scale }],
+    },
+    {
+      groupLabel: t.nav.groupOperation,
+      items: [
+        { id: "execution", label: t.nav.execution, icon: Terminal, badge: "3B" },
+        { id: "evolution", label: t.nav.evolution, icon: TrendingUp },
+      ],
     },
   ];
 
+  const commandItems: CommandPaletteItem[] = useMemo(
+    () => [
+      {
+        id: "nav-overview",
+        label: t.nav.overview,
+        group: t.nav.groupContext,
+        onSelect: () => setTab("overview"),
+      },
+      {
+        id: "nav-intelligence",
+        label: t.nav.intelligence,
+        group: t.nav.groupContext,
+        keywords: "graph mapa vivo",
+        onSelect: () => setTab("intelligence"),
+      },
+      {
+        id: "nav-memory",
+        label: t.nav.memory,
+        group: t.nav.groupKnowledge,
+        onSelect: () => setTab("memory"),
+      },
+      {
+        id: "nav-planning",
+        label: t.nav.planning,
+        group: t.nav.groupKnowledge,
+        onSelect: () => setTab("planning"),
+      },
+      {
+        id: "nav-governance",
+        label: t.nav.governance,
+        group: t.nav.groupGovernance,
+        keywords: "decision room sala",
+        onSelect: () => setTab("governance"),
+      },
+      {
+        id: "nav-execution",
+        label: t.nav.execution,
+        group: t.nav.groupOperation,
+        keywords: "harness workspace",
+        onSelect: () => setTab("execution"),
+      },
+      {
+        id: "nav-evolution",
+        label: t.nav.evolution,
+        group: t.nav.groupOperation,
+        keywords: "packages outcomes",
+        onSelect: () => setTab("evolution"),
+      },
+      {
+        id: "act-theme",
+        label: theme === "dark" ? t.common.lightMode : t.common.darkMode,
+        group: t.nav.appearance,
+        onSelect: toggleTheme,
+      },
+      {
+        id: "act-guide",
+        label: t.common.quickGuide,
+        group: t.common.guide,
+        onSelect: () => setGuideOpen(true),
+      },
+    ],
+    [t, theme, toggleTheme]
+  );
+
   return (
     <div className="flex min-h-screen flex-col bg-canvas text-ink-primary lg:flex-row">
-      {/* Sidebar principal com logomarca, navegação e alternância de tema */}
-      <aside className="flex shrink-0 flex-col border-b border-borderSubtle bg-sidebar lg:w-64 lg:border-b-0 lg:border-r">
-        <div className="flex h-16 items-center justify-between border-b border-borderSubtle px-4">
-          <BrandLogo variant="horizontal" size={34} />
+      {/* Sidebar principal com logomarca, navegação recolhível e alternância de tema */}
+      <aside
+        className={`flex shrink-0 flex-col border-b border-borderSubtle bg-sidebar transition-all lg:border-b-0 lg:border-r ${
+          sidebarCollapsed ? "lg:w-[4.25rem]" : "lg:w-64"
+        }`}
+      >
+        <div className="flex h-14 items-center justify-between border-b border-borderSubtle px-3.5">
+          {!sidebarCollapsed ? (
+            <BrandLogo variant="horizontal" size={32} />
+          ) : (
+            <BrandLogo variant="mark" size={28} />
+          )}
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed((c) => !c)}
+            aria-label={sidebarCollapsed ? t.nav.expandSidebar : t.nav.collapseSidebar}
+            className="hidden rounded-lg border border-borderSubtle bg-canvas p-1.5 text-ink-secondary transition hover:border-amber-500/60 hover:text-ink-primary lg:inline-flex"
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="h-4 w-4" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" />
+            )}
+          </button>
           <div className="flex items-center gap-1.5 lg:hidden">
             <button
               type="button"
@@ -275,31 +409,41 @@ export default function App() {
         >
           {navGroups.map((group) => (
             <div key={group.groupLabel} className="flex items-center gap-1 lg:block">
-              <p className="mb-1 hidden px-2.5 text-[10px] font-semibold uppercase tracking-wider text-ink-muted lg:block">
-                {group.groupLabel}
-              </p>
+              {!sidebarCollapsed && (
+                <p className="mb-1 hidden px-2.5 text-[10px] font-semibold uppercase tracking-wider text-ink-muted lg:block">
+                  {group.groupLabel}
+                </p>
+              )}
               <div className="flex gap-1 lg:flex-col lg:space-y-0.5">
-                {group.items.map(({ id, label, icon: Icon }) => {
+                {group.items.map(({ id, label, icon: Icon, badge }) => {
                   const active = tab === id;
                   return (
                     <button
                       key={id}
                       type="button"
+                      title={sidebarCollapsed ? label : undefined}
                       onClick={() => setTab(id)}
-                      className={`group flex shrink-0 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition ${
+                      className={`group flex shrink-0 items-center justify-between gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition ${
                         active
-                          ? "bg-panelHover text-ink-primary ring-1 ring-borderStrong"
+                          ? "bg-panelHover text-ink-primary ring-1 ring-amber-500/40"
                           : "text-ink-secondary hover:bg-panelHover/60 hover:text-ink-primary"
                       }`}
                     >
-                      <Icon
-                        className={`h-4 w-4 shrink-0 transition ${
-                          active
-                            ? "text-brand-600 dark:text-brand-400"
-                            : "text-ink-muted group-hover:text-ink-primary"
-                        }`}
-                      />
-                      <span>{label}</span>
+                      <span className="flex items-center gap-2.5">
+                        <Icon
+                          className={`h-4 w-4 shrink-0 transition ${
+                            active
+                              ? "text-amber-500"
+                              : "text-ink-muted group-hover:text-ink-primary"
+                          }`}
+                        />
+                        {!sidebarCollapsed && <span>{label}</span>}
+                      </span>
+                      {!sidebarCollapsed && badge && (
+                        <span className="hidden rounded border border-borderSubtle bg-canvas px-1 py-0.5 font-mono text-[9px] text-ink-muted lg:inline">
+                          {badge}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -308,7 +452,8 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="hidden space-y-2 border-t border-borderSubtle p-3 lg:block">
+        {!sidebarCollapsed && (
+          <div className="hidden space-y-2 border-t border-borderSubtle p-3 lg:block">
           <div className="grid grid-cols-2 gap-1.5">
             <button
               type="button"
@@ -343,10 +488,11 @@ export default function App() {
           </button>
 
           <div className="flex items-center gap-2 rounded-lg bg-canvas/70 px-3 py-2 text-[11px] text-ink-muted">
-            <HardDrive className="h-3.5 w-3.5 shrink-0 text-brand-500" />
+            <HardDrive className="h-3.5 w-3.5 shrink-0 text-amber-500" />
             <span>{t.common.localBadge}</span>
           </div>
         </div>
+        )}
       </aside>
 
       {/* Área principal */}
@@ -414,6 +560,18 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              aria-label="Command Palette"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1 text-xs font-sans font-medium text-ink-secondary transition hover:border-amber-500/60 hover:text-ink-primary"
+            >
+              <Search className="h-3.5 w-3.5 text-amber-500" />
+              <span className="hidden sm:inline">{t.nav.commandPaletteBtn}</span>
+              <kbd className="rounded border border-borderSubtle bg-panel px-1 py-0.5 font-mono text-[10px] text-ink-muted">
+                Ctrl+K
+              </kbd>
+            </button>
             {graph && (
               <>
                 <span className="rounded-md border border-borderSubtle bg-canvas px-2 py-1 text-brand-600 dark:text-accent-cyan">
@@ -428,6 +586,15 @@ export default function App() {
         </header>
 
         <OnboardingGuide open={guideOpen} onClose={closeGuide} />
+        <CommandPalette
+          open={paletteOpen}
+          onClose={() => setPaletteOpen(false)}
+          items={commandItems}
+          placeholder={
+            locale === "en" ? "Jump to area or action..." : "Ir para área ou ação..."
+          }
+          emptyLabel={locale === "en" ? "No matching commands." : "Nenhum comando encontrado."}
+        />
 
         {error && (
           <div className="border-b border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-700 dark:text-rose-200">
@@ -447,7 +614,7 @@ export default function App() {
           compiled={compiled}
           packages={packages}
           outcomes={outcomes}
-          onNavigate={setTab}
+          onNavigate={navigateLegacyTab}
           verifyMessage={verifyMessage}
           onCreateProject={async (name, northStar) => {
             const created = await api.createProject({ name, north_star: northStar });
@@ -477,7 +644,7 @@ export default function App() {
           }}
           onJumpToNode={(nodeId) => {
             setFocusNodeId(nodeId);
-            setTab("graph");
+            setTab("intelligence");
           }}
           onCreateDecision={async (statement, rationale) => {
             if (!project || !stage) return;
@@ -509,7 +676,7 @@ export default function App() {
         />
       )}
 
-      {tab === "graph" && (
+      {tab === "intelligence" && (
         <ContextGraphView
           graph={graph}
           route={route}
@@ -517,7 +684,7 @@ export default function App() {
           initialSelectedNodeId={focusNodeId}
           onRouteChange={setRoute}
           onBudgetChange={setBudgetLimit}
-          onGoToDecisionRoom={() => setTab("decision")}
+          onGoToDecisionRoom={() => setTab("governance")}
           onUpdateItemState={async (itemId, state) => {
             if (!project || !stage) return;
             await api.updateItemState(itemId, state);
@@ -543,7 +710,35 @@ export default function App() {
         />
       )}
 
-      {tab === "decision" && (
+      {tab === "memory" && (
+        <AreaPlaceholderView
+          title={t.nav.memory}
+          subtitle={
+            locale === "en"
+              ? "Verified engineering facts, hypotheses, lessons and validity lifecycle."
+              : "Fatos verificados, hipóteses, lições aprendidas e ciclo de validade."
+          }
+          backendStatus="API 2B"
+          actionLabel={t.nav.intelligence}
+          onAction={() => setTab("intelligence")}
+        />
+      )}
+
+      {tab === "planning" && (
+        <AreaPlaceholderView
+          title={t.nav.planning}
+          subtitle={
+            locale === "en"
+              ? "Goals, GoalPlan DAG, Premise Check and DRAFT MissionEnvelopes."
+              : "Objetivos, planos de missão (DAG), Premise Check e MissionEnvelopes em DRAFT."
+          }
+          backendStatus="API 2C"
+          actionLabel={t.nav.governance}
+          onAction={() => setTab("governance")}
+        />
+      )}
+
+      {tab === "governance" && (
         <DecisionRoomView
           focus={compiled?.focus ?? null}
           coverage={compiled?.coverage ?? null}
@@ -552,7 +747,7 @@ export default function App() {
           onBudgetChange={setBudgetLimit}
           onToggleOverride={handleToggleOverride}
           onApprove={handleApprove}
-          onGoToMap={() => setTab("graph")}
+          onGoToMap={() => setTab("intelligence")}
           projectId={project?.id ?? null}
           skills={skills}
           resourceSelections={resourceSelections}
@@ -567,44 +762,87 @@ export default function App() {
         />
       )}
 
-      {tab === "package" && (
-        <PackageExportView
-          packages={packages}
-          activePackage={activePackage}
-          diff={diff}
-          onSelectPackage={async (pkg) => {
-            setActivePackage(pkg);
-            setOutcomes(await api.listOutcomes(pkg.id));
-          }}
-          onGoToOutcomes={() => setTab("outcomes")}
-          onGoToNextStage={() => {
-            setTab("overview");
-            setOpenNewStageNonce((n) => n + 1);
-          }}
+      {tab === "execution" && (
+        <AreaPlaceholderView
+          title={t.nav.execution}
+          subtitle={
+            locale === "en"
+              ? "Isolated Git workspaces, AppContainer Harness status and verified diffs."
+              : "Workspaces Git isolados, status do Harness AppContainer e diffs verificados."
+          }
+          backendStatus="3A · 3B"
+          actionLabel={t.nav.evolution}
+          onAction={() => setTab("evolution")}
         />
       )}
 
-      {tab === "outcomes" && (
-        <OutcomesView
-          activePackage={activePackage}
-          outcomes={outcomes}
-          metrics={metrics}
-          onRecordOutcome={async (body) => {
-            if (!activePackage || !project || !stage) return false;
-            try {
-              const res = await api.createOutcome(activePackage.id, body);
-              if (res.status !== "ok") {
-                setError(res.message);
-                return false;
-              }
-              await loadStageData(project, stage, budgetLimit, route, overrides);
-              return true;
-            } catch (err) {
-              setError(err instanceof Error ? err.message : "Erro ao registrar resultado.");
-              return false;
-            }
-          }}
-        />
+      {tab === "evolution" && (
+        <div className="flex flex-col">
+          <div className="flex items-center gap-2 border-b border-borderSubtle bg-panel/60 px-4 py-2">
+            <button
+              type="button"
+              onClick={() => setEvolutionSubTab("packages")}
+              className={`rounded-md px-3 py-1 text-xs font-medium transition ${
+                evolutionSubTab === "packages"
+                  ? "bg-panelHover text-ink-primary ring-1 ring-amber-500/40"
+                  : "text-ink-secondary hover:text-ink-primary"
+              }`}
+            >
+              {t.nav.evolutionPackages}
+            </button>
+            <button
+              type="button"
+              onClick={() => setEvolutionSubTab("outcomes")}
+              className={`rounded-md px-3 py-1 text-xs font-medium transition ${
+                evolutionSubTab === "outcomes"
+                  ? "bg-panelHover text-ink-primary ring-1 ring-amber-500/40"
+                  : "text-ink-secondary hover:text-ink-primary"
+              }`}
+            >
+              {t.nav.evolutionOutcomes}
+            </button>
+          </div>
+
+          {evolutionSubTab === "packages" && (
+            <PackageExportView
+              packages={packages}
+              activePackage={activePackage}
+              diff={diff}
+              onSelectPackage={async (pkg) => {
+                setActivePackage(pkg);
+                setOutcomes(await api.listOutcomes(pkg.id));
+              }}
+              onGoToOutcomes={() => setEvolutionSubTab("outcomes")}
+              onGoToNextStage={() => {
+                setTab("overview");
+                setOpenNewStageNonce((n) => n + 1);
+              }}
+            />
+          )}
+
+          {evolutionSubTab === "outcomes" && (
+            <OutcomesView
+              activePackage={activePackage}
+              outcomes={outcomes}
+              metrics={metrics}
+              onRecordOutcome={async (body) => {
+                if (!activePackage || !project || !stage) return false;
+                try {
+                  const res = await api.createOutcome(activePackage.id, body);
+                  if (res.status !== "ok") {
+                    setError(res.message);
+                    return false;
+                  }
+                  await loadStageData(project, stage, budgetLimit, route, overrides);
+                  return true;
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : "Erro ao registrar resultado.");
+                  return false;
+                }
+              }}
+            />
+          )}
+        </div>
       )}
         </main>
       </div>
