@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import os
+import threading
+import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -38,6 +43,15 @@ from cockpit.domain.models import (
     Stage,
 )
 from cockpit.export.renderer import CharDiv4Estimator, format_skill_resource_block
+from cockpit.harness import (
+    AclPolicyError,
+    AppContainerConfig,
+    AppContainerExecutionError,
+    EnvContractError,
+    PathContainmentError,
+    resolve_harness_paths_from_env,
+    run_python_in_appcontainer,
+)
 from cockpit.ingestion.skill_resources import (
     MAX_RESOURCE_BYTES,
     MAX_SELECTED_RESOURCES_PER_SKILL,
@@ -271,6 +285,19 @@ class CandidateDismissRequest(BaseModel):
     review_duration_seconds: float | None = Field(default=None, ge=0)
 
 
+class HarnessExecutePythonRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(..., min_length=1, max_length=16384)
+
+    @field_validator("code")
+    @classmethod
+    def reject_nul_bytes(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("code must not contain NUL bytes")
+        return value
+
+
 def create_app(db_path: str | Path | None = None, *, port: int | None = None) -> FastAPI:
     resolved_db = resolve_db_path(db_path)
     resolved_port = port if port is not None else int(os.environ.get("COCKPIT_PORT", "8000"))
@@ -285,11 +312,29 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
     repo = CockpitRepository(db)
     compiler = ContextCompiler(repo)
     gov = GovernanceService(repo, compiler)
+    harness_semaphore = threading.BoundedSemaphore(2)
+    harness_executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=2,
+        thread_name_prefix="cockpit-harness",
+    )
+    harness_acquire_timeout_seconds = 0.5
+    harness_acquire_poll_seconds = 0.05
+    harness_shutting_down = False
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        nonlocal harness_shutting_down
+        try:
+            yield
+        finally:
+            harness_shutting_down = True
+            harness_executor.shutdown(wait=False, cancel_futures=True)
 
     app = FastAPI(
         title="Cockpit de Contexto — API Local",
         version=__version__,
         description="API local-first (127.0.0.1) para o núcleo determinístico do Cockpit de Contexto.",
+        lifespan=lifespan,
     )
 
     app.add_middleware(
@@ -1126,6 +1171,126 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
         if res.status.value == "conflict":
             raise HTTPException(status_code=409, detail=res.message)
         return res.model_dump()
+
+    @app.post("/api/harness/execute-python")
+    async def execute_python_in_harness(body: HarnessExecutePythonRequest) -> dict[str, Any]:
+        harness_enabled = (
+            os.environ.get("COCKPIT_HARNESS_ENABLED", "").strip().lower() in {"1", "true"}
+        )
+        if not harness_enabled:
+            raise HTTPException(
+                status_code=503,
+                detail="AppContainer harness is disabled",
+            )
+
+        if os.name != "nt":
+            raise HTTPException(
+                status_code=503,
+                detail="AppContainer harness unavailable on this platform",
+            )
+
+        sandbox_root, python_exe = resolve_harness_paths_from_env()
+        if python_exe is None:
+            raise HTTPException(
+                status_code=503,
+                detail="AppContainer harness runtime is not configured",
+            )
+
+        if harness_shutting_down:
+            raise HTTPException(
+                status_code=503,
+                detail="AppContainer harness is shutting down",
+            )
+
+        deadline = time.monotonic() + harness_acquire_timeout_seconds
+        acquired = harness_semaphore.acquire(blocking=False)
+        while not acquired and time.monotonic() < deadline:
+            await asyncio.sleep(harness_acquire_poll_seconds)
+            acquired = harness_semaphore.acquire(blocking=False)
+
+        if not acquired:
+            raise HTTPException(
+                status_code=429,
+                detail="Harness execution concurrency limit reached; retry shortly",
+            )
+
+        slot_lock = threading.Lock()
+        released = False
+
+        def release_once() -> None:
+            nonlocal released
+            with slot_lock:
+                if released:
+                    return
+                released = True
+            harness_semaphore.release()
+
+        def _on_done(fut: concurrent.futures.Future[Any]) -> None:
+            try:
+                if not fut.cancelled():
+                    fut.exception()
+            finally:
+                release_once()
+
+        scheduled = False
+        try:
+            if harness_shutting_down:
+                raise RuntimeError("Harness executor is shutting down")
+
+            cfg = AppContainerConfig(
+                python_exe=python_exe,
+                sandbox_root=sandbox_root,
+                timeout_seconds=10.0,
+                max_output_bytes=262144,
+                active_process_limit=8,
+                job_memory_limit_bytes=256 * 1024 * 1024,
+            )
+
+            cf_future = harness_executor.submit(
+                run_python_in_appcontainer, cfg, ["-c", body.code]
+            )
+            cf_future.add_done_callback(_on_done)
+            scheduled = True
+            res = await asyncio.wrap_future(cf_future)
+        except (
+            AclPolicyError,
+            PathContainmentError,
+            EnvContractError,
+            AppContainerExecutionError,
+            OSError,
+            RuntimeError,
+        ) as exc:
+            if not scheduled:
+                release_once()
+            raise HTTPException(
+                status_code=503,
+                detail="AppContainer harness unavailable or failed policy verification",
+            ) from exc
+        except BaseException:
+            if not scheduled:
+                release_once()
+            raise
+
+        return {
+            "succeeded": res.succeeded,
+            "exit_code": res.exit_code,
+            "stdout": res.stdout,
+            "stderr": res.stderr,
+            "output_truncated": res.output_truncated,
+            "timed_out": res.timed_out,
+            "termination_state": res.termination_state.value,
+            "evidence": {
+                "creation": res.evidence.creation.value,
+                "identity": res.evidence.identity.value,
+                "environment": res.evidence.environment.value,
+                "filesystem": res.evidence.filesystem.value,
+                "network": res.evidence.network.value,
+                "termination": res.evidence.termination.value,
+                "cleanup": res.evidence.cleanup.value,
+            },
+            "has_cleanup_errors": bool(res.cleanup_errors),
+            "cleanup_errors_count": len(res.cleanup_errors),
+        }
 
     if FRONTEND_DIST_DIR.exists():
         app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend")
