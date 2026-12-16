@@ -15,6 +15,7 @@ from cockpit.domain.enums import (
     EvidenceSourceType,
     IncludedLevel,
     LifecycleState,
+    MissionEnvelopeStatus,
     OutcomeResult,
     PackageStatus,
     PrecisionType,
@@ -32,6 +33,8 @@ from cockpit.domain.models import (
     Decision,
     DiscoveredCandidate,
     Evidence,
+    MissionEnvelope,
+    MissionEnvelopeTransition,
     Outcome,
     Package,
     PackageItem,
@@ -1615,3 +1618,359 @@ class CockpitRepository:
             if "skill_resource_revocations.decision_id" in msg or "idx_srr_decision_unique" in msg:
                 return "conflict", None
             raise
+
+    # --- MissionEnvelopes (Entrega 2A) ---
+
+    @staticmethod
+    def _serialize_envelope_contract(envelope: MissionEnvelope) -> str:
+        return json.dumps(envelope.contract_payload(), sort_keys=True, ensure_ascii=False)
+
+    @staticmethod
+    def _row_to_mission_envelope(row: sqlite3.Row) -> MissionEnvelope:
+        contract = json.loads(row["contract_json"])
+        return MissionEnvelope.model_validate(
+            {
+                **contract,
+                "status": MissionEnvelopeStatus(row["status"]),
+                "envelope_hash": row["envelope_hash"],
+                "authorized_by": row["authorized_by"],
+                "authorized_at": row["authorized_at"],
+                "authorization_ref": row["authorization_ref"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+        )
+
+    @staticmethod
+    def _row_to_mission_envelope_transition(row: sqlite3.Row) -> MissionEnvelopeTransition:
+        return MissionEnvelopeTransition(
+            seq=row["seq"],
+            id=row["id"],
+            envelope_id=row["envelope_id"],
+            from_status=(
+                MissionEnvelopeStatus(row["from_status"])
+                if row["from_status"] is not None
+                else None
+            ),
+            to_status=MissionEnvelopeStatus(row["to_status"]),
+            actor=row["actor"],
+            decision_ref=row["decision_ref"],
+            reason=row["reason"],
+            recorded_at=row["recorded_at"],
+        )
+
+    def create_mission_envelope(
+        self,
+        envelope: MissionEnvelope,
+        initial_transition: MissionEnvelopeTransition,
+    ) -> MissionEnvelope:
+        contract_json = self._serialize_envelope_contract(envelope)
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO mission_envelopes (
+                    id, mission_id, envelope_version, supersedes_envelope_id,
+                    goal_id, project_id, base_ref, objective, contract_json,
+                    status, envelope_hash, authorized_by, authorized_at,
+                    authorization_ref, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    envelope.id,
+                    envelope.mission_id,
+                    envelope.envelope_version,
+                    envelope.supersedes_envelope_id,
+                    envelope.goal_id,
+                    envelope.project_id,
+                    envelope.base_ref,
+                    envelope.objective,
+                    contract_json,
+                    envelope.status.value,
+                    envelope.envelope_hash,
+                    envelope.authorized_by,
+                    envelope.authorized_at,
+                    envelope.authorization_ref,
+                    envelope.created_at,
+                    envelope.updated_at,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    initial_transition.id,
+                    initial_transition.envelope_id,
+                    initial_transition.from_status.value
+                    if initial_transition.from_status is not None
+                    else None,
+                    initial_transition.to_status.value,
+                    initial_transition.actor,
+                    initial_transition.decision_ref,
+                    initial_transition.reason,
+                    initial_transition.recorded_at,
+                ),
+            )
+        return envelope
+
+    def get_mission_envelope(self, envelope_id: str) -> MissionEnvelope | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM mission_envelopes WHERE id = ?",
+                (envelope_id,),
+            ).fetchone()
+            return self._row_to_mission_envelope(row) if row else None
+
+    def get_mission_envelope_by_version(
+        self, mission_id: str, envelope_version: int
+    ) -> MissionEnvelope | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM mission_envelopes WHERE mission_id = ? AND envelope_version = ?",
+                (mission_id, envelope_version),
+            ).fetchone()
+            return self._row_to_mission_envelope(row) if row else None
+
+    def list_mission_envelopes(
+        self,
+        project_id: str,
+        *,
+        mission_id: str | None = None,
+    ) -> list[MissionEnvelope]:
+        with self.db.transaction() as conn:
+            if mission_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mission_envelopes
+                    WHERE project_id = ? AND mission_id = ?
+                    ORDER BY envelope_version ASC
+                    """,
+                    (project_id, mission_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mission_envelopes
+                    WHERE project_id = ?
+                    ORDER BY created_at ASC, envelope_version ASC
+                    """,
+                    (project_id,),
+                ).fetchall()
+            return [self._row_to_mission_envelope(row) for row in rows]
+
+    def list_mission_envelope_transitions(
+        self, envelope_id: str
+    ) -> list[MissionEnvelopeTransition]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM mission_envelope_transitions
+                WHERE envelope_id = ?
+                ORDER BY seq ASC
+                """,
+                (envelope_id,),
+            ).fetchall()
+            return [self._row_to_mission_envelope_transition(row) for row in rows]
+
+    def update_draft_mission_envelope(self, envelope: MissionEnvelope) -> MissionEnvelope:
+        contract_json = self._serialize_envelope_contract(envelope)
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE mission_envelopes
+                SET base_ref = ?, objective = ?, contract_json = ?,
+                    envelope_hash = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    envelope.base_ref,
+                    envelope.objective,
+                    contract_json,
+                    envelope.envelope_hash,
+                    envelope.updated_at,
+                    envelope.id,
+                    MissionEnvelopeStatus.DRAFT.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {envelope.id} não está em DRAFT ou foi alterado concorrentemente."
+                )
+        return envelope
+
+    def transition_mission_envelope(
+        self,
+        envelope_id: str,
+        *,
+        expected_from_status: MissionEnvelopeStatus,
+        new_status: MissionEnvelopeStatus,
+        transition: MissionEnvelopeTransition,
+        envelope_hash: str | None = None,
+        authorized_by: str | None = None,
+        authorized_at: str | None = None,
+        authorization_ref: str | None = None,
+        updated_at: str | None = None,
+    ) -> MissionEnvelope:
+        now = updated_at or utc_now_iso()
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE mission_envelopes
+                SET status = ?,
+                    envelope_hash = COALESCE(?, envelope_hash),
+                    authorized_by = COALESCE(?, authorized_by),
+                    authorized_at = COALESCE(?, authorized_at),
+                    authorization_ref = COALESCE(?, authorization_ref),
+                    updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    new_status.value,
+                    envelope_hash,
+                    authorized_by,
+                    authorized_at,
+                    authorization_ref,
+                    now,
+                    envelope_id,
+                    expected_from_status.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {envelope_id} não está mais em {expected_from_status.value}."
+                )
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    transition.id,
+                    transition.envelope_id,
+                    transition.from_status.value
+                    if transition.from_status is not None
+                    else None,
+                    transition.to_status.value,
+                    transition.actor,
+                    transition.decision_ref,
+                    transition.reason,
+                    transition.recorded_at,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM mission_envelopes WHERE id = ?",
+                (envelope_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_mission_envelope(row)
+
+    def replan_mission_envelope(
+        self,
+        *,
+        old_envelope_id: str,
+        expected_from_status: MissionEnvelopeStatus,
+        supersession_transition: MissionEnvelopeTransition,
+        new_envelope: MissionEnvelope,
+        new_initial_transition: MissionEnvelopeTransition,
+        updated_at: str | None = None,
+    ) -> MissionEnvelope:
+        now = updated_at or utc_now_iso()
+        contract_json = self._serialize_envelope_contract(new_envelope)
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE mission_envelopes
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    MissionEnvelopeStatus.SUPERSEDED.value,
+                    now,
+                    old_envelope_id,
+                    expected_from_status.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {old_envelope_id} não está mais em {expected_from_status.value}."
+                )
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    supersession_transition.id,
+                    supersession_transition.envelope_id,
+                    supersession_transition.from_status.value
+                    if supersession_transition.from_status is not None
+                    else None,
+                    supersession_transition.to_status.value,
+                    supersession_transition.actor,
+                    supersession_transition.decision_ref,
+                    supersession_transition.reason,
+                    supersession_transition.recorded_at,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO mission_envelopes (
+                    id, mission_id, envelope_version, supersedes_envelope_id,
+                    goal_id, project_id, base_ref, objective, contract_json,
+                    status, envelope_hash, authorized_by, authorized_at,
+                    authorization_ref, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_envelope.id,
+                    new_envelope.mission_id,
+                    new_envelope.envelope_version,
+                    new_envelope.supersedes_envelope_id,
+                    new_envelope.goal_id,
+                    new_envelope.project_id,
+                    new_envelope.base_ref,
+                    new_envelope.objective,
+                    contract_json,
+                    new_envelope.status.value,
+                    new_envelope.envelope_hash,
+                    new_envelope.authorized_by,
+                    new_envelope.authorized_at,
+                    new_envelope.authorization_ref,
+                    new_envelope.created_at,
+                    new_envelope.updated_at,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_initial_transition.id,
+                    new_initial_transition.envelope_id,
+                    new_initial_transition.from_status.value
+                    if new_initial_transition.from_status is not None
+                    else None,
+                    new_initial_transition.to_status.value,
+                    new_initial_transition.actor,
+                    new_initial_transition.decision_ref,
+                    new_initial_transition.reason,
+                    new_initial_transition.recorded_at,
+                ),
+            )
+        return new_envelope

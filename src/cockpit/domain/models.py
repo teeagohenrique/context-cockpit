@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime
 from typing import Any, Generic, Literal, TypeVar
 from uuid import uuid4
@@ -18,8 +19,10 @@ from cockpit.domain.enums import (
     EvidenceSourceType,
     IncludedLevel,
     LifecycleState,
+    MissionEnvelopeStatus,
     OutcomeResult,
     PackageStatus,
+    PlanningVerdict,
     PrecisionType,
     ReasonCode,
     ResourceAuthorizationState,
@@ -447,3 +450,174 @@ class SkillResourceRevocation(BaseModel):
         if not value.strip():
             raise ValueError("Justificativa (rationale) não pode ser vazia na revogação.")
         return value
+
+
+class CommandSpec(BaseModel):
+    """Especificação declarativa de comando autorizado (sem execução na Entrega 2A)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    executable: str = Field(min_length=1)
+    argv: list[str] = Field(default_factory=list)
+    cwd_rel: str = Field(default=".", min_length=1)
+    env_profile: str = Field(default="python_appcontainer_v1", min_length=1)
+    timeout_seconds: float = Field(default=10.0, gt=0)
+
+    @field_validator("executable", "env_profile")
+    @classmethod
+    def _reject_nul_and_blank(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Campo de CommandSpec não pode conter byte NUL (\\x00).")
+        if not value.strip():
+            raise ValueError("Campo de CommandSpec não pode ser vazio.")
+        return value
+
+    @field_validator("argv")
+    @classmethod
+    def _reject_nul_in_argv(cls, value: list[str]) -> list[str]:
+        for arg in value:
+            if "\x00" in arg:
+                raise ValueError("Argumento em CommandSpec.argv não pode conter byte NUL (\\x00).")
+        return value
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def _require_finite_timeout(cls, value: float) -> float:
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("timeout_seconds deve ser finito e positivo.")
+        return value
+
+
+class MissionEnvelope(BaseModel):
+    """Contrato formal, versionado e verificável de uma missão de engenharia (Contrato 2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: new_id("env"))
+    mission_id: str = Field(default_factory=lambda: new_id("msn"))
+    envelope_version: int = Field(default=1, ge=1)
+    supersedes_envelope_id: str | None = None
+    goal_id: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    base_ref: str = Field(min_length=1)
+    objective: str = Field(min_length=1)
+
+    package_id: str | None = None
+    context_hash: str = ""
+    decision_ids: list[str] = Field(default_factory=list)
+    check_rule_refs: list[str] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
+    planning_verdict: PlanningVerdict = PlanningVerdict.VALID
+    knowledge_refs: list[str] = Field(default_factory=list)
+
+    allowed_read_paths: list[str] = Field(default_factory=list)
+    allowed_write_paths: list[str] = Field(default_factory=list)
+    forbidden_paths: list[str] = Field(default_factory=list)
+    allowed_commands: list[CommandSpec] = Field(default_factory=list)
+    resource_budget: dict[str, Any] = Field(default_factory=dict)
+    retry_budget: int = Field(default=0, ge=0)
+
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    required_checks: list[str] = Field(default_factory=list)
+    expected_evidence: list[str] = Field(default_factory=list)
+    stop_conditions: list[str] = Field(default_factory=list)
+    execution_policy_id: str | None = None
+
+    replan_rationale: str | None = None
+    prior_verification_ref: str | None = None
+
+    status: MissionEnvelopeStatus = MissionEnvelopeStatus.DRAFT
+    authorized_by: str | None = None
+    authorized_at: str | None = None
+    authorization_ref: str | None = None
+    envelope_hash: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("resource_budget")
+    @classmethod
+    def _validate_resource_budget(cls, value: dict[str, Any]) -> dict[str, Any]:
+        for key, item in value.items():
+            if not isinstance(key, str) or not key.strip() or "\x00" in key:
+                raise ValueError("Chaves de resource_budget devem ser strings não vazias sem NUL.")
+            if isinstance(item, bool) or not isinstance(item, int | float):
+                raise ValueError(
+                    f"Valor de resource_budget[{key!r}] deve ser int ou float (não bool)."
+                )
+            if not math.isfinite(item) or item < 0:
+                raise ValueError(
+                    f"Valor de resource_budget[{key!r}] deve ser finito e >= 0."
+                )
+        return value
+
+    @model_validator(mode="after")
+    def _validate_authorization_fields(self) -> MissionEnvelope:
+        if self.status in {
+            MissionEnvelopeStatus.AUTHORIZED,
+            MissionEnvelopeStatus.DISPATCHED,
+            MissionEnvelopeStatus.COMPLETED,
+        }:
+            if not (self.authorized_by or "").strip():
+                raise ValueError("Envelope autorizado exige authorized_by não vazio.")
+            if not (self.authorization_ref or "").strip():
+                raise ValueError("Envelope autorizado exige authorization_ref rastreável.")
+        return self
+
+    def contract_payload(self) -> dict[str, Any]:
+        """Retorna apenas os campos contratuais imutáveis para hash canônico."""
+        return {
+            "id": self.id,
+            "mission_id": self.mission_id,
+            "envelope_version": self.envelope_version,
+            "supersedes_envelope_id": self.supersedes_envelope_id,
+            "goal_id": self.goal_id,
+            "project_id": self.project_id,
+            "base_ref": self.base_ref,
+            "objective": self.objective,
+            "package_id": self.package_id,
+            "context_hash": self.context_hash,
+            "decision_ids": list(self.decision_ids),
+            "check_rule_refs": list(self.check_rule_refs),
+            "assumptions": list(self.assumptions),
+            "planning_verdict": self.planning_verdict.value,
+            "knowledge_refs": list(self.knowledge_refs),
+            "allowed_read_paths": list(self.allowed_read_paths),
+            "allowed_write_paths": list(self.allowed_write_paths),
+            "forbidden_paths": list(self.forbidden_paths),
+            "allowed_commands": [cmd.model_dump() for cmd in self.allowed_commands],
+            "resource_budget": self.resource_budget,
+            "retry_budget": self.retry_budget,
+            "acceptance_criteria": list(self.acceptance_criteria),
+            "required_checks": list(self.required_checks),
+            "expected_evidence": list(self.expected_evidence),
+            "stop_conditions": list(self.stop_conditions),
+            "execution_policy_id": self.execution_policy_id,
+            "replan_rationale": self.replan_rationale,
+            "prior_verification_ref": self.prior_verification_ref,
+        }
+
+    def compute_envelope_hash(self) -> str:
+        """Calcula SHA-256 canônico (sort_keys=True) sobre os campos contratuais."""
+        return compute_content_hash(self.contract_payload())
+
+    def verify_integrity(self) -> bool:
+        """Verifica se ``envelope_hash`` confere com o conteúdo contratual atual."""
+        if not self.envelope_hash:
+            return False
+        return self.envelope_hash == self.compute_envelope_hash()
+
+
+class MissionEnvelopeTransition(BaseModel):
+    """Registro append-only de transição de estado de um MissionEnvelope."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int | None = None
+    id: str = Field(default_factory=lambda: new_id("met"))
+    envelope_id: str = Field(min_length=1)
+    from_status: MissionEnvelopeStatus | None = None
+    to_status: MissionEnvelopeStatus
+    actor: str = Field(min_length=1)
+    decision_ref: str | None = None
+    reason: str = Field(min_length=1)
+    recorded_at: str = Field(default_factory=utc_now_iso)

@@ -169,3 +169,19 @@ class ResourceAuthorizationState(StrEnum):
     AUTHORIZED = "authorized"
     DENIED = "denied"
     REVOKED = "revoked"
+
+
+class MissionEnvelopeStatus(StrEnum):
+    DRAFT = "draft"
+    VALIDATED = "validated"
+    AUTHORIZED = "authorized"
+    DISPATCHED = "dispatched"
+    COMPLETED = "completed"
+    INTERRUPTED = "interrupted"
+    SUPERSEDED = "superseded"
+    REJECTED = "rejected"
+
+
+class PlanningVerdict(StrEnum):
+    VALID = "valid"
+    ADJUSTED = "adjusted"
