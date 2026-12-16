@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from cockpit import __version__
 from cockpit.api.l2_routes import create_l2_router
+from cockpit.api.l3_routes import create_l3_router
 from cockpit.config import resolve_db_path
 from cockpit.domain.enums import (
     CandidateStatus,
@@ -1294,6 +1295,16 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
         }
 
     app.include_router(create_l2_router(repo))
+    app.include_router(
+        create_l3_router(
+            repo,
+            harness_semaphore=harness_semaphore,
+            harness_executor=harness_executor,
+            is_shutting_down=lambda: harness_shutting_down,
+            harness_acquire_timeout_seconds=harness_acquire_timeout_seconds,
+            harness_acquire_poll_seconds=harness_acquire_poll_seconds,
+        )
+    )
 
     if FRONTEND_DIST_DIR.exists():
         app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend")
