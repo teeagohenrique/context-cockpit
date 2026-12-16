@@ -185,6 +185,16 @@ class MissionEnvelopeStatus(StrEnum):
 class PlanningVerdict(StrEnum):
     VALID = "valid"
     ADJUSTED = "adjusted"
+    CLARIFICATION_REQUIRED = "clarification_required"
+    BLOCKED = "blocked"
+
+
+class GoalPlanStatus(StrEnum):
+    PLANNED = "planned"
+    WAITING_HUMAN = "waiting_human"
+    BLOCKED = "blocked"
+    COMPLETED = "completed"
+    EXHAUSTED = "exhausted"
 
 
 class EngineeringMemoryType(StrEnum):

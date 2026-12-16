@@ -14,6 +14,7 @@ from cockpit.domain.enums import (
     EngineeringMemoryType,
     EvidenceRelationType,
     EvidenceSourceType,
+    GoalPlanStatus,
     IncludedLevel,
     LifecycleState,
     MemoryReviewState,
@@ -21,6 +22,7 @@ from cockpit.domain.enums import (
     MissionEnvelopeStatus,
     OutcomeResult,
     PackageStatus,
+    PlanningVerdict,
     PrecisionType,
     ReasonCode,
     ResourceAuthorizationState,
@@ -38,6 +40,9 @@ from cockpit.domain.models import (
     EngineeringMemoryEntry,
     EngineeringMemoryEvent,
     Evidence,
+    GoalBudget,
+    GoalPlan,
+    GoalPlanStep,
     MissionEnvelope,
     MissionEnvelopeTransition,
     Outcome,
@@ -60,6 +65,10 @@ class ConcurrentModificationError(RuntimeError):
 
 class MissingEvidenceReferenceError(ValueError):
     """Sinaliza que uma ou mais evidências exigidas não existem no projeto alvo."""
+
+
+class GoalBudgetExhaustedError(RuntimeError):
+    """Sinaliza que o orçamento global de retentativas/missões do GoalPlan foi esgotado."""
 
 
 class CockpitRepository:
@@ -2303,3 +2312,284 @@ class CockpitRepository:
             )
             self._insert_memory_event(conn, new_initial_event)
         return new_entry
+
+    # --- GoalPlans (Entrega 2C) ---
+
+    def _insert_mission_envelope_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        envelope: MissionEnvelope,
+        initial_transition: MissionEnvelopeTransition,
+    ) -> None:
+        contract_json = self._serialize_envelope_contract(envelope)
+        conn.execute(
+            """
+            INSERT INTO mission_envelopes (
+                id, mission_id, envelope_version, supersedes_envelope_id,
+                goal_id, project_id, base_ref, objective, contract_json,
+                status, envelope_hash, authorized_by, authorized_at,
+                authorization_ref, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                envelope.id,
+                envelope.mission_id,
+                envelope.envelope_version,
+                envelope.supersedes_envelope_id,
+                envelope.goal_id,
+                envelope.project_id,
+                envelope.base_ref,
+                envelope.objective,
+                contract_json,
+                envelope.status.value,
+                envelope.envelope_hash,
+                envelope.authorized_by,
+                envelope.authorized_at,
+                envelope.authorization_ref,
+                envelope.created_at,
+                envelope.updated_at,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO mission_envelope_transitions (
+                id, envelope_id, from_status, to_status, actor,
+                decision_ref, reason, recorded_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                initial_transition.id,
+                initial_transition.envelope_id,
+                initial_transition.from_status.value
+                if initial_transition.from_status is not None
+                else None,
+                initial_transition.to_status.value,
+                initial_transition.actor,
+                initial_transition.decision_ref,
+                initial_transition.reason,
+                initial_transition.recorded_at,
+            ),
+        )
+
+    def _hydrate_goal_plan(self, conn: sqlite3.Connection, row: sqlite3.Row) -> GoalPlan:
+        step_rows = conn.execute(
+            """
+            SELECT * FROM goal_plan_steps
+            WHERE plan_id = ?
+            ORDER BY step_order ASC
+            """,
+            (row["id"],),
+        ).fetchall()
+        steps = [
+            GoalPlanStep(
+                id=sr["id"],
+                plan_id=sr["plan_id"],
+                step_order=sr["step_order"],
+                step_key=sr["step_key"],
+                mission_id=sr["mission_id"],
+                envelope_id=sr["envelope_id"],
+                depends_on_mission_ids=json.loads(sr["depends_on_json"]),
+                status=sr["status"],
+            )
+            for sr in step_rows
+        ]
+        return GoalPlan(
+            id=row["id"],
+            project_id=row["project_id"],
+            goal_id=row["goal_id"],
+            objective=row["objective"],
+            package_id=row["package_id"],
+            planning_verdict=PlanningVerdict(row["planning_verdict"]),
+            verdict_reason=row["verdict_reason"],
+            budget=GoalBudget(
+                max_missions_per_goal=row["max_missions_per_goal"],
+                max_total_retries_per_goal=row["max_total_retries_per_goal"],
+                missions_created_count=row["missions_created_count"],
+                retries_used_count=row["retries_used_count"],
+            ),
+            status=GoalPlanStatus(row["status"]),
+            steps=steps,
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def create_goal_plan_atomic(
+        self,
+        plan: GoalPlan,
+        envelopes_with_transitions: list[tuple[MissionEnvelope, MissionEnvelopeTransition]],
+    ) -> GoalPlan:
+        with self.db.immediate_transaction() as conn:
+            if plan.budget.missions_created_count > 0:
+                used_row = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(missions_created_count), 0) AS used
+                    FROM goal_plans
+                    WHERE project_id = ? AND goal_id = ?
+                    """,
+                    (plan.project_id, plan.goal_id),
+                ).fetchone()
+                used_missions = int(used_row["used"]) if used_row is not None else 0
+                if used_missions + plan.budget.missions_created_count > plan.budget.max_missions_per_goal:
+                    raise GoalBudgetExhaustedError(
+                        f"Orçamento compartilhado de missões excedido para goal {plan.goal_id!r}: "
+                        f"usadas={used_missions}, novas={plan.budget.missions_created_count}, "
+                        f"limite={plan.budget.max_missions_per_goal}."
+                    )
+
+            conn.execute(
+                """
+                INSERT INTO goal_plans (
+                    id, project_id, goal_id, objective, package_id,
+                    planning_verdict, verdict_reason, max_missions_per_goal,
+                    max_total_retries_per_goal, missions_created_count,
+                    retries_used_count, status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    plan.id,
+                    plan.project_id,
+                    plan.goal_id,
+                    plan.objective,
+                    plan.package_id,
+                    plan.planning_verdict.value,
+                    plan.verdict_reason,
+                    plan.budget.max_missions_per_goal,
+                    plan.budget.max_total_retries_per_goal,
+                    plan.budget.missions_created_count,
+                    plan.budget.retries_used_count,
+                    plan.status.value,
+                    plan.created_at,
+                    plan.updated_at,
+                ),
+            )
+            for env, trans in envelopes_with_transitions:
+                self._insert_mission_envelope_in_tx(conn, env, trans)
+            for step in plan.steps:
+                conn.execute(
+                    """
+                    INSERT INTO goal_plan_steps (
+                        id, plan_id, step_order, step_key, mission_id,
+                        envelope_id, depends_on_json, status
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        step.id,
+                        plan.id,
+                        step.step_order,
+                        step.step_key,
+                        step.mission_id,
+                        step.envelope_id,
+                        json.dumps(step.depends_on_mission_ids, ensure_ascii=False),
+                        step.status,
+                    ),
+                )
+        return plan
+
+    def get_goal_plan(self, plan_id: str) -> GoalPlan | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM goal_plans WHERE id = ?",
+                (plan_id,),
+            ).fetchone()
+            return self._hydrate_goal_plan(conn, row) if row else None
+
+    def list_goal_plans(self, project_id: str) -> list[GoalPlan]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM goal_plans WHERE project_id = ? ORDER BY created_at ASC",
+                (project_id,),
+            ).fetchall()
+            return [self._hydrate_goal_plan(conn, row) for row in rows]
+
+    def replan_goal_plan_step_atomic(
+        self,
+        *,
+        plan_id: str,
+        step_id: str,
+        old_envelope_id: str,
+        expected_from_status: MissionEnvelopeStatus,
+        supersession_transition: MissionEnvelopeTransition,
+        new_envelope: MissionEnvelope,
+        new_initial_transition: MissionEnvelopeTransition,
+        updated_at: str | None = None,
+    ) -> tuple[GoalPlan, MissionEnvelope]:
+        now = updated_at or utc_now_iso()
+        with self.db.immediate_transaction() as conn:
+            cur_budget = conn.execute(
+                """
+                UPDATE goal_plans
+                SET retries_used_count = retries_used_count + 1,
+                    updated_at = ?
+                WHERE id = ? AND retries_used_count < max_total_retries_per_goal
+                """,
+                (now, plan_id),
+            )
+            if cur_budget.rowcount == 0:
+                raise GoalBudgetExhaustedError(
+                    f"GoalBudget esgotado ou GoalPlan {plan_id} inexistente para replanejamento."
+                )
+
+            cur_env = conn.execute(
+                """
+                UPDATE mission_envelopes
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    MissionEnvelopeStatus.SUPERSEDED.value,
+                    now,
+                    old_envelope_id,
+                    expected_from_status.value,
+                ),
+            )
+            if cur_env.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {old_envelope_id} não está mais em {expected_from_status.value}."
+                )
+
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    supersession_transition.id,
+                    supersession_transition.envelope_id,
+                    supersession_transition.from_status.value
+                    if supersession_transition.from_status is not None
+                    else None,
+                    supersession_transition.to_status.value,
+                    supersession_transition.actor,
+                    supersession_transition.decision_ref,
+                    supersession_transition.reason,
+                    supersession_transition.recorded_at,
+                ),
+            )
+            self._insert_mission_envelope_in_tx(conn, new_envelope, new_initial_transition)
+
+            cur_step = conn.execute(
+                """
+                UPDATE goal_plan_steps
+                SET envelope_id = ?, status = ?
+                WHERE id = ? AND plan_id = ?
+                """,
+                (new_envelope.id, new_envelope.status.value, step_id, plan_id),
+            )
+            if cur_step.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"GoalPlanStep {step_id} não encontrado no plano {plan_id}."
+                )
+
+            plan_row = conn.execute(
+                "SELECT * FROM goal_plans WHERE id = ?",
+                (plan_id,),
+            ).fetchone()
+            assert plan_row is not None
+            return self._hydrate_goal_plan(conn, plan_row), new_envelope

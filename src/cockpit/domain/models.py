@@ -18,6 +18,7 @@ from cockpit.domain.enums import (
     EngineeringMemoryType,
     EvidenceRelationType,
     EvidenceSourceType,
+    GoalPlanStatus,
     IncludedLevel,
     LifecycleState,
     MemoryReviewState,
@@ -747,3 +748,67 @@ class EngineeringMemoryEvent(BaseModel):
     actor: str = Field(min_length=1)
     rationale: str = Field(min_length=1)
     recorded_at: str = Field(default_factory=utc_now_iso)
+
+
+class GoalBudget(BaseModel):
+    """Orçamento global não-reiniciável de um GoalPlan (Contrato 2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_missions_per_goal: int = Field(ge=1)
+    max_total_retries_per_goal: int = Field(default=0, ge=0)
+    missions_created_count: int = Field(default=0, ge=0)
+    retries_used_count: int = Field(default=0, ge=0)
+
+
+class PlannedStepSpec(BaseModel):
+    """Especificação declarativa de entrada para uma etapa planejada."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    step_key: str = Field(min_length=1)
+    objective: str = Field(min_length=1)
+    allowed_read_paths: list[str] = Field(default_factory=list)
+    allowed_write_paths: list[str] = Field(default_factory=list)
+    forbidden_paths: list[str] = Field(default_factory=list)
+    allowed_commands: list[CommandSpec] = Field(default_factory=list)
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    required_checks: list[str] = Field(default_factory=list)
+    expected_evidence: list[str] = Field(default_factory=list)
+    stop_conditions: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(default_factory=list)
+    retry_budget: int = Field(default=0, ge=0)
+
+
+class GoalPlanStep(BaseModel):
+    """Etapa persistida de um GoalPlan vinculada a um MissionEnvelope."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: new_id("gps"))
+    plan_id: str = ""
+    step_order: int = Field(ge=0)
+    step_key: str = Field(min_length=1)
+    mission_id: str = Field(min_length=1)
+    envelope_id: str = Field(min_length=1)
+    depends_on_mission_ids: list[str] = Field(default_factory=list)
+    status: str = "draft"
+
+
+class GoalPlan(BaseModel):
+    """Plano controlado de missões encadeadas com GoalBudget persistente."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: new_id("pln"))
+    project_id: str = Field(min_length=1)
+    goal_id: str = Field(min_length=1)
+    objective: str = Field(min_length=1)
+    package_id: str | None = None
+    planning_verdict: PlanningVerdict
+    verdict_reason: str = ""
+    budget: GoalBudget
+    status: GoalPlanStatus = GoalPlanStatus.PLANNED
+    steps: list[GoalPlanStep] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)

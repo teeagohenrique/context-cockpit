@@ -235,7 +235,7 @@ def test_legacy_v7_db_migration_008_backfills_excerpt_hash_and_unblocks(tmp_path
     # Reabre Database -> roda Migration 008 (v7 -> v8) fazendo backfill de selector e excerpt_hash
     db_v8 = Database(db_file)
     with db_v8.transaction() as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 12
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 13
         ev_row = conn.execute(
             "SELECT selector, excerpt_hash FROM evidence WHERE id = ?", (ev_id,)
         ).fetchone()
