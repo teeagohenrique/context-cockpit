@@ -41,6 +41,7 @@ import { OnboardingGuide } from "./components/OnboardingGuide";
 import { CommandPalette, type CommandPaletteItem } from "./components/CommandPalette";
 import { AreaPlaceholderView } from "./components/AreaPlaceholderView";
 import { EngineeringMemoryView } from "./components/EngineeringMemoryView";
+import { PlanningView } from "./components/PlanningView";
 
 type TabId =
   | "overview"
@@ -713,19 +714,7 @@ export default function App() {
 
       {tab === "memory" && <EngineeringMemoryView projectId={project?.id ?? null} />}
 
-      {tab === "planning" && (
-        <AreaPlaceholderView
-          title={t.nav.planning}
-          subtitle={
-            locale === "en"
-              ? "Goals, GoalPlan DAG, Premise Check and DRAFT MissionEnvelopes."
-              : "Objetivos, planos de missão (DAG), Premise Check e MissionEnvelopes em DRAFT."
-          }
-          backendStatus="API 2C"
-          actionLabel={t.nav.governance}
-          onAction={() => setTab("governance")}
-        />
-      )}
+      {tab === "planning" && <PlanningView projectId={project?.id ?? null} />}
 
       {tab === "governance" && (
         <DecisionRoomView

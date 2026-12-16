@@ -1,11 +1,15 @@
 import type {
   CandidateBatchResponse,
   CompiledRouteResult,
+  CreatePlanPayload,
   DiscoveredCandidateRecord,
   EngineeringMemory,
+  GoalPlan,
   MemoryEvent,
   MemoryQueryParams,
   MemoryTransitionPayload,
+  MissionEnvelope,
+  MissionEnvelopeTransition,
   OutcomeRecord,
   PackageDiff,
   PackageRecord,
@@ -13,6 +17,7 @@ import type {
   ProjectMetrics,
   ProjectSkillRecord,
   RecordMemoryPayload,
+  ReplanStepPayload,
   ResourceSelectionInput,
   ReviewMemoryPayload,
   SkillResourceAuthorizeRequest,
@@ -336,4 +341,29 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  listPlans: (projectId: string) => request<GoalPlan[]>(`/projects/${projectId}/plans`),
+  createPlan: (projectId: string, body: CreatePlanPayload) =>
+    request<GoalPlan>(`/projects/${projectId}/plans`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listEnvelopes: (projectId: string, missionId?: string) => {
+    const qs = missionId ? `?mission_id=${encodeURIComponent(missionId)}` : "";
+    return request<MissionEnvelope[]>(`/projects/${projectId}/envelopes${qs}`);
+  },
+  listEnvelopeTransitions: (envelopeId: string) =>
+    request<MissionEnvelopeTransition[]>(`/envelopes/${envelopeId}/transitions`),
+  validateEnvelope: (envelopeId: string, actor = "validator") =>
+    request<MissionEnvelope>(`/envelopes/${envelopeId}/validate`, {
+      method: "POST",
+      body: JSON.stringify({ actor }),
+    }),
+  replanStep: (planId: string, stepId: string, body: ReplanStepPayload) =>
+    request<{ plan: GoalPlan; envelope: MissionEnvelope }>(
+      `/plans/${planId}/steps/${stepId}/replan`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
 };

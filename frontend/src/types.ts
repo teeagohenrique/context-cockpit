@@ -417,3 +417,125 @@ export interface SupersedeMemoryPayload {
   evidence_ids?: string[] | null;
   transient_env_failure?: boolean | null;
 }
+
+export type PlanningVerdict = "valid" | "adjusted" | "clarification_required" | "blocked";
+export type GoalPlanStatus = "planned" | "waiting_human" | "blocked" | "completed" | "exhausted";
+export type MissionEnvelopeStatus =
+  | "draft"
+  | "validated"
+  | "authorized"
+  | "dispatched"
+  | "completed"
+  | "interrupted"
+  | "superseded"
+  | "rejected";
+
+export interface GoalBudget {
+  max_missions_per_goal: number;
+  max_total_retries_per_goal: number;
+  missions_created_count: number;
+  retries_used_count: number;
+}
+
+export interface GoalPlanStep {
+  id: string;
+  plan_id: string;
+  step_order: number;
+  step_key: string;
+  mission_id: string;
+  envelope_id: string;
+  depends_on_mission_ids: string[];
+  status: string;
+}
+
+export interface GoalPlan {
+  id: string;
+  project_id: string;
+  goal_id: string;
+  objective: string;
+  package_id: string | null;
+  planning_verdict: PlanningVerdict;
+  verdict_reason: string;
+  budget: GoalBudget;
+  status: GoalPlanStatus;
+  steps: GoalPlanStep[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MissionEnvelope {
+  id: string;
+  mission_id: string;
+  envelope_version: number;
+  supersedes_envelope_id: string | null;
+  goal_id: string;
+  project_id: string;
+  base_ref: string;
+  objective: string;
+  package_id: string | null;
+  context_hash: string;
+  decision_ids: string[];
+  check_rule_refs: string[];
+  assumptions: string[];
+  planning_verdict: PlanningVerdict;
+  knowledge_refs: string[];
+  allowed_read_paths: string[];
+  allowed_write_paths: string[];
+  forbidden_paths: string[];
+  resource_budget: Record<string, number>;
+  retry_budget: number;
+  acceptance_criteria: string[];
+  required_checks: string[];
+  expected_evidence: string[];
+  stop_conditions: string[];
+  replan_rationale: string | null;
+  status: MissionEnvelopeStatus;
+  authorized_by: string | null;
+  authorized_at: string | null;
+  authorization_ref: string | null;
+  envelope_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MissionEnvelopeTransition {
+  seq: number | null;
+  id: string;
+  envelope_id: string;
+  from_status: MissionEnvelopeStatus | null;
+  to_status: MissionEnvelopeStatus;
+  actor: string;
+  decision_ref: string | null;
+  reason: string;
+  recorded_at: string;
+}
+
+export interface PlannedStepSpecPayload {
+  step_key: string;
+  objective: string;
+  allowed_write_paths: string[];
+  forbidden_paths?: string[];
+  acceptance_criteria: string[];
+  depends_on?: string[];
+}
+
+export interface CreatePlanPayload {
+  goal_id: string;
+  objective: string;
+  base_ref: string;
+  steps: PlannedStepSpecPayload[];
+  max_missions_per_goal: number;
+  max_total_retries_per_goal: number;
+  actor?: string;
+  package_id?: string | null;
+  decision_ids?: string[];
+  requires_clarification?: boolean;
+}
+
+export interface ReplanStepPayload {
+  actor: string;
+  replan_rationale: string;
+  objective?: string | null;
+  allowed_write_paths?: string[] | null;
+  acceptance_criteria?: string[] | null;
+}
