@@ -15,10 +15,13 @@ from cockpit.domain.enums import (
     ContextItemType,
     ContextRelationType,
     ContextSufficiency,
+    EngineeringMemoryType,
     EvidenceRelationType,
     EvidenceSourceType,
     IncludedLevel,
     LifecycleState,
+    MemoryReviewState,
+    MemoryValidityStatus,
     MissionEnvelopeStatus,
     OutcomeResult,
     PackageStatus,
@@ -620,4 +623,127 @@ class MissionEnvelopeTransition(BaseModel):
     actor: str = Field(min_length=1)
     decision_ref: str | None = None
     reason: str = Field(min_length=1)
+    recorded_at: str = Field(default_factory=utc_now_iso)
+
+
+class EngineeringMemoryEntry(BaseModel):
+    """Registro governado e versionado de Memória de Engenharia (Entrega 2B)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: new_id("mem"))
+    project_id: str = Field(min_length=1)
+    memory_type: EngineeringMemoryType
+    title: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    origin_kind: str = Field(min_length=1)
+    origin_ref: str = Field(min_length=1)
+    author: str = Field(min_length=1)
+    mission_id: str | None = None
+    envelope_id: str | None = None
+
+    context_text: str = ""
+    cause_text: str = ""
+    fix_text: str = ""
+    applicability_scope: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+
+    evidence_ids: list[str] = Field(default_factory=list)
+    transient_env_failure: bool = False
+
+    validity_status: MemoryValidityStatus = MemoryValidityStatus.CANDIDATE
+    review_state: MemoryReviewState = MemoryReviewState.UNREVIEWED
+    reviewed_by: str | None = None
+    reviewed_at: str | None = None
+    review_rationale: str | None = None
+
+    supersedes_memory_id: str | None = None
+    version: int = Field(default=1, ge=1)
+    content_hash: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("title", "summary", "origin_kind", "origin_ref", "author")
+    @classmethod
+    def _reject_blank_or_nul(cls, value: str) -> str:
+        if "\x00" in value or not value.strip():
+            raise ValueError("Campo obrigatório não pode ser vazio nem conter NUL.")
+        return value
+
+    @field_validator("tags")
+    @classmethod
+    def _validate_tags(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            if "\x00" in raw or not raw.strip():
+                raise ValueError("Tags não podem ser vazias nem conter byte NUL (\\x00).")
+            norm = raw.strip()
+            key = norm.lower()
+            if key not in seen:
+                seen.add(key)
+                cleaned.append(norm)
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_governance_invariants(self) -> EngineeringMemoryEntry:
+        if self.validity_status == MemoryValidityStatus.ACTIVE:
+            if self.transient_env_failure:
+                raise ValueError("Falha transitória de ambiente não pode ser promovida a ACTIVE.")
+            if self.review_state != MemoryReviewState.APPROVED:
+                raise ValueError("Memória ACTIVE exige review_state == APPROVED.")
+            if not (self.reviewed_by or "").strip() or not (self.review_rationale or "").strip():
+                raise ValueError("Memória ACTIVE exige reviewed_by e review_rationale.")
+        return self
+
+    def content_payload(self) -> dict[str, Any]:
+        """Retorna apenas os campos canônicos de conteúdo e proveniência para hash."""
+        return {
+            "id": self.id,
+            "project_id": self.project_id,
+            "memory_type": self.memory_type.value,
+            "title": self.title,
+            "summary": self.summary,
+            "origin_kind": self.origin_kind,
+            "origin_ref": self.origin_ref,
+            "author": self.author,
+            "mission_id": self.mission_id,
+            "envelope_id": self.envelope_id,
+            "context_text": self.context_text,
+            "cause_text": self.cause_text,
+            "fix_text": self.fix_text,
+            "applicability_scope": list(self.applicability_scope),
+            "tags": list(self.tags),
+            "evidence_ids": list(self.evidence_ids),
+            "transient_env_failure": self.transient_env_failure,
+            "supersedes_memory_id": self.supersedes_memory_id,
+            "version": self.version,
+        }
+
+    def compute_memory_hash(self) -> str:
+        """Calcula SHA-256 canônico (sort_keys=True) sobre conteúdo e proveniência."""
+        return compute_content_hash(self.content_payload())
+
+    def verify_integrity(self) -> bool:
+        """Verifica se ``content_hash`` confere com o conteúdo e proveniência atuais."""
+        if not self.content_hash:
+            return False
+        return self.content_hash == self.compute_memory_hash()
+
+
+class EngineeringMemoryEvent(BaseModel):
+    """Registro append-only de eventos de ciclo de vida da Memória de Engenharia."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int | None = None
+    id: str = Field(default_factory=lambda: new_id("eme"))
+    memory_id: str = Field(min_length=1)
+    event_type: str = Field(min_length=1)
+    from_validity: MemoryValidityStatus | None = None
+    to_validity: MemoryValidityStatus
+    from_review: MemoryReviewState | None = None
+    to_review: MemoryReviewState
+    actor: str = Field(min_length=1)
+    rationale: str = Field(min_length=1)
     recorded_at: str = Field(default_factory=utc_now_iso)

@@ -185,3 +185,27 @@ class MissionEnvelopeStatus(StrEnum):
 class PlanningVerdict(StrEnum):
     VALID = "valid"
     ADJUSTED = "adjusted"
+
+
+class EngineeringMemoryType(StrEnum):
+    VERIFIED_FACT = "verified_fact"
+    HYPOTHESIS = "hypothesis"
+    RECOMMENDATION = "recommendation"
+    LESSON_LEARNED = "lesson_learned"
+    EXECUTION_FAILURE = "execution_failure"
+    REGRESSION = "regression"
+    FIX_PATTERN = "fix_pattern"
+
+
+class MemoryValidityStatus(StrEnum):
+    CANDIDATE = "candidate"
+    ACTIVE = "active"
+    STALE = "stale"
+    SUPERSEDED = "superseded"
+    RETIRED = "retired"
+
+
+class MemoryReviewState(StrEnum):
+    UNREVIEWED = "unreviewed"
+    APPROVED = "approved"
+    REJECTED = "rejected"
