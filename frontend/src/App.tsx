@@ -39,9 +39,9 @@ import { PackageExportView } from "./components/PackageExportView";
 import { OutcomesView } from "./components/OutcomesView";
 import { OnboardingGuide } from "./components/OnboardingGuide";
 import { CommandPalette, type CommandPaletteItem } from "./components/CommandPalette";
-import { AreaPlaceholderView } from "./components/AreaPlaceholderView";
 import { EngineeringMemoryView } from "./components/EngineeringMemoryView";
 import { PlanningView } from "./components/PlanningView";
+import { ExecutionView } from "./components/ExecutionView";
 
 type TabId =
   | "overview"
@@ -740,19 +740,7 @@ export default function App() {
         />
       )}
 
-      {tab === "execution" && (
-        <AreaPlaceholderView
-          title={t.nav.execution}
-          subtitle={
-            locale === "en"
-              ? "Isolated Git workspaces, AppContainer Harness status and verified diffs."
-              : "Workspaces Git isolados, status do Harness AppContainer e diffs verificados."
-          }
-          backendStatus="3A · 3B"
-          actionLabel={t.nav.evolution}
-          onAction={() => setTab("evolution")}
-        />
-      )}
+      {tab === "execution" && <ExecutionView projectId={project?.id ?? null} />}
 
       {tab === "evolution" && (
         <div className="flex flex-col">

@@ -539,3 +539,55 @@ export interface ReplanStepPayload {
   allowed_write_paths?: string[] | null;
   acceptance_criteria?: string[] | null;
 }
+
+export interface ExecutionViolation {
+  rel_path: string;
+  reason: string;
+}
+
+export interface ExecutionCheckResult {
+  executable: string;
+  argv: string[];
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  passed: boolean;
+  result_state_hash?: string;
+}
+
+export interface MissionExecutionRecord {
+  id: string;
+  project_id: string;
+  mission_id: string;
+  envelope_id: string;
+  base_commit_sha: string;
+  result_state_hash: string;
+  termination_state: string;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  output_truncated: boolean;
+  timed_out: boolean;
+  scope_allowed: boolean;
+  patch_discarded: boolean;
+  diff_text: string;
+  violations: ExecutionViolation[];
+  check_results: ExecutionCheckResult[];
+  evidence_ids: string[];
+  final_status: MissionEnvelopeStatus;
+  error_message: string;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface AuthorizeEnvelopePayload {
+  authorized_by: string;
+  authorization_ref: string;
+  rationale: string;
+}
+
+export interface ExecuteEnvelopePayload {
+  repo_root: string;
+  python_args: string[];
+  actor?: string;
+}

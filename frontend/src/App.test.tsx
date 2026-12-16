@@ -131,6 +131,9 @@ const h = vi.hoisted(() => {
     listPlans: vi.fn(async (_projectId: string) => []),
     listEnvelopes: vi.fn(async (_projectId: string) => []),
     listEnvelopeTransitions: vi.fn(async (_envelopeId: string) => []),
+    listProjectExecutions: vi.fn(async (_projectId: string) => []),
+    getExecution: vi.fn(async (_execId: string) => null),
+    reconcileExecutions: vi.fn(async (_projectId: string) => []),
     diffPackages: vi.fn(async (_a: string, _b: string) => ({ data: null })),
     approveStage: vi.fn(async () => ({
       status: "ok",
@@ -327,6 +330,11 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: /Planejamento/i }));
     expect(
       await screen.findByRole("heading", { name: /Planejamento Controlado/i })
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Execução/i }));
+    expect(
+      await screen.findByRole("heading", { name: /Execução Governada e Evidências/i })
     ).toBeInTheDocument();
   });
 });

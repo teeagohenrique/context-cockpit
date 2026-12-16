@@ -1,15 +1,18 @@
 import type {
+  AuthorizeEnvelopePayload,
   CandidateBatchResponse,
   CompiledRouteResult,
   CreatePlanPayload,
   DiscoveredCandidateRecord,
   EngineeringMemory,
+  ExecuteEnvelopePayload,
   GoalPlan,
   MemoryEvent,
   MemoryQueryParams,
   MemoryTransitionPayload,
   MissionEnvelope,
   MissionEnvelopeTransition,
+  MissionExecutionRecord,
   OutcomeRecord,
   PackageDiff,
   PackageRecord,
@@ -366,4 +369,30 @@ export const api = {
         body: JSON.stringify(body),
       }
     ),
+  authorizeEnvelope: (envelopeId: string, body: AuthorizeEnvelopePayload) =>
+    request<MissionEnvelope>(`/envelopes/${envelopeId}/authorize`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  executeEnvelope: (envelopeId: string, body: ExecuteEnvelopePayload) =>
+    request<MissionExecutionRecord>(`/envelopes/${envelopeId}/execute`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listProjectExecutions: (
+    projectId: string,
+    params?: { mission_id?: string; envelope_id?: string }
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.mission_id) qs.set("mission_id", params.mission_id);
+    if (params?.envelope_id) qs.set("envelope_id", params.envelope_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<MissionExecutionRecord[]>(`/projects/${projectId}/executions${suffix}`);
+  },
+  getExecution: (executionId: string) =>
+    request<MissionExecutionRecord>(`/executions/${executionId}`),
+  reconcileExecutions: (projectId: string) =>
+    request<MissionExecutionRecord[]>(`/projects/${projectId}/executions/reconcile`, {
+      method: "POST",
+    }),
 };
