@@ -69,9 +69,9 @@ def test_execute_python_success_and_production_defaults(
         return _fake_result()
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", fake_runner)
-    client = TestClient(create_app(tmp_path / "cockpit.db"))
-
-    resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
+    monkeypatch.setattr(app_module.os, "name", "nt")
+    with TestClient(create_app(tmp_path / "cockpit.db")) as client:
+        resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
     assert resp.status_code == 200
     data = resp.json()
     assert data["succeeded"] is True
@@ -93,14 +93,14 @@ def test_execute_python_preserves_termination_unconfirmed(
 ) -> None:
     monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "TRUE")
     monkeypatch.setenv("COCKPIT_PYTHON_EXE", r"C:\ProgramData\CockpitRuntime\python314\python.exe")
+    monkeypatch.setattr(app_module.os, "name", "nt")
     monkeypatch.setattr(
         app_module,
         "run_python_in_appcontainer",
         lambda _cfg, _args: _fake_result(termination_state=TerminationState.TERMINATION_UNCONFIRMED),
     )
-    client = TestClient(create_app(tmp_path / "cockpit.db"))
-
-    resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
+    with TestClient(create_app(tmp_path / "cockpit.db")) as client:
+        resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
     assert resp.status_code == 200
     data = resp.json()
     assert data["succeeded"] is False
@@ -176,9 +176,9 @@ def test_execute_python_sanitizes_503_errors(
         raise exc
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", failing_runner)
-    client = TestClient(create_app(tmp_path / "cockpit.db"))
-
-    resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
+    monkeypatch.setattr(app_module.os, "name", "nt")
+    with TestClient(create_app(tmp_path / "cockpit.db")) as client:
+        resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
     assert resp.status_code == 503
     assert "SecretHostPath" not in resp.text
     assert "Traceback" not in resp.text
@@ -196,6 +196,7 @@ async def test_execute_python_semaphore_returns_429_when_saturated(
         return _fake_result()
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", slow_runner)
+    monkeypatch.setattr(app_module.os, "name", "nt")
     app = create_app(tmp_path / "cockpit.db")
 
     transport = httpx.ASGITransport(app=app)
@@ -237,6 +238,7 @@ async def test_execute_python_cancellation_holds_slot_until_thread_finishes(
         return _fake_result()
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", controlled_runner)
+    monkeypatch.setattr(app_module.os, "name", "nt")
     app = create_app(tmp_path / "cockpit.db")
 
     transport = httpx.ASGITransport(app=app)
@@ -249,7 +251,10 @@ async def test_execute_python_cancellation_holds_slot_until_thread_finishes(
         )
 
         # Wait until both worker threads have acquired the 2 slots and are running
+        wait_deadline = time.monotonic() + 5.0
         while not (started_1.is_set() and started_2.is_set()):
+            if task_1.done() or task_2.done() or time.monotonic() > wait_deadline:
+                raise AssertionError("Harness worker tasks did not start before deadline")
             await asyncio.sleep(0.01)
 
         # Cancel request 1 while its worker thread is still blocked
@@ -298,6 +303,7 @@ async def test_execute_python_queued_cancellation_does_not_leak_semaphore(
         return _fake_result()
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", runner)
+    monkeypatch.setattr(app_module.os, "name", "nt")
     app = create_app(tmp_path / "cockpit.db")
 
     transport = httpx.ASGITransport(app=app)
@@ -305,7 +311,10 @@ async def test_execute_python_queued_cancellation_does_not_leak_semaphore(
         task_1 = asyncio.create_task(
             client.post("/api/harness/execute-python", json={"code": "print(1)"})
         )
+        wait_deadline = time.monotonic() + 5.0
         while not started_1.is_set():
+            if task_1.done() or time.monotonic() > wait_deadline:
+                raise AssertionError("Harness worker task_1 did not start before deadline")
             await asyncio.sleep(0.01)
 
         # Req 2 acquires slot 2 and sits queued behind worker 1
@@ -338,6 +347,7 @@ def test_execute_python_returns_503_during_or_after_shutdown(
 ) -> None:
     monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
     monkeypatch.setenv("COCKPIT_PYTHON_EXE", r"C:\ProgramData\CockpitRuntime\python314\python.exe")
+    monkeypatch.setattr(app_module.os, "name", "nt")
     monkeypatch.setattr(
         app_module,
         "run_python_in_appcontainer",

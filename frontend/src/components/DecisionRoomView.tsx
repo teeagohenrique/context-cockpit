@@ -32,6 +32,9 @@ interface Props {
   onResourceCatalogChanged?: () => Promise<void>;
 }
 
+const EMPTY_SKILLS: ProjectSkillRecord[] = [];
+const EMPTY_RESOURCE_SELECTIONS: Record<string, ResourceSelectionInput[]> = {};
+
 export function DecisionRoomView({
   focus,
   coverage,
@@ -42,8 +45,8 @@ export function DecisionRoomView({
   onApprove,
   onGoToMap,
   projectId = null,
-  skills = [],
-  resourceSelections = {},
+  skills = EMPTY_SKILLS,
+  resourceSelections = EMPTY_RESOURCE_SELECTIONS,
   onResourceSelectionsChange,
   onResourceCatalogChanged,
 }: Props) {
@@ -58,7 +61,7 @@ export function DecisionRoomView({
 
   const loadCatalogs = useCallback(async () => {
     if (!projectId || enabledSkills.length === 0) {
-      setCatalogs({});
+      setCatalogs((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       return;
     }
     const entries = await Promise.all(
