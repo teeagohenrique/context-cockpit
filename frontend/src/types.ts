@@ -719,3 +719,87 @@ export interface CaptureEvolutionSnapshotPayload {
   label?: string;
   notes?: string;
 }
+
+export type SignalCategory =
+  | "required_work"
+  | "recommended_work"
+  | "monitored_risk"
+  | "stale_knowledge"
+  | "no_work_needed";
+
+export type SignalSeverity = "high" | "medium" | "low" | "info";
+export type SignalConfidence = "factual" | "heuristic";
+
+export type RecommendationActionKind =
+  | "create_draft_plan"
+  | "review_memories"
+  | "reconcile_integration"
+  | "review_decision"
+  | "inspect_regression";
+
+export type RecommendationDecisionType =
+  | "accepted"
+  | "modified_and_accepted"
+  | "rejected"
+  | "deferred";
+
+export interface OperationalSignal {
+  signal_id: string;
+  signal_code: string;
+  category: SignalCategory;
+  severity: SignalSeverity;
+  title: string;
+  explanation: string;
+  frequency: number;
+  recurrence: number;
+  impact: string;
+  confidence: SignalConfidence;
+  related_ids: string[];
+}
+
+export interface OperationalRecommendation {
+  recommendation_key: string;
+  signal_id: string;
+  signal_code: string;
+  action_kind: RecommendationActionKind;
+  proposed_title: string;
+  proposed_objective: string;
+  proposed_steps: Array<Record<string, unknown>>;
+  target_area: string;
+  related_ids: string[];
+  current_decision: RecommendationDecisionType | null;
+  decided_by: string | null;
+  decision_rationale: string | null;
+  created_plan_id: string | null;
+  decided_at: string | null;
+}
+
+export interface RecommendationDecisionRecord {
+  seq: number | null;
+  id: string;
+  project_id: string;
+  recommendation_key: string;
+  action_kind: RecommendationActionKind;
+  decision: RecommendationDecisionType;
+  actor: string;
+  rationale: string;
+  modifications: Record<string, unknown>;
+  created_plan_id: string | null;
+  related_ids: string[];
+  recorded_at: string;
+}
+
+export interface ProjectSignalsReport {
+  project_id: string;
+  coverage: Record<string, number>;
+  signals: OperationalSignal[];
+  recommendations: OperationalRecommendation[];
+  decision_history: RecommendationDecisionRecord[];
+}
+
+export interface DecideRecommendationPayload {
+  decision: RecommendationDecisionType;
+  actor: string;
+  rationale: string;
+  modifications?: Record<string, unknown>;
+}

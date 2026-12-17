@@ -1064,7 +1064,7 @@ def test_30_migration_runner_upgrades_v2_db_to_v3(tmp_path: Path) -> None:
     with db.transaction() as c:
         version = c.execute("PRAGMA user_version;").fetchone()[0]
         cols = {row["name"] for row in c.execute("PRAGMA table_info(outcomes);").fetchall()}
-    assert version == 16
+    assert version == 17
     assert {"prep_time_minutes", "task_label", "alternative_route_note", "context_sufficiency"} <= cols
 
 
@@ -1332,7 +1332,7 @@ def test_36_migration_v3_to_v4_preserves_historical_outcomes_as_not_assessed(tmp
     gov = GovernanceService(repo)
 
     with db.transaction() as c:
-        assert int(c.execute("PRAGMA user_version;").fetchone()[0]) == 16
+        assert int(c.execute("PRAGMA user_version;").fetchone()[0]) == 17
 
     outcomes = repo.list_outcomes("pkg_1")
     assert len(outcomes) == 1

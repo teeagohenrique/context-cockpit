@@ -235,3 +235,38 @@ class IntegrationStatus(StrEnum):
     APPLIED = "applied"
     APPLY_FAILED = "apply_failed"
     OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+class SignalCategory(StrEnum):
+    REQUIRED_WORK = "required_work"
+    RECOMMENDED_WORK = "recommended_work"
+    MONITORED_RISK = "monitored_risk"
+    STALE_KNOWLEDGE = "stale_knowledge"
+    NO_WORK_NEEDED = "no_work_needed"
+
+
+class SignalSeverity(StrEnum):
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    INFO = "info"
+
+
+class SignalConfidence(StrEnum):
+    FACTUAL = "factual"
+    HEURISTIC = "heuristic"
+
+
+class RecommendationActionKind(StrEnum):
+    CREATE_DRAFT_PLAN = "create_draft_plan"
+    REVIEW_MEMORIES = "review_memories"
+    RECONCILE_INTEGRATION = "reconcile_integration"
+    REVIEW_DECISION = "review_decision"
+    INSPECT_REGRESSION = "inspect_regression"
+
+
+class RecommendationDecisionType(StrEnum):
+    ACCEPTED = "accepted"
+    MODIFIED_AND_ACCEPTED = "modified_and_accepted"
+    REJECTED = "rejected"
+    DEFERRED = "deferred"

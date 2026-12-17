@@ -105,7 +105,7 @@ class ControlledPlannerService:
         self.repo = repo
         self.memory_svc = EngineeringMemoryService(repo)
 
-    def create_plan(
+    def build_plan_artifacts(
         self,
         *,
         project_id: str,
@@ -119,8 +119,8 @@ class ControlledPlannerService:
         package_id: str | None = None,
         decision_ids: Sequence[str] = (),
         requires_clarification: bool = False,
-    ) -> GoalPlan:
-        """Gera um ``GoalPlan`` com etapas verificáveis e envelopes sempre em ``DRAFT``."""
+    ) -> tuple[GoalPlan, list[tuple[MissionEnvelope, MissionEnvelopeTransition]]]:
+        """Valida regras do planner e constrói GoalPlan + envelopes em DRAFT sem persistir."""
         if not actor.strip():
             raise PlanningValidationError("actor não pode ser vazio.")
         if max_missions_per_goal < 1:
@@ -181,7 +181,7 @@ class ControlledPlannerService:
                 created_at=now,
                 updated_at=now,
             )
-            return self.repo.create_goal_plan_atomic(plan, [])
+            return plan, []
 
         if requires_clarification:
             plan = GoalPlan(
@@ -202,7 +202,7 @@ class ControlledPlannerService:
                 created_at=now,
                 updated_at=now,
             )
-            return self.repo.create_goal_plan_atomic(plan, [])
+            return plan, []
 
         verdict = PlanningVerdict.ADJUSTED if hypothesis_memories else PlanningVerdict.VALID
         verdict_reason = (
@@ -304,6 +304,37 @@ class ControlledPlannerService:
             steps=plan_steps,
             created_at=now,
             updated_at=now,
+        )
+        return plan, envelopes_with_transitions
+
+    def create_plan(
+        self,
+        *,
+        project_id: str,
+        goal_id: str,
+        objective: str,
+        base_ref: str,
+        steps: Sequence[PlannedStepSpec],
+        max_missions_per_goal: int,
+        max_total_retries_per_goal: int = 0,
+        actor: str = "planner",
+        package_id: str | None = None,
+        decision_ids: Sequence[str] = (),
+        requires_clarification: bool = False,
+    ) -> GoalPlan:
+        """Gera um ``GoalPlan`` com etapas verificáveis e envelopes sempre em ``DRAFT``."""
+        plan, envelopes_with_transitions = self.build_plan_artifacts(
+            project_id=project_id,
+            goal_id=goal_id,
+            objective=objective,
+            base_ref=base_ref,
+            steps=steps,
+            max_missions_per_goal=max_missions_per_goal,
+            max_total_retries_per_goal=max_total_retries_per_goal,
+            actor=actor,
+            package_id=package_id,
+            decision_ids=decision_ids,
+            requires_clarification=requires_clarification,
         )
         try:
             return self.repo.create_goal_plan_atomic(plan, envelopes_with_transitions)

@@ -26,6 +26,8 @@ from cockpit.domain.enums import (
     PlanningVerdict,
     PrecisionType,
     ReasonCode,
+    RecommendationActionKind,
+    RecommendationDecisionType,
     ResourceAuthorizationState,
     RouteType,
     SelectionDecision,
@@ -53,6 +55,7 @@ from cockpit.domain.models import (
     PackageItem,
     Project,
     ProjectSkill,
+    RecommendationDecisionRecord,
     Skill,
     SkillResourceAuthorization,
     SkillResourceRevocation,
@@ -2420,79 +2423,87 @@ class CockpitRepository:
             updated_at=row["updated_at"],
         )
 
+    def _insert_goal_plan_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        plan: GoalPlan,
+        envelopes_with_transitions: list[tuple[MissionEnvelope, MissionEnvelopeTransition]],
+    ) -> GoalPlan:
+        if plan.budget.missions_created_count > 0:
+            used_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(missions_created_count), 0) AS used
+                FROM goal_plans
+                WHERE project_id = ? AND goal_id = ?
+                """,
+                (plan.project_id, plan.goal_id),
+            ).fetchone()
+            used_missions = int(used_row["used"]) if used_row is not None else 0
+            if used_missions + plan.budget.missions_created_count > plan.budget.max_missions_per_goal:
+                raise GoalBudgetExhaustedError(
+                    f"Orçamento compartilhado de missões excedido para goal {plan.goal_id!r}: "
+                    f"usadas={used_missions}, novas={plan.budget.missions_created_count}, "
+                    f"limite={plan.budget.max_missions_per_goal}."
+                )
+
+        conn.execute(
+            """
+            INSERT INTO goal_plans (
+                id, project_id, goal_id, objective, package_id,
+                planning_verdict, verdict_reason, max_missions_per_goal,
+                max_total_retries_per_goal, missions_created_count,
+                retries_used_count, status, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                plan.id,
+                plan.project_id,
+                plan.goal_id,
+                plan.objective,
+                plan.package_id,
+                plan.planning_verdict.value,
+                plan.verdict_reason,
+                plan.budget.max_missions_per_goal,
+                plan.budget.max_total_retries_per_goal,
+                plan.budget.missions_created_count,
+                plan.budget.retries_used_count,
+                plan.status.value,
+                plan.created_at,
+                plan.updated_at,
+            ),
+        )
+        for env, trans in envelopes_with_transitions:
+            self._insert_mission_envelope_in_tx(conn, env, trans)
+        for step in plan.steps:
+            conn.execute(
+                """
+                INSERT INTO goal_plan_steps (
+                    id, plan_id, step_order, step_key, mission_id,
+                    envelope_id, depends_on_json, status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    step.id,
+                    plan.id,
+                    step.step_order,
+                    step.step_key,
+                    step.mission_id,
+                    step.envelope_id,
+                    json.dumps(step.depends_on_mission_ids, ensure_ascii=False),
+                    step.status,
+                ),
+            )
+        return plan
+
     def create_goal_plan_atomic(
         self,
         plan: GoalPlan,
         envelopes_with_transitions: list[tuple[MissionEnvelope, MissionEnvelopeTransition]],
     ) -> GoalPlan:
         with self.db.immediate_transaction() as conn:
-            if plan.budget.missions_created_count > 0:
-                used_row = conn.execute(
-                    """
-                    SELECT COALESCE(SUM(missions_created_count), 0) AS used
-                    FROM goal_plans
-                    WHERE project_id = ? AND goal_id = ?
-                    """,
-                    (plan.project_id, plan.goal_id),
-                ).fetchone()
-                used_missions = int(used_row["used"]) if used_row is not None else 0
-                if used_missions + plan.budget.missions_created_count > plan.budget.max_missions_per_goal:
-                    raise GoalBudgetExhaustedError(
-                        f"OrÃ§amento compartilhado de missÃµes excedido para goal {plan.goal_id!r}: "
-                        f"usadas={used_missions}, novas={plan.budget.missions_created_count}, "
-                        f"limite={plan.budget.max_missions_per_goal}."
-                    )
-
-            conn.execute(
-                """
-                INSERT INTO goal_plans (
-                    id, project_id, goal_id, objective, package_id,
-                    planning_verdict, verdict_reason, max_missions_per_goal,
-                    max_total_retries_per_goal, missions_created_count,
-                    retries_used_count, status, created_at, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    plan.id,
-                    plan.project_id,
-                    plan.goal_id,
-                    plan.objective,
-                    plan.package_id,
-                    plan.planning_verdict.value,
-                    plan.verdict_reason,
-                    plan.budget.max_missions_per_goal,
-                    plan.budget.max_total_retries_per_goal,
-                    plan.budget.missions_created_count,
-                    plan.budget.retries_used_count,
-                    plan.status.value,
-                    plan.created_at,
-                    plan.updated_at,
-                ),
-            )
-            for env, trans in envelopes_with_transitions:
-                self._insert_mission_envelope_in_tx(conn, env, trans)
-            for step in plan.steps:
-                conn.execute(
-                    """
-                    INSERT INTO goal_plan_steps (
-                        id, plan_id, step_order, step_key, mission_id,
-                        envelope_id, depends_on_json, status
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        step.id,
-                        plan.id,
-                        step.step_order,
-                        step.step_key,
-                        step.mission_id,
-                        step.envelope_id,
-                        json.dumps(step.depends_on_mission_ids, ensure_ascii=False),
-                        step.status,
-                    ),
-                )
-        return plan
+            return self._insert_goal_plan_in_tx(conn, plan, envelopes_with_transitions)
 
     def get_goal_plan(self, plan_id: str) -> GoalPlan | None:
         with self.db.transaction() as conn:
@@ -3305,6 +3316,135 @@ class CockpitRepository:
                 (project_id,),
             ).fetchall()
             return [self._row_to_evolution_snapshot(row) for row in rows]
+
+    # --- Operational Recommendation Decisions (Etapa 4C) ---
+
+    @staticmethod
+    def _row_to_recommendation_decision(row: sqlite3.Row) -> RecommendationDecisionRecord:
+        return RecommendationDecisionRecord(
+            seq=row["seq"],
+            id=row["id"],
+            project_id=row["project_id"],
+            recommendation_key=row["recommendation_key"],
+            action_kind=RecommendationActionKind(row["action_kind"]),
+            decision=RecommendationDecisionType(row["decision"]),
+            actor=row["actor"],
+            rationale=row["rationale"],
+            modifications=json.loads(row["modifications_json"]),
+            created_plan_id=row["created_plan_id"],
+            related_ids=json.loads(row["related_ids_json"]),
+            recorded_at=row["recorded_at"],
+        )
+
+    @staticmethod
+    def _ensure_recommendation_not_terminal(
+        conn: sqlite3.Connection,
+        project_id: str,
+        recommendation_key: str,
+    ) -> None:
+        existing_terminal = conn.execute(
+            """
+            SELECT id FROM operational_recommendation_decisions
+            WHERE project_id = ?
+              AND recommendation_key = ?
+              AND decision IN ('accepted', 'modified_and_accepted', 'rejected')
+            LIMIT 1
+            """,
+            (project_id, recommendation_key),
+        ).fetchone()
+        if existing_terminal is not None:
+            raise ValueError(
+                f"Recomendação {recommendation_key!r} já possui decisão terminal."
+            )
+
+    def _insert_recommendation_decision_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        record: RecommendationDecisionRecord,
+    ) -> RecommendationDecisionRecord:
+        self._ensure_recommendation_not_terminal(
+            conn, record.project_id, record.recommendation_key
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO operational_recommendation_decisions (
+                id, project_id, recommendation_key, action_kind, decision,
+                actor, rationale, modifications_json, created_plan_id,
+                related_ids_json, recorded_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.id,
+                record.project_id,
+                record.recommendation_key,
+                record.action_kind.value,
+                record.decision.value,
+                record.actor,
+                record.rationale,
+                json.dumps(record.modifications, sort_keys=True, ensure_ascii=False),
+                record.created_plan_id,
+                json.dumps(record.related_ids, ensure_ascii=False),
+                record.recorded_at,
+            ),
+        )
+        return record.model_copy(update={"seq": cur.lastrowid})
+
+    def record_recommendation_decision_atomic(
+        self,
+        record: RecommendationDecisionRecord,
+    ) -> RecommendationDecisionRecord:
+        """Persiste decisão humana em ledger append-only com lock de estado terminal."""
+        with self.db.immediate_transaction() as conn:
+            return self._insert_recommendation_decision_in_tx(conn, record)
+
+    def create_goal_plan_with_recommendation_decision_atomic(
+        self,
+        plan: GoalPlan,
+        envelopes_with_transitions: list[tuple[MissionEnvelope, MissionEnvelopeTransition]],
+        record: RecommendationDecisionRecord,
+    ) -> RecommendationDecisionRecord:
+        """Persiste GoalPlan + envelopes DRAFT + decisão humana em uma única transação atômica."""
+        with self.db.immediate_transaction() as conn:
+            self._ensure_recommendation_not_terminal(
+                conn, record.project_id, record.recommendation_key
+            )
+            persisted_plan = self._insert_goal_plan_in_tx(conn, plan, envelopes_with_transitions)
+            return self._insert_recommendation_decision_in_tx(
+                conn,
+                record.model_copy(update={"created_plan_id": persisted_plan.id}),
+            )
+
+    def list_recommendation_decisions(
+        self, project_id: str
+    ) -> list[RecommendationDecisionRecord]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM operational_recommendation_decisions
+                WHERE project_id = ?
+                ORDER BY seq DESC
+                """,
+                (project_id,),
+            ).fetchall()
+            return [self._row_to_recommendation_decision(r) for r in rows]
+
+    def get_latest_recommendation_decision(
+        self,
+        project_id: str,
+        recommendation_key: str,
+    ) -> RecommendationDecisionRecord | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM operational_recommendation_decisions
+                WHERE project_id = ? AND recommendation_key = ?
+                ORDER BY seq DESC
+                LIMIT 1
+                """,
+                (project_id, recommendation_key),
+            ).fetchone()
+            return self._row_to_recommendation_decision(row) if row else None
 
     def list_abandoned_executions(
         self,

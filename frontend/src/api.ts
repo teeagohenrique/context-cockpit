@@ -4,6 +4,7 @@ import type {
   CaptureEvolutionSnapshotPayload,
   CompiledRouteResult,
   CreatePlanPayload,
+  DecideRecommendationPayload,
   DiscoveredCandidateRecord,
   EngineeringMemory,
   EvolutionComparison,
@@ -23,7 +24,9 @@ import type {
   PackageRecord,
   Project,
   ProjectMetrics,
+  ProjectSignalsReport,
   ProjectSkillRecord,
+  RecommendationDecisionRecord,
   RecordFeedbackPayload,
   RecordMemoryPayload,
   ReplanStepPayload,
@@ -431,5 +434,19 @@ export const api = {
   compareEvolutionSnapshots: (projectId: string, fromId: string, toId: string) =>
     request<EvolutionComparison>(
       `/projects/${projectId}/evolution-snapshots/compare?from_id=${encodeURIComponent(fromId)}&to_id=${encodeURIComponent(toId)}`
+    ),
+  getProjectSignals: (projectId: string) =>
+    request<ProjectSignalsReport>(`/projects/${projectId}/signals`),
+  decideRecommendation: (
+    projectId: string,
+    recommendationKey: string,
+    body: DecideRecommendationPayload
+  ) =>
+    request<RecommendationDecisionRecord>(
+      `/projects/${projectId}/recommendations/${encodeURIComponent(recommendationKey)}/decide`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
     ),
 };

@@ -123,3 +123,88 @@ def test_evolution_snapshots_routes_crud_and_compare(tmp_path: Path) -> None:
             ).status_code
             == 404
         )
+
+
+def test_operational_signals_and_recommendation_routes(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "api_l4_signals.db")
+    with TestClient(app) as client:
+        assert client.get("/api/projects/prj_missing/signals").status_code == 404
+
+        p1 = client.post(
+            "/api/projects",
+            json={"name": "Sinais P1", "north_star": "NS"},
+        ).json()
+
+        # Projeto limpo -> no_work_needed
+        r_clean = client.get(f"/api/projects/{p1['id']}/signals")
+        assert r_clean.status_code == 200
+        assert r_clean.json()["signals"][0]["category"] == "no_work_needed"
+
+        # Cria memória candidata não revisada para gerar recomendação
+        r_mem = client.post(
+            f"/api/projects/{p1['id']}/memories",
+            json={
+                "memory_type": "hypothesis",
+                "title": "Hipótese pendente",
+                "summary": "Aguardando revisão",
+                "origin_kind": "test",
+                "origin_ref": "run_1",
+                "author": "lead",
+            },
+        )
+        assert r_mem.status_code == 201
+        r_sig = client.get(f"/api/projects/{p1['id']}/signals")
+        assert r_sig.status_code == 200
+        rec_key = r_sig.json()["recommendations"][0]["recommendation_key"]
+
+        # Extra forbid -> 422
+        assert (
+            client.post(
+                f"/api/projects/{p1['id']}/recommendations/{rec_key}/decide",
+                json={
+                    "decision": "rejected",
+                    "actor": "lead",
+                    "rationale": "ok",
+                    "unexpected": True,
+                },
+            ).status_code
+            == 422
+        )
+
+        # Segredo -> 422 sem vazamento
+        secret_tok = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"
+        r_sec = client.post(
+            f"/api/projects/{p1['id']}/recommendations/{rec_key}/decide",
+            json={
+                "decision": "rejected",
+                "actor": "lead",
+                "rationale": f"secret {secret_tok}",
+            },
+        )
+        assert r_sec.status_code == 422
+        assert secret_tok not in r_sec.text
+
+        # Recomendação inexistente -> 404
+        assert (
+            client.post(
+                f"/api/projects/{p1['id']}/recommendations/rec_missing/decide",
+                json={"decision": "rejected", "actor": "lead", "rationale": "ok"},
+            ).status_code
+            == 404
+        )
+
+        # Rejeita recomendação -> 200, depois segunda tentativa -> 409
+        r_dec = client.post(
+            f"/api/projects/{p1['id']}/recommendations/{rec_key}/decide",
+            json={"decision": "rejected", "actor": "lead", "rationale": "Dispensada"},
+        )
+        assert r_dec.status_code == 200
+        assert r_dec.json()["decision"] == "rejected"
+
+        assert (
+            client.post(
+                f"/api/projects/{p1['id']}/recommendations/{rec_key}/decide",
+                json={"decision": "accepted", "actor": "lead", "rationale": "Reabrir"},
+            ).status_code
+            == 409
+        )

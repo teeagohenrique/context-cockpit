@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from cockpit.domain.enums import RecommendationDecisionType
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.evolution_snapshots import (
     EvolutionSnapshotService,
@@ -14,6 +15,12 @@ from cockpit.services.evolution_snapshots import (
     SnapshotNotFoundError,
     SnapshotScopeError,
     SnapshotValidationError,
+)
+from cockpit.services.operational_signals import (
+    OperationalSignalService,
+    SignalConflictError,
+    SignalNotFoundError,
+    SignalValidationError,
 )
 
 
@@ -39,10 +46,27 @@ class CaptureEvolutionSnapshotRequest(BaseModel):
         return value
 
 
+class RecommendationDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: RecommendationDecisionType
+    actor: str = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    modifications: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("actor", "rationale")
+    @classmethod
+    def _reject_blank_or_nul_fields(cls, value: str) -> str:
+        if "\x00" in value or not value.strip():
+            raise ValueError("Campo obrigatório não pode ser vazio nem conter NUL.")
+        return value
+
+
 def create_evolution_router(repo: CockpitRepository) -> APIRouter:
-    """Cria APIRouter dedicado à Etapa 4B (Evolution Snapshots)."""
+    """Cria APIRouter dedicado à Etapa 4B (Evolution Snapshots) e Etapa 4C (Signals)."""
     router = APIRouter()
     snapshot_svc = EvolutionSnapshotService(repo)
+    signal_svc = OperationalSignalService(repo)
 
     @router.get("/api/projects/{project_id}/evolution-snapshots")
     def list_evolution_snapshots(project_id: str) -> list[dict[str, Any]]:
@@ -85,5 +109,36 @@ def create_evolution_router(repo: CockpitRepository) -> APIRouter:
         except SnapshotValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return comp.model_dump()
+
+    @router.get("/api/projects/{project_id}/signals")
+    def get_project_signals(project_id: str) -> dict[str, Any]:
+        try:
+            report = signal_svc.analyze_project(project_id)
+        except SignalNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return report.model_dump()
+
+    @router.post("/api/projects/{project_id}/recommendations/{recommendation_key}/decide")
+    def decide_project_recommendation(
+        project_id: str,
+        recommendation_key: str,
+        body: RecommendationDecisionRequest,
+    ) -> dict[str, Any]:
+        try:
+            rec_dec = signal_svc.decide_recommendation(
+                project_id,
+                recommendation_key,
+                decision=body.decision,
+                actor=body.actor,
+                rationale=body.rationale,
+                modifications=body.modifications,
+            )
+        except SignalNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SignalConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except SignalValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return rec_dec.model_dump()
 
     return router

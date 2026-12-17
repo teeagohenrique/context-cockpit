@@ -30,10 +30,15 @@ from cockpit.domain.enums import (
     PlanningVerdict,
     PrecisionType,
     ReasonCode,
+    RecommendationActionKind,
+    RecommendationDecisionType,
     ResourceAuthorizationState,
     RouteType,
     SelectionDecision,
     ServiceStatus,
+    SignalCategory,
+    SignalConfidence,
+    SignalSeverity,
     StageStatus,
     VerificationState,
 )
@@ -934,3 +939,73 @@ class EvolutionComparison(BaseModel):
     dimensions: dict[str, dict[str, list[Any]]] = Field(default_factory=dict)
     improvements: list[str] = Field(default_factory=list)
     regressions: list[str] = Field(default_factory=list)
+
+
+class OperationalSignal(BaseModel):
+    """Sinal operacional determinístico derivado dos ledgers do projeto (Etapa 4C)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    signal_id: str = Field(min_length=1)
+    signal_code: str = Field(min_length=1)
+    category: SignalCategory
+    severity: SignalSeverity
+    title: str = Field(min_length=1)
+    explanation: str = Field(min_length=1)
+    frequency: int = Field(ge=0)
+    recurrence: int = Field(ge=0)
+    impact: str = Field(min_length=1)
+    confidence: SignalConfidence
+    related_ids: list[str] = Field(default_factory=list)
+
+
+class OperationalRecommendation(BaseModel):
+    """Recomendação governada não-executável vinculada a um sinal operacional."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    recommendation_key: str = Field(min_length=1)
+    signal_id: str = Field(min_length=1)
+    signal_code: str = Field(min_length=1)
+    action_kind: RecommendationActionKind
+    proposed_title: str = Field(min_length=1)
+    proposed_objective: str = Field(min_length=1)
+    proposed_steps: list[dict[str, Any]] = Field(default_factory=list)
+    target_area: str = Field(min_length=1)
+    related_ids: list[str] = Field(default_factory=list)
+    current_decision: RecommendationDecisionType | None = None
+    decided_by: str | None = None
+    decision_rationale: str | None = None
+    created_plan_id: str | None = None
+    decided_at: str | None = None
+
+
+class RecommendationDecisionRecord(BaseModel):
+    """Registro append-only de decisão humana sobre recomendação operacional (Etapa 4C)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int | None = None
+    id: str = Field(default_factory=lambda: new_id("ord"))
+    project_id: str = Field(min_length=1)
+    recommendation_key: str = Field(min_length=1)
+    action_kind: RecommendationActionKind
+    decision: RecommendationDecisionType
+    actor: str = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    modifications: dict[str, Any] = Field(default_factory=dict)
+    created_plan_id: str | None = None
+    related_ids: list[str] = Field(default_factory=list)
+    recorded_at: str = Field(default_factory=utc_now_iso)
+
+
+class ProjectSignalsReport(BaseModel):
+    """Relatório determinístico de cobertura, sinais e recomendações governadas do projeto."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str = Field(min_length=1)
+    coverage: dict[str, int] = Field(default_factory=dict)
+    signals: list[OperationalSignal] = Field(default_factory=list)
+    recommendations: list[OperationalRecommendation] = Field(default_factory=list)
+    decision_history: list[RecommendationDecisionRecord] = Field(default_factory=list)
