@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -123,6 +124,8 @@ class AgentProposalResult(BaseModel):
     sanitized_stdout: str = ""
     sanitized_stderr: str = ""
     output_truncated: bool = False
+    cleanup_verified: bool = True
+    cleanup_error: str = ""
 
     adapter_name: str
     cli_version: str = ""
@@ -199,13 +202,35 @@ def _capture_git_snapshot(repo_root: Path) -> _GitObservableSnapshot:
     )
 
 
-def _rmtree_force(path: Path) -> None:
+def _rmtree_force(
+    path: Path,
+    *,
+    max_attempts: int = 10,
+) -> tuple[bool, str]:
+    """Remove diretório efêmero com retry progressivo para locks transitórios Win32."""
     if not path.exists():
-        return
-    shutil.rmtree(
-        path,
-        onexc=lambda func, p, _exc: (os.chmod(p, stat.S_IWRITE), func(p)),
-    )
+        return True, ""
+
+    last_exc: BaseException | None = None
+    for attempt in range(max_attempts):
+        try:
+            shutil.rmtree(
+                path,
+                onexc=lambda func, p, _exc: (os.chmod(p, stat.S_IWRITE), func(p)),
+            )
+            return True, ""
+        except OSError as exc:
+            last_exc = exc
+            winerr = getattr(exc, "winerror", None)
+            if not isinstance(exc, PermissionError) and winerr not in {5, 32, 145}:
+                break
+            if attempt + 1 < max_attempts:
+                time.sleep(min(0.05 * (attempt + 1), 0.2))
+
+    if not path.exists():
+        return True, ""
+    err_msg = redact_secrets(f"{type(last_exc).__name__}: {last_exc}") if last_exc else "cleanup_failed"
+    return False, err_msg
 
 
 def _build_minimal_env(
@@ -634,6 +659,8 @@ class OpenCodeAdapter:
         work_dir = sandbox_tmp / "_oc_work"
         xdg_dir = sandbox_tmp / "_oc_xdg"
 
+        cleanup_verified = True
+        cleanup_error = ""
         try:
             work_dir.mkdir(parents=True, exist_ok=True)
             for sub in ("data", "config/opencode", "cache", "state", "tmp", "localappdata"):
@@ -683,7 +710,11 @@ class OpenCodeAdapter:
             )
             raw_res = self._runner(invocation)
         finally:
-            _rmtree_force(sandbox_tmp)
+            if sys.exc_info()[0] is not None:
+                with contextlib.suppress(OSError):
+                    _rmtree_force(sandbox_tmp, max_attempts=3)
+            else:
+                cleanup_verified, cleanup_error = _rmtree_force(sandbox_tmp)
 
         finished_at = utc_now_iso()
         raw_stdout = raw_res.stdout_bytes.decode("utf-8", errors="replace")
@@ -691,42 +722,58 @@ class OpenCodeAdapter:
         sanitized_stdout = redact_secrets(raw_stdout)
         sanitized_stderr = redact_secrets(raw_stderr)
 
-        # 3. Verificação de término e snapshot Git observável pós-execução
-        if raw_res.termination_state == "termination_unconfirmed":
+        def _make_result(
+            *,
+            status: AgentProposalStatus,
+            integrity: bool,
+            termination: Literal[
+                "termination_confirmed", "termination_unconfirmed", "not_started"
+            ] = raw_res.termination_state,
+            exit_code: int | None = raw_res.exit_code,
+            proposal_kind: Literal["draft_plan", "patch_proposal", "none"] = "none",
+            proposed_plan: dict[str, Any] | None = None,
+            proposed_patch_summary: str | None = None,
+            proposed_files: list[str] | None = None,
+            output_hash: str = "",
+        ) -> AgentProposalResult:
             return AgentProposalResult(
-                observable_repo_integrity_verified=False,
-                status=AgentProposalStatus.TERMINATION_UNCONFIRMED,
-                termination_state="termination_unconfirmed",
-                exit_code=raw_res.exit_code,
+                observable_repo_integrity_verified=integrity,
+                status=status,
+                termination_state=termination,
+                exit_code=exit_code,
+                proposal_kind=proposal_kind,
+                proposed_plan=proposed_plan,
+                proposed_patch_summary=proposed_patch_summary,
+                proposed_files=proposed_files or [],
                 sanitized_stdout=sanitized_stdout,
                 sanitized_stderr=sanitized_stderr,
                 output_truncated=raw_res.output_truncated,
+                cleanup_verified=cleanup_verified,
+                cleanup_error=cleanup_error,
                 adapter_name=self.adapter_name,
                 cli_version=raw_res.cli_version,
                 model=request.model,
                 request_hash=request_hash,
+                output_hash=output_hash,
                 started_at=started_at,
                 finished_at=finished_at,
+            )
+
+        # 3. Verificação de término e snapshot Git observável pós-execução
+        if raw_res.termination_state == "termination_unconfirmed":
+            return _make_result(
+                status=AgentProposalStatus.TERMINATION_UNCONFIRMED,
+                integrity=False,
+                termination="termination_unconfirmed",
             )
 
         integrity_verified = False
         if request.repo_root is not None and pre_snap is not None:
             post_snap = _capture_git_snapshot(request.repo_root)
             if post_snap != pre_snap:
-                return AgentProposalResult(
-                    observable_repo_integrity_verified=False,
+                return _make_result(
                     status=AgentProposalStatus.PROJECT_MUTATION_DETECTED,
-                    termination_state=raw_res.termination_state,
-                    exit_code=raw_res.exit_code,
-                    sanitized_stdout=sanitized_stdout,
-                    sanitized_stderr=sanitized_stderr,
-                    output_truncated=raw_res.output_truncated,
-                    adapter_name=self.adapter_name,
-                    cli_version=raw_res.cli_version,
-                    model=request.model,
-                    request_hash=request_hash,
-                    started_at=started_at,
-                    finished_at=finished_at,
+                    integrity=False,
                 )
             integrity_verified = True
 
@@ -736,89 +783,34 @@ class OpenCodeAdapter:
             field_path="opencode_output",
         )
         if out_findings:
-            return AgentProposalResult(
-                observable_repo_integrity_verified=integrity_verified,
+            return _make_result(
                 status=AgentProposalStatus.SECRET_BLOCKED,
-                termination_state=raw_res.termination_state,
-                exit_code=raw_res.exit_code,
-                sanitized_stdout=sanitized_stdout,
-                sanitized_stderr=sanitized_stderr,
-                output_truncated=raw_res.output_truncated,
-                adapter_name=self.adapter_name,
-                cli_version=raw_res.cli_version,
-                model=request.model,
-                request_hash=request_hash,
-                started_at=started_at,
-                finished_at=finished_at,
+                integrity=integrity_verified,
             )
 
         if raw_res.cancelled:
-            return AgentProposalResult(
-                observable_repo_integrity_verified=integrity_verified,
+            return _make_result(
                 status=AgentProposalStatus.CANCELLED,
-                termination_state=raw_res.termination_state,
-                exit_code=raw_res.exit_code,
-                sanitized_stdout=sanitized_stdout,
-                sanitized_stderr=sanitized_stderr,
-                output_truncated=raw_res.output_truncated,
-                adapter_name=self.adapter_name,
-                cli_version=raw_res.cli_version,
-                model=request.model,
-                request_hash=request_hash,
-                started_at=started_at,
-                finished_at=finished_at,
+                integrity=integrity_verified,
             )
 
         if raw_res.timed_out:
-            return AgentProposalResult(
-                observable_repo_integrity_verified=integrity_verified,
+            return _make_result(
                 status=AgentProposalStatus.TIMED_OUT,
-                termination_state=raw_res.termination_state,
-                exit_code=raw_res.exit_code,
-                sanitized_stdout=sanitized_stdout,
-                sanitized_stderr=sanitized_stderr,
-                output_truncated=raw_res.output_truncated,
-                adapter_name=self.adapter_name,
-                cli_version=raw_res.cli_version,
-                model=request.model,
-                request_hash=request_hash,
-                started_at=started_at,
-                finished_at=finished_at,
+                integrity=integrity_verified,
             )
 
         if raw_res.exit_code != 0:
-            return AgentProposalResult(
-                observable_repo_integrity_verified=integrity_verified,
+            return _make_result(
                 status=AgentProposalStatus.AGENT_FAILED,
-                termination_state=raw_res.termination_state,
-                exit_code=raw_res.exit_code,
-                sanitized_stdout=sanitized_stdout,
-                sanitized_stderr=sanitized_stderr,
-                output_truncated=raw_res.output_truncated,
-                adapter_name=self.adapter_name,
-                cli_version=raw_res.cli_version,
-                model=request.model,
-                request_hash=request_hash,
-                started_at=started_at,
-                finished_at=finished_at,
+                integrity=integrity_verified,
             )
 
         parsed = _parse_opencode_proposal(raw_stdout)
         if parsed is None:
-            return AgentProposalResult(
-                observable_repo_integrity_verified=integrity_verified,
+            return _make_result(
                 status=AgentProposalStatus.INVALID_OUTPUT,
-                termination_state=raw_res.termination_state,
-                exit_code=raw_res.exit_code,
-                sanitized_stdout=sanitized_stdout,
-                sanitized_stderr=sanitized_stderr,
-                output_truncated=raw_res.output_truncated,
-                adapter_name=self.adapter_name,
-                cli_version=raw_res.cli_version,
-                model=request.model,
-                request_hash=request_hash,
-                started_at=started_at,
-                finished_at=finished_at,
+                integrity=integrity_verified,
             )
 
         proposal_kind, proposed_plan, proposed_patch_summary, proposed_files = parsed
@@ -830,23 +822,13 @@ class OpenCodeAdapter:
                 "proposed_files": proposed_files,
             }
         )
-        return AgentProposalResult(
-            observable_repo_integrity_verified=integrity_verified,
+        return _make_result(
             status=AgentProposalStatus.PROPOSAL_READY,
-            termination_state=raw_res.termination_state,
+            integrity=integrity_verified,
             exit_code=0,
             proposal_kind=proposal_kind,
             proposed_plan=proposed_plan,
             proposed_patch_summary=proposed_patch_summary,
             proposed_files=proposed_files,
-            sanitized_stdout=sanitized_stdout,
-            sanitized_stderr=sanitized_stderr,
-            output_truncated=raw_res.output_truncated,
-            adapter_name=self.adapter_name,
-            cli_version=raw_res.cli_version,
-            model=request.model,
-            request_hash=request_hash,
             output_hash=output_hash,
-            started_at=started_at,
-            finished_at=finished_at,
         )

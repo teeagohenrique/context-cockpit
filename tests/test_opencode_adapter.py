@@ -303,3 +303,76 @@ def test_real_subprocess_streaming_cap_and_timeout_cleanup(tmp_path: Path) -> No
     assert len(res.stdout_bytes) <= 1024
     # Confirma também que adapter mantém atributo adapter_name
     assert adapter.adapter_name == "opencode_proposal_only"
+
+
+def test_cleanup_retry_succeeds_after_transient_win32_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    import cockpit.services.opencode_adapter as mod
+
+    calls = [0]
+    real_rmtree = shutil.rmtree
+
+    def _flaky_rmtree(path, **kwargs):
+        calls[0] += 1
+        if calls[0] <= 2:
+            raise PermissionError(5, "locked transiently")
+        return real_rmtree(path, **kwargs)
+
+    monkeypatch.setattr(mod.shutil, "rmtree", _flaky_rmtree)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    payload = {
+        "proposal_kind": "patch_proposal",
+        "proposed_patch_summary": "ok",
+        "proposed_files": [],
+    }
+    adapter = OpenCodeAdapter(
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        runner=lambda _inv: OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=json.dumps(payload).encode("utf-8"),
+            stderr_bytes=b"",
+            output_truncated=False,
+        ),
+    )
+    res = adapter.generate_proposal(_base_request())
+    assert res.status == AgentProposalStatus.PROPOSAL_READY
+    assert res.cleanup_verified is True
+    assert res.cleanup_error == ""
+    assert calls[0] == 3
+
+
+def test_cleanup_persistent_failure_preserves_result_with_cleanup_verified_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cockpit.services.opencode_adapter as mod
+
+    def _always_locked(_path, **_kwargs):
+        raise PermissionError(32, "file in use")
+
+    monkeypatch.setattr(mod.shutil, "rmtree", _always_locked)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    payload = {
+        "proposal_kind": "patch_proposal",
+        "proposed_patch_summary": "ok",
+        "proposed_files": [],
+    }
+    adapter = OpenCodeAdapter(
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        runner=lambda _inv: OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=json.dumps(payload).encode("utf-8"),
+            stderr_bytes=b"",
+            output_truncated=False,
+        ),
+    )
+    res = adapter.generate_proposal(_base_request())
+    assert res.status == AgentProposalStatus.PROPOSAL_READY
+    assert res.cleanup_verified is False
+    assert "PermissionError" in res.cleanup_error
