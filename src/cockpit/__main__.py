@@ -64,22 +64,43 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    os.environ["COCKPIT_PORT"] = str(args.port)
     url = f"http://{args.host}:{args.port}"
     print(f"Cockpit de Contexto rodando em {url} (100% local · Ctrl+C para encerrar)")
+
+    if args.reload:
+        if args.open_browser:
+            def _open_later() -> None:
+                time.sleep(1.0)
+                webbrowser.open(url)
+
+            threading.Thread(target=_open_later, daemon=True).start()
+        uvicorn.run(
+            "cockpit.api.app:app",
+            host=args.host,
+            port=args.port,
+            reload=True,
+        )
+        return 0
+
+    from cockpit.api.app import create_app
+
+    app_instance = create_app(port=args.port)
+    code = app_instance.state.session_manager.initial_bootstrap_code
+    bootstrap_url = f"{url}/?bootstrap={code}" if code else url
+    print(f"URL de bootstrap único da sessão local: {bootstrap_url}")
 
     if args.open_browser:
         def _open_later() -> None:
             time.sleep(1.0)
-            webbrowser.open(url)
+            webbrowser.open(bootstrap_url)
 
         threading.Thread(target=_open_later, daemon=True).start()
 
-    os.environ["COCKPIT_PORT"] = str(args.port)
     uvicorn.run(
-        "cockpit.api.app:app",
+        app_instance,
         host=args.host,
         port=args.port,
-        reload=args.reload,
     )
     return 0
 

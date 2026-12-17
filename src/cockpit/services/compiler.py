@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from cockpit import COMPILER_VERSION, SCHEMA_VERSION
 from cockpit.domain.enums import (
@@ -35,10 +35,14 @@ from cockpit.export.renderer import (
     CharDiv4Estimator,
     TokenEstimator,
     build_canonical_snapshot,
+    format_skill_block,
     format_skill_payload,
+    format_skill_resource_block,
     render_package_markdown,
 )
+from cockpit.ingestion.skill_resources import MAX_SELECTED_RESOURCES_PER_SKILL
 from cockpit.repositories.store import CockpitRepository
+from cockpit.services.skill_resource_governance import SkillResourceGovernanceService
 
 _VERIFICATION_RANK: dict[VerificationState, int] = {
     VerificationState.VERIFIED: 0,
@@ -83,6 +87,8 @@ class ContextCompiler:
         *,
         target_harness: str | None = None,
         optional_overrides: dict[str, SelectionDecision] | None = None,
+        resource_selections: dict[str, list[dict[str, Any]]] | None = None,
+        resource_overrides: dict[str, dict[str, SelectionDecision]] | None = None,
     ) -> dict[RouteType, CompiledRouteResult]:
         return {
             RouteType.FOCUS: self.compile_route(
@@ -91,6 +97,8 @@ class ContextCompiler:
                 budget_limit,
                 target_harness=target_harness,
                 optional_overrides=optional_overrides,
+                resource_selections=resource_selections,
+                resource_overrides=resource_overrides,
             ),
             RouteType.COVERAGE: self.compile_route(
                 stage_id,
@@ -98,6 +106,8 @@ class ContextCompiler:
                 budget_limit,
                 target_harness=target_harness,
                 optional_overrides=optional_overrides,
+                resource_selections=resource_selections,
+                resource_overrides=resource_overrides,
             ),
         }
 
@@ -109,6 +119,8 @@ class ContextCompiler:
         *,
         target_harness: str | None = None,
         optional_overrides: dict[str, SelectionDecision] | None = None,
+        resource_selections: dict[str, list[dict[str, Any]]] | None = None,
+        resource_overrides: dict[str, dict[str, SelectionDecision]] | None = None,
     ) -> CompiledRouteResult:
         overrides = optional_overrides or {}
         stage = self.repo.get_stage(stage_id)
@@ -155,6 +167,11 @@ class ContextCompiler:
                 "budget_limit": budget_limit,
                 "target_harness": target_harness,
                 "overrides": {k: v.value for k, v in sorted(overrides.items())},
+                "resource_selections": resource_selections or {},
+                "resource_overrides": {
+                    skill_id: {path: decision.value for path, decision in overrides.items()}
+                    for skill_id, overrides in sorted((resource_overrides or {}).items())
+                },
                 "project": {
                     "id": project.id,
                     "name": project.name,
@@ -635,6 +652,20 @@ class ContextCompiler:
                     )
                 )
 
+        # --- Passagem 6: Seleção N3 (S1 + B-skip + R2 + trava de override) ---
+        included_skill_resources: dict[str, list[dict[str, Any]]] = {}
+        if resource_selections or any(skl.resources for skl, _ in included_skills):
+            remaining = self._select_n3_resources(
+                project=project,
+                remaining=remaining,
+                included_skills=included_skills,
+                candidates=candidates,
+                warnings=warnings,
+                resource_selections=resource_selections or {},
+                resource_overrides=resource_overrides or {},
+                included_skill_resources=included_skill_resources,
+            )
+
         # --- Verificação preventiva de segredos sobre conteúdo selecionado ---
         secret_findings = []
         for item in included_items:
@@ -665,6 +696,7 @@ class ContextCompiler:
             included_decisions=included_decisions,
             included_skills=included_skills,
             candidates=candidates,
+            included_skill_resources=included_skill_resources,
         )
         preliminary_markdown = render_package_markdown(preliminary_snapshot)
         rendered_tokens = self.estimator.count(preliminary_markdown)
@@ -680,6 +712,7 @@ class ContextCompiler:
             included_decisions=included_decisions,
             included_skills=included_skills,
             candidates=candidates,
+            included_skill_resources=included_skill_resources,
         )
         markdown_render = render_package_markdown(snapshot)
         estimated_total = self.estimator.count(markdown_render)
@@ -829,7 +862,7 @@ class ContextCompiler:
                     self._append_included(
                         entry,
                         IncludedLevel.N1,
-                        ReasonCode.DOWNGRADED_FOR_COVERAGE,
+                        ReasonCode.DOWNGRADED_BUDGET,
                         "Skill rebaixada para N1 (corpo N2 não enviado) para caber no orçamento.",
                         entry.tokens_compact,
                         included_items,
@@ -1157,20 +1190,148 @@ class ContextCompiler:
             f"- **{dec.statement}** (`{dec.id}`) — *Justificativa:* {dec.rationale}\n"
         )
 
-    def _estimate_skill(self, skill: Skill, level: IncludedLevel) -> int:
-        skl = format_skill_payload(skill, level)
-        if not skl["body_included"]:
-            block = (
-                f"### {skl['name']} (`{skl['included_level']}`)\n"
-                f"- **Descrição:** {skl['description']}\n"
-                f"- **Aviso:** {skl.get('notice', '')}\n"
-            )
-        else:
-            block = (
-                f"### {skl['name']} (`{skl['included_level']}`)\n"
-                f"- **Descrição:** {skl['description']}\n\n"
-                f"<untrusted_skill name=\"{skl['name']}\">\n"
-                f"{skl['body_markdown']}\n"
-                f"</untrusted_skill>\n"
-            )
-        return self.estimator.count(block)
+    def _select_n3_resources(
+        self,
+        *,
+        project: Project,
+        remaining: int,
+        included_skills: list[tuple[Skill, IncludedLevel]],
+        candidates: list[CompilationCandidate],
+        warnings: list[str],
+        resource_selections: dict[str, list[dict[str, Any]]],
+        resource_overrides: dict[str, dict[str, SelectionDecision]],
+        included_skill_resources: dict[str, list[dict[str, Any]]],
+    ) -> int:
+        """Executa S1 + B-skip + validação O1(a)/V2 + trava de override sobre skills N2."""
+        gov = SkillResourceGovernanceService(self.repo)
+        cand_by_id = {c.entity_id: c for c in candidates if c.entity_type == "skill"}
+
+        for idx, (skl, level) in enumerate(list(included_skills)):
+            if level != IncludedLevel.N2:
+                continue
+            requests = resource_selections.get(skl.id) or []
+            if not requests:
+                if skl.resources:
+                    inline_verdict = gov.evaluate_inline_resources_for_n3(skl)
+                    cand = cand_by_id.get(skl.id)
+                    if cand is not None:
+                        cand.metadata.setdefault("resource_dispositions", []).append(
+                            {
+                                "resource_path": "<inline>",
+                                "reason_code": inline_verdict.reason_code.value,
+                                "reason_text": inline_verdict.reason_text,
+                            }
+                        )
+                continue
+
+            skl_overrides = resource_overrides.get(skl.id) or {}
+            eligible_items: list[tuple[int, int, str, dict[str, Any]]] = []
+            dispositions: list[dict[str, Any]] = []
+
+            for req in requests:
+                res_path = str(req["resource_path"])
+                priority = int(req.get("priority", 0))
+                observed_sha = str(req.get("observed_commit_sha") or skl.commit_sha)
+                verdict = gov.evaluate_candidate(
+                    project=project,
+                    skill=skl,
+                    resource_path=res_path,
+                    observed_commit_sha=observed_sha,
+                )
+                if not verdict.eligible or verdict.validated_resource is None:
+                    override_decision = skl_overrides.get(res_path)
+                    if override_decision is not None:
+                        gov.validate_resource_override(
+                            decision=override_decision,
+                            current_reason_code=verdict.reason_code,
+                        )
+                    dispositions.append(
+                        {
+                            "resource_path": res_path,
+                            "reason_code": verdict.reason_code.value,
+                            "reason_text": verdict.reason_text,
+                        }
+                    )
+                    continue
+
+                loaded = verdict.validated_resource
+                res_payload: dict[str, Any] = {
+                    "path": loaded.resource_path,
+                    "sha256": loaded.content_hash,
+                    "blob_git_oid": loaded.blob_git_oid,
+                    "content": loaded.text,
+                    "decision_id": verdict.decision_id,
+                    "authorized_skill_commit_sha": verdict.authorized_skill_commit_sha,
+                    "observed_skill_commit_sha": verdict.observed_skill_commit_sha,
+                }
+                est_tokens = self.estimator.count(format_skill_resource_block(skl.name, res_payload))
+                eligible_items.append((priority, est_tokens, loaded.resource_path, res_payload))
+
+            # S1: prioridade humana explícita; desempate por menor custo e caminho lexicográfico
+            eligible_items.sort(key=lambda item: (item[0], item[1], item[2]))
+
+            selected: list[dict[str, Any]] = []
+            skipped_higher_priority = False
+            for _prio, est_tokens, res_path, res_payload in eligible_items:
+                if len(selected) >= MAX_SELECTED_RESOURCES_PER_SKILL:
+                    dispositions.append(
+                        {
+                            "resource_path": res_path,
+                            "reason_code": ReasonCode.EXCLUDED_BUDGET.value,
+                            "reason_text": f"Excede limite máximo de {MAX_SELECTED_RESOURCES_PER_SKILL} recursos por skill.",
+                        }
+                    )
+                    continue
+                if est_tokens <= remaining:
+                    remaining -= est_tokens
+                    selected.append(res_payload)
+                    dispositions.append(
+                        {
+                            "resource_path": res_path,
+                            "reason_code": ReasonCode.RESOURCE_INCLUDED.value,
+                            "reason_text": (
+                                "Incluído em N3 (B-skip: item mais prioritário não coube no saldo)."
+                                if skipped_higher_priority
+                                else "Incluído em N3 por prioridade humana e orçamento."
+                            ),
+                            "estimated_tokens": est_tokens,
+                            "decision_id": res_payload["decision_id"],
+                            "authorized_skill_commit_sha": res_payload["authorized_skill_commit_sha"],
+                            "observed_skill_commit_sha": res_payload["observed_skill_commit_sha"],
+                        }
+                    )
+                else:
+                    skipped_higher_priority = True
+                    warnings.append(
+                        f"Recurso '{res_path}' da skill '{skl.name}' pulado por B-skip (excede saldo restante)."
+                    )
+                    dispositions.append(
+                        {
+                            "resource_path": res_path,
+                            "reason_code": ReasonCode.EXCLUDED_BUDGET.value,
+                            "reason_text": "Excluído por orçamento (B-skip); fila continuou para itens seguintes.",
+                            "estimated_tokens": est_tokens,
+                        }
+                    )
+
+            cand = cand_by_id.get(skl.id)
+            if cand is not None:
+                cand.metadata["resource_dispositions"] = dispositions
+            if selected:
+                included_skills[idx] = (skl, IncludedLevel.N3)
+                included_skill_resources[skl.id] = selected
+                if cand is not None:
+                    cand.included_level = IncludedLevel.N3
+                    cand.estimated_tokens = self._estimate_skill(skl, IncludedLevel.N3, selected)
+                    cand.metadata["selected_resources"] = selected
+
+        return remaining
+
+    def _estimate_skill(
+        self,
+        skill: Skill,
+        level: IncludedLevel,
+        selected_resources: list[dict[str, Any]] | None = None,
+    ) -> int:
+        skl = format_skill_payload(skill, level, selected_resources)
+        return self.estimator.count(format_skill_block(skl))

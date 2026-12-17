@@ -138,16 +138,17 @@ function renderOverview(overrides: Partial<React.ComponentProps<typeof ProjectOv
     onToggleSkill: vi.fn().mockResolvedValue(undefined),
     onVerifySources: vi.fn().mockResolvedValue(undefined),
     verifyMessage: null,
+    openNewProjectNonce: 0,
   };
   const props = { ...defaults, ...overrides };
-  render(
+  const renderResult = render(
     <ThemeProvider>
       <I18nProvider>
         <ProjectOverview {...props} />
       </I18nProvider>
     </ThemeProvider>
   );
-  return props;
+  return { ...props, ...renderResult };
 }
 
 describe("ProjectOverview e Central de Próximas Ações", () => {
@@ -172,31 +173,17 @@ describe("ProjectOverview e Central de Próximas Ações", () => {
     expect(props.onNavigate).toHaveBeenCalledWith("outcomes");
   });
 
-  it("permite criar novo projeto e nova etapa pelos formulários expansíveis", async () => {
+  it("permite criar nova etapa pelo formulário expansível", async () => {
     const props = renderOverview({
+      project: sampleProject,
       packages: [samplePackage],
       outcomes: [sampleOutcome],
     });
 
-    // Abre formulário de Novo Projeto e envia
-    fireEvent.click(screen.getByRole("button", { name: /Novo projeto/i }));
-    fireEvent.change(screen.getByPlaceholderText(/Nome do projeto/i), {
-      target: { value: "Projeto Piloto" },
-    });
-    fireEvent.change(screen.getByPlaceholderText(/Objetivo principal/i), {
-      target: { value: "Validar governança determinística" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: /Salvar projeto/i }));
-
-    await waitFor(() =>
-      expect(props.onCreateProject).toHaveBeenCalledWith(
-        "Projeto Piloto",
-        "Validar governança determinística"
-      )
+    // Abre formulário de Nova Etapa
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Nova Etapa$/ })
     );
-
-    // Quando já existem pacote e resultado, CTA de próxima etapa abre o formulário de etapa
-    fireEvent.click(screen.getByRole("button", { name: /Criar Nova Etapa/i }));
     fireEvent.change(screen.getByPlaceholderText(/Nome da etapa/i), {
       target: { value: "Etapa 2" },
     });
@@ -242,5 +229,68 @@ describe("ProjectOverview e Central de Próximas Ações", () => {
     renderOverview({ openNewProjectNonce: 1 });
 
     expect(screen.getByPlaceholderText(/Nome do projeto/i)).toBeTruthy();
+  });
+
+  it("não exibe botão redundante de Novo Projeto quando não há projeto ativo", () => {
+    renderOverview({ project: null, stage: null });
+
+    expect(screen.getByRole("button", { name: /Criar Novo Projeto/i })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Novo projeto$/i })).toBeNull();
+  });
+
+  it("orienta selecionar projeto existente quando há projetos cadastrados mas nenhum ativo (Estado 2)", () => {
+    renderOverview({ project: null, stage: null, hasProjects: true });
+
+    expect(
+      screen.getByText(/Selecione um projeto existente no seletor acima para continuar/i)
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Criar Novo Projeto/i })).toBeNull();
+  });
+
+  it("abre o formulário de nova etapa pelo CTA da Central de Próximas Ações", () => {
+    renderOverview({
+      project: sampleProject,
+      packages: [samplePackage],
+      outcomes: [sampleOutcome],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Criar Nova Etapa/i }));
+    expect(screen.getByPlaceholderText(/Nome da etapa/i)).toBeTruthy();
+  });
+
+  it("abre formulário de novo projeto quando recebe solicitação externa via nonce", () => {
+    const props = renderOverview({
+      project: sampleProject,
+      packages: [samplePackage],
+      outcomes: [sampleOutcome],
+      openNewProjectNonce: 1,
+    });
+
+    expect(screen.getByPlaceholderText(/Nome do projeto/i)).toBeTruthy();
+    expect(props.onCreateProject).not.toHaveBeenCalled();
+  });
+
+  it("encaminha os dados do novo projeto para onCreateProject quando aberto via nonce", async () => {
+    const props = renderOverview({
+      project: sampleProject,
+      packages: [samplePackage],
+      outcomes: [sampleOutcome],
+      openNewProjectNonce: 1,
+    });
+
+    fireEvent.change(screen.getByPlaceholderText(/Nome do projeto/i), {
+      target: { value: "Novo Projeto Teste" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/Objetivo principal/i), {
+      target: { value: "Testar criação via seletor" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Salvar projeto/i }));
+
+    await waitFor(() =>
+      expect(props.onCreateProject).toHaveBeenCalledWith(
+        "Novo Projeto Teste",
+        "Testar criação via seletor"
+      )
+    );
   });
 });

@@ -99,6 +99,7 @@ class ReasonCode(StrEnum):
     DEPENDENCY_OF_SELECTED_ITEM = "dependency_of_selected_item"
     INCLUDED_FOR_COVERAGE = "included_for_coverage"
     DOWNGRADED_FOR_COVERAGE = "downgraded_for_coverage"
+    DOWNGRADED_BUDGET = "downgraded_budget"
     HUMAN_INCLUDED = "human_included"
     HUMAN_EXCLUDED = "human_excluded"
     EXCLUDED_LOW_RELEVANCE = "excluded_low_relevance"
@@ -108,6 +109,10 @@ class ReasonCode(StrEnum):
     CONFLICT_UNRESOLVED = "conflict_unresolved"
     INCOMPATIBLE_SKILL = "incompatible_skill"
     DUPLICATE_OR_SUPERSEDED = "duplicate_or_superseded"
+    RESOURCE_INCLUDED = "resource_included"
+    EXCLUDED_NOT_AUTHORIZED = "excluded_not_authorized"
+    EXCLUDED_INTEGRITY_MISMATCH = "excluded_integrity_mismatch"
+    EXCLUDED_SECRET_SUSPECTED = "excluded_secret_suspected"
 
 
 class ServiceStatus(StrEnum):
@@ -156,3 +161,112 @@ class CandidateStatus(StrEnum):
     SUGGESTED = "suggested"
     PROMOTED = "promoted"
     DISMISSED = "dismissed"
+
+
+class ResourceAuthorizationState(StrEnum):
+    NOT_REVIEWED = "not_reviewed"
+    PENDING = "pending"
+    AUTHORIZED = "authorized"
+    DENIED = "denied"
+    REVOKED = "revoked"
+
+
+class MissionEnvelopeStatus(StrEnum):
+    DRAFT = "draft"
+    VALIDATED = "validated"
+    AUTHORIZED = "authorized"
+    DISPATCHED = "dispatched"
+    COMPLETED = "completed"
+    INTERRUPTED = "interrupted"
+    SUPERSEDED = "superseded"
+    REJECTED = "rejected"
+
+
+class PlanningVerdict(StrEnum):
+    VALID = "valid"
+    ADJUSTED = "adjusted"
+    CLARIFICATION_REQUIRED = "clarification_required"
+    BLOCKED = "blocked"
+
+
+class GoalPlanStatus(StrEnum):
+    PLANNED = "planned"
+    WAITING_HUMAN = "waiting_human"
+    BLOCKED = "blocked"
+    COMPLETED = "completed"
+    EXHAUSTED = "exhausted"
+
+
+class EngineeringMemoryType(StrEnum):
+    VERIFIED_FACT = "verified_fact"
+    HYPOTHESIS = "hypothesis"
+    RECOMMENDATION = "recommendation"
+    LESSON_LEARNED = "lesson_learned"
+    EXECUTION_FAILURE = "execution_failure"
+    REGRESSION = "regression"
+    FIX_PATTERN = "fix_pattern"
+
+
+class MemoryValidityStatus(StrEnum):
+    CANDIDATE = "candidate"
+    ACTIVE = "active"
+    STALE = "stale"
+    SUPERSEDED = "superseded"
+    RETIRED = "retired"
+
+
+class MemoryReviewState(StrEnum):
+    UNREVIEWED = "unreviewed"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class IntegrationDecisionAction(StrEnum):
+    ACCEPT_AND_APPLY = "accept_and_apply"
+    REJECT_AND_DISCARD = "reject_and_discard"
+    HOLD_FOR_REVIEW = "hold_for_review"
+
+
+class IntegrationStatus(StrEnum):
+    HELD = "held"
+    REJECTED = "rejected"
+    DRIFT_BLOCKED = "drift_blocked"
+    APPLYING = "applying"
+    APPLIED = "applied"
+    APPLY_FAILED = "apply_failed"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+class SignalCategory(StrEnum):
+    REQUIRED_WORK = "required_work"
+    RECOMMENDED_WORK = "recommended_work"
+    MONITORED_RISK = "monitored_risk"
+    STALE_KNOWLEDGE = "stale_knowledge"
+    NO_WORK_NEEDED = "no_work_needed"
+
+
+class SignalSeverity(StrEnum):
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    INFO = "info"
+
+
+class SignalConfidence(StrEnum):
+    FACTUAL = "factual"
+    HEURISTIC = "heuristic"
+
+
+class RecommendationActionKind(StrEnum):
+    CREATE_DRAFT_PLAN = "create_draft_plan"
+    REVIEW_MEMORIES = "review_memories"
+    RECONCILE_INTEGRATION = "reconcile_integration"
+    REVIEW_DECISION = "review_decision"
+    INSPECT_REGRESSION = "inspect_regression"
+
+
+class RecommendationDecisionType(StrEnum):
+    ACCEPTED = "accepted"
+    MODIFIED_AND_ACCEPTED = "modified_and_accepted"
+    REJECTED = "rejected"
+    DEFERRED = "deferred"

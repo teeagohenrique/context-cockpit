@@ -52,6 +52,7 @@ interface Props {
   onCandidatesChanged?: () => Promise<void> | void;
   openNewProjectNonce?: number;
   openNewStageNonce?: number;
+  hasProjects?: boolean;
   verifyMessage: string | null;
 }
 
@@ -74,6 +75,7 @@ export function ProjectOverview({
   onCandidatesChanged,
   openNewProjectNonce = 0,
   openNewStageNonce = 0,
+  hasProjects = false,
   verifyMessage,
 }: Props) {
   const { t, locale } = useI18n();
@@ -237,30 +239,6 @@ export function ProjectOverview({
           <strong className="text-ink-primary">{t.nav.overview}:</strong>{" "}
           {t.overview.captureSubtitle}
         </span>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setShowNewProject((v) => !v);
-              setShowNewStage(false);
-            }}
-            className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink-primary hover:border-brand-500"
-          >
-            <FolderPlus className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />{" "}
-            {t.overview.newProjectBtn}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setShowNewStage((v) => !v);
-              setShowNewProject(false);
-            }}
-            className="flex items-center gap-1 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1.5 text-xs font-medium text-ink-primary hover:border-brand-500"
-          >
-            <ListPlus className="h-3.5 w-3.5 text-brand-600 dark:text-brand-400" />{" "}
-            {t.overview.newStageBtn}
-          </button>
-        </div>
       </div>
 
       {/* Painel de Início Rápido orientado à ação (estilo VS Code) quando falta projeto ou etapa */}
@@ -297,15 +275,25 @@ export function ProjectOverview({
                   ) : (
                     <FolderPlus className="h-4 w-4 shrink-0 text-brand-600 dark:text-brand-400" />
                   )}
-                  <span>{t.overview.quickStartStep1Title}</span>
+                  <span>
+                    {!project && hasProjects
+                      ? locale === "en"
+                        ? "1. Select a project"
+                        : "1. Selecionar projeto"
+                      : t.overview.quickStartStep1Title}
+                  </span>
                 </div>
                 <p className="leading-relaxed text-ink-secondary">
                   {project
                     ? `${t.overview.quickStartStep1Done}: ${project.name}`
-                    : t.overview.quickStartStep1Desc}
+                    : hasProjects
+                      ? locale === "en"
+                        ? "Choose an existing project in the top selector to continue."
+                        : "Selecione um projeto existente no seletor acima para continuar."
+                      : t.overview.quickStartStep1Desc}
                 </p>
               </div>
-              {!project && (
+              {!project && !hasProjects && (
                 <button
                   type="button"
                   onClick={() => {
@@ -399,12 +387,25 @@ export function ProjectOverview({
               className="rounded-lg border border-borderSubtle bg-canvas px-3 py-2 text-xs text-ink-primary focus:border-brand-500 focus:outline-none"
             />
           </div>
-          <button
-            type="submit"
-            className="rounded-lg bg-brand-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-brand-500"
-          >
-            {t.overview.saveProjectBtn}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="submit"
+              className="rounded-lg bg-brand-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-brand-500"
+            >
+              {t.overview.saveProjectBtn}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setNewPrjName("");
+                setNewPrjStar("");
+                setShowNewProject(false);
+              }}
+              className="rounded-lg border border-borderSubtle bg-canvas px-4 py-1.5 text-xs font-medium text-ink-secondary hover:border-brand-500 hover:text-ink-primary"
+            >
+              {t.common.cancel}
+            </button>
+          </div>
         </form>
       )}
 
@@ -472,6 +473,18 @@ export function ProjectOverview({
                   <strong className="text-ink-primary">{t.overview.activeStageBadge}:</strong>{" "}
                   {stage.title} — {stage.objective}
                 </p>
+              )}
+              {stage && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowNewStage(true);
+                    setShowNewProject(false);
+                  }}
+                  className="mt-3 flex items-center gap-1 rounded-lg border border-brand-500/60 bg-brand-600/10 px-3 py-1.5 text-xs font-semibold text-brand-600 dark:text-brand-400 hover:bg-brand-600/20"
+                >
+                  <ListPlus className="h-3 w-3 shrink-0" /> {t.overview.newStageBtn}
+                </button>
               )}
             </div>
             <button

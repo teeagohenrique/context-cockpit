@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 
@@ -104,6 +104,14 @@ const h = vi.hoisted(() => {
 
   const api = {
     listProjects: vi.fn(async () => [project]),
+    createProject: vi.fn(async (body: { name: string; north_star: string }) => ({
+      id: "prj_2",
+      name: body.name,
+      north_star: body.north_star,
+      description: "",
+      created_at: "2026-12-15T10:00:00+00:00",
+      updated_at: "2026-12-15T10:00:00+00:00",
+    })),
     listStages: vi.fn(async (_projectId: string) => [stageA, stageB]),
     getStageGraph: vi.fn(async (stageId: string, _limit: number, _route: string) =>
       graph(stageId === "stg_b" ? stageB : stageA)
@@ -118,6 +126,25 @@ const h = vi.hoisted(() => {
     listPackages: vi.fn(async (_stageId: string) => []),
     getProjectMetrics: vi.fn(async (_projectId: string) => ({ data: metrics })),
     listOutcomes: vi.fn(async (_packageId: string) => []),
+    listMemories: vi.fn(async (_projectId: string) => []),
+    listMemoryEvents: vi.fn(async (_memoryId: string) => []),
+    listEvolutionSnapshots: vi.fn(async (_projectId: string) => []),
+    captureEvolutionSnapshot: vi.fn(),
+    compareEvolutionSnapshots: vi.fn(),
+    getProjectSignals: vi.fn(async (_projectId: string) => ({
+      project_id: _projectId,
+      coverage: {},
+      signals: [],
+      recommendations: [],
+      decision_history: [],
+    })),
+    decideRecommendation: vi.fn(),
+    listPlans: vi.fn(async (_projectId: string) => []),
+    listEnvelopes: vi.fn(async (_projectId: string) => []),
+    listEnvelopeTransitions: vi.fn(async (_envelopeId: string) => []),
+    listProjectExecutions: vi.fn(async (_projectId: string) => []),
+    getExecution: vi.fn(async (_execId: string) => null),
+    reconcileExecutions: vi.fn(async (_projectId: string) => []),
     diffPackages: vi.fn(async (_a: string, _b: string) => ({ data: null })),
     approveStage: vi.fn(async () => ({
       status: "ok",
@@ -137,7 +164,7 @@ const compileCallsFor = (stageId: string) =>
 
 async function openDecisionRoom() {
   await waitFor(() => expect(h.api.compileStage).toHaveBeenCalled());
-  fireEvent.click(screen.getByRole("button", { name: /Sala de Decisão/i }));
+  fireEvent.click(screen.getByRole("button", { name: /Decisões e autorizações/i }));
   await screen.findByText(/Sala de Decisão — Foco vs Cobertura/i);
 }
 
@@ -205,5 +232,120 @@ describe("App", () => {
 
     await screen.findByText(/HTTP 500/i);
     expect(input.value).toBe("Outra justificativa");
+  });
+
+  it("abre formulário de novo projeto pelo seletor com projeto ativo", async () => {
+    render(<App />);
+    const select = (await screen.findByRole("combobox", {
+      name: /Projeto Ativo/i,
+    })) as HTMLSelectElement;
+    expect(select.value).toBe("prj_1");
+
+    fireEvent.change(select, { target: { value: "__new__" } });
+
+    expect(await screen.findByPlaceholderText(/Nome do projeto/i)).toBeTruthy();
+    expect(select.value).toBe("prj_1");
+    expect(h.api.createProject).not.toHaveBeenCalled();
+  });
+
+  it("cancela criação de projeto, preserva projeto ativo e permite reabrir", async () => {
+    render(<App />);
+    const select = (await screen.findByRole("combobox", {
+      name: /Projeto Ativo/i,
+    })) as HTMLSelectElement;
+
+    fireEvent.change(select, { target: { value: "__new__" } });
+    const nameInput = (await screen.findByPlaceholderText(/Nome do projeto/i)) as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: "Rascunho" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /^Cancelar$/i }));
+
+    expect(screen.queryByPlaceholderText(/Nome do projeto/i)).toBeNull();
+    expect(select.value).toBe("prj_1");
+    expect(h.api.createProject).not.toHaveBeenCalled();
+
+    // Deve permitir reabrir o formulário após cancelar
+    fireEvent.change(select, { target: { value: "__new__" } });
+    const reopenedInput = (await screen.findByPlaceholderText(
+      /Nome do projeto/i
+    )) as HTMLInputElement;
+    expect(reopenedInput.value).toBe("");
+    expect(select.value).toBe("prj_1");
+  });
+
+  it("cria novo projeto pelo seletor e ativa o projeto criado", async () => {
+    render(<App />);
+    const select = (await screen.findByRole("combobox", {
+      name: /Projeto Ativo/i,
+    })) as HTMLSelectElement;
+
+    fireEvent.change(select, { target: { value: "__new__" } });
+    expect(await screen.findByPlaceholderText(/Nome do projeto/i)).toBeTruthy();
+
+    fireEvent.change(screen.getByPlaceholderText(/Nome do projeto/i), {
+      target: { value: "Novo Projeto Teste" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/Objetivo principal/i), {
+      target: { value: "Testar criação via seletor" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Salvar Projeto/i }));
+
+    await waitFor(() =>
+      expect(h.api.createProject).toHaveBeenCalledWith({
+        name: "Novo Projeto Teste",
+        north_star: "Testar criação via seletor",
+      })
+    );
+    await waitFor(() => expect(select.value).toBe("prj_2"));
+    expect(screen.queryByPlaceholderText(/Nome do projeto/i)).toBeNull();
+  });
+
+  it("oculta o seletor e botões duplicados quando não há projetos cadastrados", async () => {
+    h.api.listProjects.mockResolvedValueOnce([]);
+    render(<App />);
+
+    const ctaButtons = await screen.findAllByRole("button", {
+      name: /Criar Novo Projeto/i,
+    });
+    expect(ctaButtons).toHaveLength(1);
+    expect(screen.queryByRole("combobox", { name: /Projeto Ativo/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Novo Projeto$/i })).toBeNull();
+  });
+
+  it("exibe as 7 áreas, permite recolher a sidebar e abre Command Palette via Ctrl+K", async () => {
+    render(<App />);
+    for (const label of [
+      /Visão geral/i,
+      /Inteligência do projeto/i,
+      /Memória de engenharia/i,
+      /Planejamento/i,
+      /Decisões e autorizações/i,
+      /Execução/i,
+      /Evolução/i,
+    ]) {
+      expect(screen.getByRole("button", { name: label })).toBeInTheDocument();
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: /Recolher menu lateral/i }));
+    expect(screen.getByRole("button", { name: /Expandir menu lateral/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const dialog = await screen.findByRole("dialog", { name: /Command Palette/i });
+    expect(dialog).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Memória de engenharia/i }));
+    expect(
+      await screen.findByRole("heading", { name: /Memória de Engenharia/i })
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Planejamento/i }));
+    expect(
+      await screen.findByRole("heading", { name: /Planejamento Controlado/i })
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Execução/i }));
+    expect(
+      await screen.findByRole("heading", { name: /Execução Governada e Evidências/i })
+    ).toBeInTheDocument();
   });
 });

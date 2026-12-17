@@ -2,7 +2,7 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 8;
+PRAGMA user_version = 18;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS packages (
     approved_at TEXT NULL,
     approval_rationale TEXT NULL,
     overrides_json TEXT NOT NULL DEFAULT '[]',
+    declared_actor TEXT NULL,
+    authenticated_principal TEXT NULL,
+    auth_mechanism TEXT NULL,
+    human_confirmation_evidence TEXT NULL,
     created_at TEXT NOT NULL,
     UNIQUE (stage_id, version)
 );
@@ -261,3 +265,382 @@ CREATE TABLE IF NOT EXISTS discovered_candidates (
 );
 
 CREATE INDEX IF NOT EXISTS idx_discovered_candidates_project ON discovered_candidates(project_id, status);
+
+CREATE TABLE IF NOT EXISTS skill_resource_authorizations (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    resource_path TEXT NOT NULL,
+    authorized_skill_commit_sha TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('not_reviewed', 'pending', 'authorized', 'denied')),
+    decided_by TEXT NOT NULL DEFAULT 'human',
+    decided_at TEXT NOT NULL,
+    rationale TEXT NOT NULL DEFAULT '',
+    declared_actor TEXT NULL,
+    authenticated_principal TEXT NULL,
+    auth_mechanism TEXT NULL,
+    human_confirmation_evidence TEXT NULL,
+    CHECK (state != 'denied' OR length(trim(rationale)) > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sra_identity
+    ON skill_resource_authorizations(project_id, skill_id, resource_path, content_hash, seq);
+
+CREATE TABLE IF NOT EXISTS skill_resource_revocations (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    decision_id TEXT NOT NULL REFERENCES skill_resource_authorizations(id) ON DELETE RESTRICT,
+    revoked_by TEXT NOT NULL DEFAULT 'human',
+    revoked_at TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    CHECK (length(trim(rationale)) > 0)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_srr_decision_unique ON skill_resource_revocations(decision_id);
+
+CREATE TRIGGER IF NOT EXISTS trg_sra_no_update
+BEFORE UPDATE ON skill_resource_authorizations
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_sra_no_delete
+BEFORE DELETE ON skill_resource_authorizations
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_srr_no_update
+BEFORE UPDATE ON skill_resource_revocations
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_srr_no_delete
+BEFORE DELETE ON skill_resource_revocations
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TABLE IF NOT EXISTS mission_envelopes (
+    id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    envelope_version INTEGER NOT NULL CHECK (envelope_version >= 1),
+    supersedes_envelope_id TEXT REFERENCES mission_envelopes(id) ON DELETE RESTRICT,
+    goal_id TEXT NOT NULL,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    base_ref TEXT NOT NULL,
+    objective TEXT NOT NULL,
+    contract_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    envelope_hash TEXT NOT NULL,
+    authorized_by TEXT,
+    authorized_at TEXT,
+    authorization_ref TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (mission_id, envelope_version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_me_project ON mission_envelopes(project_id);
+CREATE INDEX IF NOT EXISTS idx_me_mission ON mission_envelopes(mission_id);
+CREATE INDEX IF NOT EXISTS idx_me_goal ON mission_envelopes(goal_id);
+CREATE INDEX IF NOT EXISTS idx_me_status ON mission_envelopes(status);
+
+CREATE TABLE IF NOT EXISTS mission_envelope_transitions (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    envelope_id TEXT NOT NULL REFERENCES mission_envelopes(id) ON DELETE CASCADE,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    decision_ref TEXT,
+    reason TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    declared_actor TEXT NULL,
+    authenticated_principal TEXT NULL,
+    auth_mechanism TEXT NULL,
+    human_confirmation_evidence TEXT NULL,
+    CHECK (length(trim(actor)) > 0),
+    CHECK (length(trim(reason)) > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_met_envelope_seq ON mission_envelope_transitions(envelope_id, seq);
+
+CREATE TRIGGER IF NOT EXISTS trg_met_no_update
+BEFORE UPDATE ON mission_envelope_transitions
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_met_no_delete
+BEFORE DELETE ON mission_envelope_transitions
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TABLE IF NOT EXISTS engineering_memory (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    memory_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    origin_kind TEXT NOT NULL,
+    origin_ref TEXT NOT NULL,
+    author TEXT NOT NULL,
+    mission_id TEXT,
+    envelope_id TEXT REFERENCES mission_envelopes(id) ON DELETE SET NULL,
+    payload_json TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    scope_json TEXT NOT NULL DEFAULT '[]',
+    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+    transient_env_failure INTEGER NOT NULL DEFAULT 0 CHECK (transient_env_failure IN (0, 1)),
+    validity_status TEXT NOT NULL,
+    review_state TEXT NOT NULL,
+    reviewed_by TEXT,
+    reviewed_at TEXT,
+    review_rationale TEXT,
+    supersedes_memory_id TEXT REFERENCES engineering_memory(id) ON DELETE RESTRICT,
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+    content_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_em_project ON engineering_memory(project_id);
+CREATE INDEX IF NOT EXISTS idx_em_type ON engineering_memory(project_id, memory_type);
+CREATE INDEX IF NOT EXISTS idx_em_validity ON engineering_memory(project_id, validity_status);
+CREATE INDEX IF NOT EXISTS idx_em_review ON engineering_memory(project_id, review_state);
+CREATE INDEX IF NOT EXISTS idx_em_envelope ON engineering_memory(envelope_id);
+
+CREATE TABLE IF NOT EXISTS engineering_memory_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    memory_id TEXT NOT NULL REFERENCES engineering_memory(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    from_validity TEXT,
+    to_validity TEXT NOT NULL,
+    from_review TEXT,
+    to_review TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    CHECK (length(trim(actor)) > 0),
+    CHECK (length(trim(rationale)) > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_eme_memory_seq ON engineering_memory_events(memory_id, seq);
+
+CREATE TRIGGER IF NOT EXISTS trg_eme_no_update
+BEFORE UPDATE ON engineering_memory_events
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_eme_no_delete
+BEFORE DELETE ON engineering_memory_events
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TABLE IF NOT EXISTS goal_plans (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    goal_id TEXT NOT NULL,
+    objective TEXT NOT NULL,
+    package_id TEXT REFERENCES packages(id) ON DELETE SET NULL,
+    planning_verdict TEXT NOT NULL,
+    verdict_reason TEXT NOT NULL DEFAULT '',
+    max_missions_per_goal INTEGER NOT NULL CHECK (max_missions_per_goal >= 1),
+    max_total_retries_per_goal INTEGER NOT NULL CHECK (max_total_retries_per_goal >= 0),
+    missions_created_count INTEGER NOT NULL DEFAULT 0 CHECK (missions_created_count >= 0),
+    retries_used_count INTEGER NOT NULL DEFAULT 0 CHECK (retries_used_count >= 0),
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_gp_project ON goal_plans(project_id);
+CREATE INDEX IF NOT EXISTS idx_gp_goal ON goal_plans(project_id, goal_id);
+
+CREATE TABLE IF NOT EXISTS goal_plan_steps (
+    id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL REFERENCES goal_plans(id) ON DELETE CASCADE,
+    step_order INTEGER NOT NULL CHECK (step_order >= 0),
+    step_key TEXT NOT NULL,
+    mission_id TEXT NOT NULL,
+    envelope_id TEXT NOT NULL REFERENCES mission_envelopes(id) ON DELETE RESTRICT,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL,
+    UNIQUE (plan_id, step_order),
+    UNIQUE (plan_id, step_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gps_plan ON goal_plan_steps(plan_id, step_order);
+
+CREATE TABLE IF NOT EXISTS mission_executions (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    mission_id TEXT NOT NULL,
+    envelope_id TEXT NOT NULL REFERENCES mission_envelopes(id) ON DELETE RESTRICT,
+    base_commit_sha TEXT NOT NULL,
+    result_state_hash TEXT NOT NULL DEFAULT '',
+    termination_state TEXT NOT NULL,
+    exit_code INTEGER,
+    stdout TEXT NOT NULL DEFAULT '',
+    stderr TEXT NOT NULL DEFAULT '',
+    output_truncated INTEGER NOT NULL DEFAULT 0 CHECK (output_truncated IN (0, 1)),
+    timed_out INTEGER NOT NULL DEFAULT 0 CHECK (timed_out IN (0, 1)),
+    scope_allowed INTEGER NOT NULL DEFAULT 0 CHECK (scope_allowed IN (0, 1)),
+    patch_discarded INTEGER NOT NULL DEFAULT 1 CHECK (patch_discarded IN (0, 1)),
+    diff_text TEXT NOT NULL DEFAULT '',
+    violations_json TEXT NOT NULL DEFAULT '[]',
+    check_results_json TEXT NOT NULL DEFAULT '[]',
+    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+    final_status TEXT NOT NULL,
+    error_message TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    declared_actor TEXT NULL,
+    authenticated_principal TEXT NULL,
+    auth_mechanism TEXT NULL,
+    human_confirmation_evidence TEXT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_me_project ON mission_executions(project_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_me_envelope ON mission_executions(envelope_id);
+CREATE INDEX IF NOT EXISTS idx_me_status ON mission_executions(final_status);
+
+CREATE TABLE IF NOT EXISTS workspace_integrations (
+    id TEXT PRIMARY KEY,
+    execution_id TEXT NOT NULL UNIQUE REFERENCES mission_executions(id) ON DELETE RESTRICT,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    envelope_id TEXT NOT NULL REFERENCES mission_envelopes(id) ON DELETE RESTRICT,
+    status TEXT NOT NULL,
+    patch_hash TEXT NOT NULL,
+    expected_base_commit_sha TEXT NOT NULL,
+    observed_head_sha TEXT NOT NULL DEFAULT '',
+    target_paths_json TEXT NOT NULL DEFAULT '[]',
+    decided_by TEXT NOT NULL,
+    decision_ref TEXT,
+    rationale TEXT NOT NULL,
+    error_message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (length(trim(decided_by)) > 0),
+    CHECK (length(trim(rationale)) > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wi_project ON workspace_integrations(project_id);
+CREATE INDEX IF NOT EXISTS idx_wi_status ON workspace_integrations(status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wi_exec_terminal_lock
+    ON workspace_integrations(execution_id)
+    WHERE status IN ('applying', 'applied', 'rejected', 'apply_failed', 'outcome_unknown');
+
+CREATE TABLE IF NOT EXISTS workspace_integration_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    integration_id TEXT NOT NULL REFERENCES workspace_integrations(id) ON DELETE CASCADE,
+    execution_id TEXT NOT NULL REFERENCES mission_executions(id) ON DELETE RESTRICT,
+    action TEXT NOT NULL,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    decision_ref TEXT,
+    rationale TEXT NOT NULL,
+    observed_head_sha TEXT NOT NULL DEFAULT '',
+    recorded_at TEXT NOT NULL,
+    declared_actor TEXT NULL,
+    authenticated_principal TEXT NULL,
+    auth_mechanism TEXT NULL,
+    human_confirmation_evidence TEXT NULL,
+    CHECK (length(trim(actor)) > 0),
+    CHECK (length(trim(rationale)) > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wie_integration_seq ON workspace_integration_events(integration_id, seq);
+CREATE INDEX IF NOT EXISTS idx_wie_execution_seq ON workspace_integration_events(execution_id, seq);
+
+CREATE TRIGGER IF NOT EXISTS trg_wie_no_update
+BEFORE UPDATE ON workspace_integration_events
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_wie_no_delete
+BEFORE DELETE ON workspace_integration_events
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TABLE IF NOT EXISTS evolution_snapshots (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    label TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    snapshot_hash TEXT NOT NULL,
+    metrics_json TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    UNIQUE (project_id, version),
+    CHECK (length(trim(actor)) > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_evs_project_version ON evolution_snapshots(project_id, version DESC);
+
+CREATE TRIGGER IF NOT EXISTS trg_evs_no_update
+BEFORE UPDATE ON evolution_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_evs_no_delete
+BEFORE DELETE ON evolution_snapshots
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TABLE IF NOT EXISTS operational_recommendation_decisions (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    recommendation_key TEXT NOT NULL,
+    action_kind TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK (decision IN ('accepted', 'modified_and_accepted', 'rejected', 'deferred')),
+    actor TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    modifications_json TEXT NOT NULL DEFAULT '{}',
+    created_plan_id TEXT REFERENCES goal_plans(id) ON DELETE SET NULL,
+    related_ids_json TEXT NOT NULL DEFAULT '[]',
+    recorded_at TEXT NOT NULL,
+    CHECK (length(trim(recommendation_key)) > 0),
+    CHECK (length(trim(action_kind)) > 0),
+    CHECK (length(trim(actor)) > 0),
+    CHECK (length(trim(rationale)) > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ord_project_seq
+    ON operational_recommendation_decisions(project_id, seq DESC);
+
+CREATE INDEX IF NOT EXISTS idx_ord_project_key_seq
+    ON operational_recommendation_decisions(project_id, recommendation_key, seq DESC);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ord_terminal_lock
+    ON operational_recommendation_decisions(project_id, recommendation_key)
+    WHERE decision IN ('accepted', 'modified_and_accepted', 'rejected');
+
+CREATE TRIGGER IF NOT EXISTS trg_ord_no_update
+BEFORE UPDATE ON operational_recommendation_decisions
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_ord_no_delete
+BEFORE DELETE ON operational_recommendation_decisions
+BEGIN
+    SELECT RAISE(ABORT, 'append_only_violation');
+END;

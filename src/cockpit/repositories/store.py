@@ -1,24 +1,34 @@
-"""Repositório SQLite para todas as 12 entidades do Cockpit de Contexto."""
+﻿"""RepositÃ³rio SQLite para todas as 12 entidades do Cockpit de Contexto."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Literal
+from typing import Any, Literal
 
 from cockpit.domain.enums import (
     CandidateStatus,
     ContextItemType,
     ContextRelationType,
     ContextSufficiency,
+    EngineeringMemoryType,
     EvidenceRelationType,
     EvidenceSourceType,
+    GoalPlanStatus,
     IncludedLevel,
+    IntegrationStatus,
     LifecycleState,
+    MemoryReviewState,
+    MemoryValidityStatus,
+    MissionEnvelopeStatus,
     OutcomeResult,
     PackageStatus,
+    PlanningVerdict,
     PrecisionType,
     ReasonCode,
+    RecommendationActionKind,
+    RecommendationDecisionType,
+    ResourceAuthorizationState,
     RouteType,
     SelectionDecision,
     StageStatus,
@@ -30,25 +40,47 @@ from cockpit.domain.models import (
     ContextRelation,
     Decision,
     DiscoveredCandidate,
+    EngineeringMemoryEntry,
+    EngineeringMemoryEvent,
     Evidence,
+    EvolutionSnapshot,
+    GoalBudget,
+    GoalPlan,
+    GoalPlanStep,
+    MissionEnvelope,
+    MissionEnvelopeTransition,
+    MissionExecutionRecord,
     Outcome,
     Package,
     PackageItem,
     Project,
     ProjectSkill,
+    RecommendationDecisionRecord,
     Skill,
+    SkillResourceAuthorization,
+    SkillResourceRevocation,
     Stage,
+    WorkspaceIntegrationEvent,
+    WorkspaceIntegrationRecord,
     utc_now_iso,
 )
 from cockpit.repositories.database import Database
 
 
 class ConcurrentModificationError(RuntimeError):
-    """Sinaliza que o registro alvo foi alterado concorrentemente antes da gravação atômica."""
+    """Sinaliza que o registro alvo foi alterado concorrentemente antes da gravaÃ§Ã£o atÃ´mica."""
+
+
+class MissingEvidenceReferenceError(ValueError):
+    """Sinaliza que uma ou mais evidÃªncias exigidas nÃ£o existem no projeto alvo."""
+
+
+class GoalBudgetExhaustedError(RuntimeError):
+    """Sinaliza que o orÃ§amento global de retentativas/missÃµes do GoalPlan foi esgotado."""
 
 
 class CockpitRepository:
-    """Operações CRUD determinísticas sobre SQLite (sem regras de negócio do compilador)."""
+    """OperaÃ§Ãµes CRUD determinÃ­sticas sobre SQLite (sem regras de negÃ³cio do compilador)."""
 
     def __init__(self, db: Database) -> None:
         self.db = db
@@ -223,7 +255,7 @@ class CockpitRepository:
                 )
                 if cur.rowcount != 1:
                     raise ConcurrentModificationError(
-                        f"Conflito concorrente: estado do item '{item_id}' mudou antes da gravação."
+                        f"Conflito concorrente: estado do item '{item_id}' mudou antes da gravaÃ§Ã£o."
                     )
             else:
                 conn.execute(
@@ -292,7 +324,7 @@ class CockpitRepository:
         return self.get_decision(decision_id)
 
     def revoke_decision(self, decision_id: str, rationale: str, revoked_at: str) -> Decision | None:
-        """Revoga uma decisão preservando histórico, justificativa e snapshots antigos."""
+        """Revoga uma decisÃ£o preservando histÃ³rico, justificativa e snapshots antigos."""
         with self.db.transaction() as conn:
             conn.execute(
                 """
@@ -403,7 +435,7 @@ class CockpitRepository:
         expected_item_state: LifecycleState | None = None,
         expected_evidence_hashes: dict[str, tuple[str | None, str | None]] | None = None,
     ) -> ContextItem | None:
-        """Atualiza hashes/auditoria das evidências e restaura SOMENTE o item alvo em transação única (com guarda otimista)."""
+        """Atualiza hashes/auditoria das evidÃªncias e restaura SOMENTE o item alvo em transaÃ§Ã£o Ãºnica (com guarda otimista)."""
         now = utc_now_iso()
         with self.db.transaction() as conn:
             for ev_id, new_content_hash, new_excerpt_hash, prev_content_hash in evidence_updates:
@@ -446,7 +478,7 @@ class CockpitRepository:
                     )
                 if cur_ev.rowcount != 1:
                     raise ConcurrentModificationError(
-                        f"Conflito concorrente: evidência '{ev_id}' foi alterada antes da gravação."
+                        f"Conflito concorrente: evidÃªncia '{ev_id}' foi alterada antes da gravaÃ§Ã£o."
                     )
 
             if expected_item_state is not None:
@@ -469,7 +501,7 @@ class CockpitRepository:
                 )
             if cur_item.rowcount != 1:
                 raise ConcurrentModificationError(
-                    f"Conflito concorrente: estado do item '{item_id}' mudou antes da gravação."
+                    f"Conflito concorrente: estado do item '{item_id}' mudou antes da gravaÃ§Ã£o."
                 )
 
             row = conn.execute(
@@ -483,7 +515,7 @@ class CockpitRepository:
         retired_item_id: str,
         successor_item: ContextItem,
     ) -> ContextItem:
-        """Aposenta um item marcando-o como superseded e criando um sucessor explicativo em transação única."""
+        """Aposenta um item marcando-o como superseded e criando um sucessor explicativo em transaÃ§Ã£o Ãºnica."""
         now = utc_now_iso()
         with self.db.transaction() as conn:
             conn.execute(
@@ -657,9 +689,10 @@ class CockpitRepository:
                     budget_limit, fixed_tokens, required_tokens, estimated_tokens,
                     estimator, precision, status, snapshot_json, markdown_render,
                     content_hash, approved_by, approved_at, approval_rationale,
-                    overrides_json, created_at
+                    overrides_json, declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     package.id,
@@ -682,6 +715,10 @@ class CockpitRepository:
                     package.approved_at,
                     package.approval_rationale,
                     json.dumps(package.overrides, ensure_ascii=False),
+                    package.declared_actor,
+                    package.authenticated_principal,
+                    package.auth_mechanism,
+                    package.human_confirmation_evidence,
                     package.created_at,
                 ),
             )
@@ -709,7 +746,7 @@ class CockpitRepository:
         return package
 
     def get_approval_idempotency(self, idempotency_key: str) -> tuple[str, str] | None:
-        """Retorna (request_fingerprint, package_id) se a chave de idempotência já existir."""
+        """Retorna (request_fingerprint, package_id) se a chave de idempotÃªncia jÃ¡ existir."""
         with self.db.transaction() as conn:
             row = conn.execute(
                 "SELECT request_fingerprint, package_id FROM approval_idempotency WHERE idempotency_key = ?",
@@ -728,7 +765,7 @@ class CockpitRepository:
         idempotency_key: str | None = None,
         request_fingerprint: str | None = None,
     ) -> tuple[Package, Decision]:
-        """Persiste pacote, itens selecionados, mini-ADR e chave de idempotência atomicamente."""
+        """Persiste pacote, itens selecionados, mini-ADR e chave de idempotÃªncia atomicamente."""
         with self.db.transaction() as conn:
             conn.execute(
                 """
@@ -737,9 +774,10 @@ class CockpitRepository:
                     budget_limit, fixed_tokens, required_tokens, estimated_tokens,
                     estimator, precision, status, snapshot_json, markdown_render,
                     content_hash, approved_by, approved_at, approval_rationale,
-                    overrides_json, created_at
+                    overrides_json, declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     package.id,
@@ -762,6 +800,10 @@ class CockpitRepository:
                     package.approved_at,
                     package.approval_rationale,
                     json.dumps(package.overrides, ensure_ascii=False),
+                    package.declared_actor,
+                    package.authenticated_principal,
+                    package.auth_mechanism,
+                    package.human_confirmation_evidence,
                     package.created_at,
                 ),
             )
@@ -1052,6 +1094,10 @@ class CockpitRepository:
             approved_at=row["approved_at"],
             approval_rationale=row["approval_rationale"],
             overrides=json.loads(row["overrides_json"]),
+            declared_actor=row["declared_actor"],
+            authenticated_principal=row["authenticated_principal"],
+            auth_mechanism=row["auth_mechanism"],
+            human_confirmation_evidence=row["human_confirmation_evidence"],
             created_at=row["created_at"],
         )
 
@@ -1091,10 +1137,10 @@ class CockpitRepository:
             recorded_at=row["recorded_at"],
         )
 
-    # --- Discovered Candidates (Inventário Estrutural — ADR-013/014) ---
+    # --- Discovered Candidates (InventÃ¡rio Estrutural â€” ADR-013/014) ---
 
     def upsert_discovered_candidate(self, candidate: DiscoveredCandidate) -> DiscoveredCandidate:
-        """Persiste candidato sem duplicar; dismissed/promoted só reaparecem se excerpt_hash mudar."""
+        """Persiste candidato sem duplicar; dismissed/promoted sÃ³ reaparecem se excerpt_hash mudar."""
         now = utc_now_iso()
         with self.db.transaction() as conn:
             existing = conn.execute(
@@ -1142,7 +1188,7 @@ class CockpitRepository:
                 return candidate
 
             if existing["excerpt_hash"] == candidate.excerpt_hash:
-                # Trecho idêntico: preserva status atual (inclusive dismissed/promoted) sem duplicar
+                # Trecho idÃªntico: preserva status atual (inclusive dismissed/promoted) sem duplicar
                 if existing["source_hash"] != candidate.source_hash:
                     conn.execute(
                         "UPDATE discovered_candidates SET source_hash = ?, updated_at = ? WHERE id = ?",
@@ -1274,7 +1320,7 @@ class CockpitRepository:
         payload_edited: bool,
         review_duration_seconds: float | None,
     ) -> tuple[ContextItem, Evidence]:
-        """Persiste item, supersessão, evidência, vínculo e status do candidato em uma única transação."""
+        """Persiste item, supersessÃ£o, evidÃªncia, vÃ­nculo e status do candidato em uma Ãºnica transaÃ§Ã£o."""
         now = utc_now_iso()
         with self.db.transaction() as conn:
             conn.execute(
@@ -1378,7 +1424,7 @@ class CockpitRepository:
             )
             if updated.rowcount != 1:
                 raise sqlite3.IntegrityError(
-                    f"Candidato '{candidate_id}' não está mais em estado 'suggested'."
+                    f"Candidato '{candidate_id}' nÃ£o estÃ¡ mais em estado 'suggested'."
                 )
         return item, evidence
 
@@ -1405,3 +1451,2123 @@ class CockpitRepository:
             discovered_at=row["discovered_at"],
             updated_at=row["updated_at"],
         )
+
+    # --- AutorizaÃ§Ã£o granular append-only de recursos N3 (ADR-018) ---------------------
+
+    def record_skill_resource_authorization(
+        self, auth: SkillResourceAuthorization
+    ) -> SkillResourceAuthorization:
+        """Insere decisÃ£o humana append-only em skill_resource_authorizations."""
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO skill_resource_authorizations (
+                    id, project_id, skill_id, resource_path,
+                    authorized_skill_commit_sha, content_hash, state,
+                    decided_by, decided_at, rationale,
+                    declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    auth.id,
+                    auth.project_id,
+                    auth.skill_id,
+                    auth.resource_path,
+                    auth.authorized_skill_commit_sha,
+                    auth.content_hash,
+                    auth.state.value,
+                    auth.decided_by,
+                    auth.decided_at,
+                    auth.rationale,
+                    auth.declared_actor,
+                    auth.authenticated_principal,
+                    auth.auth_mechanism,
+                    auth.human_confirmation_evidence,
+                ),
+            )
+            seq = cur.lastrowid
+        return auth.model_copy(update={"seq": seq})
+
+    def record_skill_resource_revocation(
+        self, revocation: SkillResourceRevocation
+    ) -> SkillResourceRevocation:
+        """Insere revogaÃ§Ã£o append-only vinculada ao decision_id especÃ­fico."""
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO skill_resource_revocations (
+                    id, decision_id, revoked_by, revoked_at, rationale
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    revocation.id,
+                    revocation.decision_id,
+                    revocation.revoked_by,
+                    revocation.revoked_at,
+                    revocation.rationale,
+                ),
+            )
+            seq = cur.lastrowid
+        return revocation.model_copy(update={"seq": seq})
+
+    def list_skill_resource_authorizations(
+        self,
+        project_id: str,
+        skill_id: str,
+        resource_path: str,
+    ) -> list[SkillResourceAuthorization]:
+        """Retorna o histÃ³rico completo ordenado por seq ascendente."""
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM skill_resource_authorizations
+                WHERE project_id = ? AND skill_id = ? AND resource_path = ?
+                ORDER BY seq ASC
+                """,
+                (project_id, skill_id, resource_path),
+            ).fetchall()
+        return [
+            SkillResourceAuthorization(
+                seq=row["seq"],
+                id=row["id"],
+                project_id=row["project_id"],
+                skill_id=row["skill_id"],
+                resource_path=row["resource_path"],
+                authorized_skill_commit_sha=row["authorized_skill_commit_sha"],
+                content_hash=row["content_hash"],
+                state=ResourceAuthorizationState(row["state"]),
+                decided_by=row["decided_by"],
+                decided_at=row["decided_at"],
+                rationale=row["rationale"],
+                declared_actor=row["declared_actor"],
+                authenticated_principal=row["authenticated_principal"],
+                auth_mechanism=row["auth_mechanism"],
+                human_confirmation_evidence=row["human_confirmation_evidence"],
+            )
+            for row in rows
+        ]
+
+    def get_latest_skill_resource_authorization(
+        self,
+        project_id: str,
+        skill_id: str,
+        resource_path: str,
+        content_hash: str,
+    ) -> SkillResourceAuthorization | None:
+        """Retorna a decisÃ£o mais recente (por seq) para a identidade completa."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM skill_resource_authorizations
+                WHERE project_id = ? AND skill_id = ? AND resource_path = ? AND content_hash = ?
+                ORDER BY seq DESC
+                LIMIT 1
+                """,
+                (project_id, skill_id, resource_path, content_hash),
+            ).fetchone()
+        if not row:
+            return None
+        return SkillResourceAuthorization(
+            seq=row["seq"],
+            id=row["id"],
+            project_id=row["project_id"],
+            skill_id=row["skill_id"],
+            resource_path=row["resource_path"],
+            authorized_skill_commit_sha=row["authorized_skill_commit_sha"],
+            content_hash=row["content_hash"],
+            state=ResourceAuthorizationState(row["state"]),
+            decided_by=row["decided_by"],
+            decided_at=row["decided_at"],
+            rationale=row["rationale"],
+            declared_actor=row["declared_actor"],
+            authenticated_principal=row["authenticated_principal"],
+            auth_mechanism=row["auth_mechanism"],
+            human_confirmation_evidence=row["human_confirmation_evidence"],
+        )
+
+    def is_skill_resource_decision_revoked(self, decision_id: str) -> bool:
+        """Verifica se o decision_id especÃ­fico possui registro de revogaÃ§Ã£o."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM skill_resource_revocations WHERE decision_id = ? LIMIT 1",
+                (decision_id,),
+            ).fetchone()
+        return row is not None
+
+    def has_project_skill(self, project_id: str, skill_id: str) -> bool:
+        """Verifica se a skill estÃ¡ vinculada ao projeto em project_skills."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM project_skills WHERE project_id = ? AND skill_id = ? LIMIT 1",
+                (project_id, skill_id),
+            ).fetchone()
+        return row is not None
+
+    def revoke_latest_skill_resource_authorization_atomic(
+        self,
+        *,
+        project_id: str,
+        skill_id: str,
+        revocation: SkillResourceRevocation,
+    ) -> tuple[str, SkillResourceRevocation | None]:
+        """Verifica vÃ­nculo, vigÃªncia V2 (Ãºltimo seq) e grava revogaÃ§Ã£o atomicamente."""
+        try:
+            with self.db.immediate_transaction() as conn:
+                target = conn.execute(
+                    """
+                    SELECT id, resource_path, content_hash, state
+                    FROM skill_resource_authorizations
+                    WHERE id = ? AND project_id = ? AND skill_id = ?
+                    """,
+                    (revocation.decision_id, project_id, skill_id),
+                ).fetchone()
+                if not target:
+                    return "not_found", None
+
+                latest = conn.execute(
+                    """
+                    SELECT id, state FROM skill_resource_authorizations
+                    WHERE project_id = ? AND skill_id = ? AND resource_path = ? AND content_hash = ?
+                    ORDER BY seq DESC
+                    LIMIT 1
+                    """,
+                    (project_id, skill_id, target["resource_path"], target["content_hash"]),
+                ).fetchone()
+                if (
+                    not latest
+                    or latest["id"] != revocation.decision_id
+                    or latest["state"] != ResourceAuthorizationState.AUTHORIZED.value
+                ):
+                    return "conflict", None
+
+                already_revoked = conn.execute(
+                    "SELECT 1 FROM skill_resource_revocations WHERE decision_id = ? LIMIT 1",
+                    (revocation.decision_id,),
+                ).fetchone()
+                if already_revoked:
+                    return "conflict", None
+
+                cur = conn.execute(
+                    """
+                    INSERT INTO skill_resource_revocations (
+                        id, decision_id, revoked_by, revoked_at, rationale
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        revocation.id,
+                        revocation.decision_id,
+                        revocation.revoked_by,
+                        revocation.revoked_at,
+                        revocation.rationale,
+                    ),
+                )
+                seq = cur.lastrowid
+            return "revoked", revocation.model_copy(update={"seq": seq})
+        except sqlite3.IntegrityError as exc:
+            msg = str(exc)
+            if "skill_resource_revocations.decision_id" in msg or "idx_srr_decision_unique" in msg:
+                return "conflict", None
+            raise
+
+    # --- MissionEnvelopes (Entrega 2A) ---
+
+    @staticmethod
+    def _serialize_envelope_contract(envelope: MissionEnvelope) -> str:
+        return json.dumps(envelope.contract_payload(), sort_keys=True, ensure_ascii=False)
+
+    @staticmethod
+    def _row_to_mission_envelope(row: sqlite3.Row) -> MissionEnvelope:
+        contract = json.loads(row["contract_json"])
+        return MissionEnvelope.model_validate(
+            {
+                **contract,
+                "status": MissionEnvelopeStatus(row["status"]),
+                "envelope_hash": row["envelope_hash"],
+                "authorized_by": row["authorized_by"],
+                "authorized_at": row["authorized_at"],
+                "authorization_ref": row["authorization_ref"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+        )
+
+    @staticmethod
+    def _row_to_mission_envelope_transition(row: sqlite3.Row) -> MissionEnvelopeTransition:
+        return MissionEnvelopeTransition(
+            seq=row["seq"],
+            id=row["id"],
+            envelope_id=row["envelope_id"],
+            from_status=(
+                MissionEnvelopeStatus(row["from_status"])
+                if row["from_status"] is not None
+                else None
+            ),
+            to_status=MissionEnvelopeStatus(row["to_status"]),
+            actor=row["actor"],
+            decision_ref=row["decision_ref"],
+            reason=row["reason"],
+            recorded_at=row["recorded_at"],
+            declared_actor=row["declared_actor"],
+            authenticated_principal=row["authenticated_principal"],
+            auth_mechanism=row["auth_mechanism"],
+            human_confirmation_evidence=row["human_confirmation_evidence"],
+        )
+
+    def create_mission_envelope(
+        self,
+        envelope: MissionEnvelope,
+        initial_transition: MissionEnvelopeTransition,
+    ) -> MissionEnvelope:
+        contract_json = self._serialize_envelope_contract(envelope)
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO mission_envelopes (
+                    id, mission_id, envelope_version, supersedes_envelope_id,
+                    goal_id, project_id, base_ref, objective, contract_json,
+                    status, envelope_hash, authorized_by, authorized_at,
+                    authorization_ref, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    envelope.id,
+                    envelope.mission_id,
+                    envelope.envelope_version,
+                    envelope.supersedes_envelope_id,
+                    envelope.goal_id,
+                    envelope.project_id,
+                    envelope.base_ref,
+                    envelope.objective,
+                    contract_json,
+                    envelope.status.value,
+                    envelope.envelope_hash,
+                    envelope.authorized_by,
+                    envelope.authorized_at,
+                    envelope.authorization_ref,
+                    envelope.created_at,
+                    envelope.updated_at,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    initial_transition.id,
+                    initial_transition.envelope_id,
+                    initial_transition.from_status.value
+                    if initial_transition.from_status is not None
+                    else None,
+                    initial_transition.to_status.value,
+                    initial_transition.actor,
+                    initial_transition.decision_ref,
+                    initial_transition.reason,
+                    initial_transition.recorded_at,
+                ),
+            )
+        return envelope
+
+    def get_mission_envelope(self, envelope_id: str) -> MissionEnvelope | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM mission_envelopes WHERE id = ?",
+                (envelope_id,),
+            ).fetchone()
+            return self._row_to_mission_envelope(row) if row else None
+
+    def get_mission_envelope_by_version(
+        self, mission_id: str, envelope_version: int
+    ) -> MissionEnvelope | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM mission_envelopes WHERE mission_id = ? AND envelope_version = ?",
+                (mission_id, envelope_version),
+            ).fetchone()
+            return self._row_to_mission_envelope(row) if row else None
+
+    def list_mission_envelopes(
+        self,
+        project_id: str,
+        *,
+        mission_id: str | None = None,
+    ) -> list[MissionEnvelope]:
+        with self.db.transaction() as conn:
+            if mission_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mission_envelopes
+                    WHERE project_id = ? AND mission_id = ?
+                    ORDER BY envelope_version ASC
+                    """,
+                    (project_id, mission_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mission_envelopes
+                    WHERE project_id = ?
+                    ORDER BY created_at ASC, envelope_version ASC
+                    """,
+                    (project_id,),
+                ).fetchall()
+            return [self._row_to_mission_envelope(row) for row in rows]
+
+    def list_mission_envelope_transitions(
+        self, envelope_id: str
+    ) -> list[MissionEnvelopeTransition]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM mission_envelope_transitions
+                WHERE envelope_id = ?
+                ORDER BY seq ASC
+                """,
+                (envelope_id,),
+            ).fetchall()
+            return [self._row_to_mission_envelope_transition(row) for row in rows]
+
+    def update_draft_mission_envelope(self, envelope: MissionEnvelope) -> MissionEnvelope:
+        contract_json = self._serialize_envelope_contract(envelope)
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE mission_envelopes
+                SET base_ref = ?, objective = ?, contract_json = ?,
+                    envelope_hash = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    envelope.base_ref,
+                    envelope.objective,
+                    contract_json,
+                    envelope.envelope_hash,
+                    envelope.updated_at,
+                    envelope.id,
+                    MissionEnvelopeStatus.DRAFT.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {envelope.id} nÃ£o estÃ¡ em DRAFT ou foi alterado concorrentemente."
+                )
+        return envelope
+
+    def transition_mission_envelope(
+        self,
+        envelope_id: str,
+        *,
+        expected_from_status: MissionEnvelopeStatus,
+        new_status: MissionEnvelopeStatus,
+        transition: MissionEnvelopeTransition,
+        expected_envelope_hash: str | None = None,
+        envelope_hash: str | None = None,
+        authorized_by: str | None = None,
+        authorized_at: str | None = None,
+        authorization_ref: str | None = None,
+        updated_at: str | None = None,
+    ) -> MissionEnvelope:
+        if expected_from_status != MissionEnvelopeStatus.DRAFT and not (
+            expected_envelope_hash or ""
+        ).strip():
+            raise ValueError(
+                "expected_envelope_hash é obrigatório ao transitar envelope fora de DRAFT."
+            )
+        now = updated_at or utc_now_iso()
+        with self.db.transaction() as conn:
+            if expected_from_status == MissionEnvelopeStatus.DRAFT and not (
+                expected_envelope_hash or ""
+            ).strip():
+                cur = conn.execute(
+                    """
+                    UPDATE mission_envelopes
+                    SET status = ?,
+                        envelope_hash = COALESCE(?, envelope_hash),
+                        authorized_by = COALESCE(?, authorized_by),
+                        authorized_at = COALESCE(?, authorized_at),
+                        authorization_ref = COALESCE(?, authorization_ref),
+                        updated_at = ?
+                    WHERE id = ? AND status = ?
+                    """,
+                    (
+                        new_status.value,
+                        envelope_hash,
+                        authorized_by,
+                        authorized_at,
+                        authorization_ref,
+                        now,
+                        envelope_id,
+                        expected_from_status.value,
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE mission_envelopes
+                    SET status = ?,
+                        envelope_hash = COALESCE(?, envelope_hash),
+                        authorized_by = COALESCE(?, authorized_by),
+                        authorized_at = COALESCE(?, authorized_at),
+                        authorization_ref = COALESCE(?, authorization_ref),
+                        updated_at = ?
+                    WHERE id = ? AND status = ? AND envelope_hash = ?
+                    """,
+                    (
+                        new_status.value,
+                        envelope_hash,
+                        authorized_by,
+                        authorized_at,
+                        authorization_ref,
+                        now,
+                        envelope_id,
+                        expected_from_status.value,
+                        expected_envelope_hash,
+                    ),
+                )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {envelope_id} nÃ£o estÃ¡ mais em {expected_from_status.value}."
+                )
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at,
+                    declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    transition.id,
+                    transition.envelope_id,
+                    transition.from_status.value
+                    if transition.from_status is not None
+                    else None,
+                    transition.to_status.value,
+                    transition.actor,
+                    transition.decision_ref,
+                    transition.reason,
+                    transition.recorded_at,
+                    transition.declared_actor,
+                    transition.authenticated_principal,
+                    transition.auth_mechanism,
+                    transition.human_confirmation_evidence,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM mission_envelopes WHERE id = ?",
+                (envelope_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_mission_envelope(row)
+
+    def replan_mission_envelope(
+        self,
+        *,
+        old_envelope_id: str,
+        expected_from_status: MissionEnvelopeStatus,
+        supersession_transition: MissionEnvelopeTransition,
+        new_envelope: MissionEnvelope,
+        new_initial_transition: MissionEnvelopeTransition,
+        updated_at: str | None = None,
+    ) -> MissionEnvelope:
+        now = updated_at or utc_now_iso()
+        contract_json = self._serialize_envelope_contract(new_envelope)
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE mission_envelopes
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    MissionEnvelopeStatus.SUPERSEDED.value,
+                    now,
+                    old_envelope_id,
+                    expected_from_status.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {old_envelope_id} nÃ£o estÃ¡ mais em {expected_from_status.value}."
+                )
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    supersession_transition.id,
+                    supersession_transition.envelope_id,
+                    supersession_transition.from_status.value
+                    if supersession_transition.from_status is not None
+                    else None,
+                    supersession_transition.to_status.value,
+                    supersession_transition.actor,
+                    supersession_transition.decision_ref,
+                    supersession_transition.reason,
+                    supersession_transition.recorded_at,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO mission_envelopes (
+                    id, mission_id, envelope_version, supersedes_envelope_id,
+                    goal_id, project_id, base_ref, objective, contract_json,
+                    status, envelope_hash, authorized_by, authorized_at,
+                    authorization_ref, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_envelope.id,
+                    new_envelope.mission_id,
+                    new_envelope.envelope_version,
+                    new_envelope.supersedes_envelope_id,
+                    new_envelope.goal_id,
+                    new_envelope.project_id,
+                    new_envelope.base_ref,
+                    new_envelope.objective,
+                    contract_json,
+                    new_envelope.status.value,
+                    new_envelope.envelope_hash,
+                    new_envelope.authorized_by,
+                    new_envelope.authorized_at,
+                    new_envelope.authorization_ref,
+                    new_envelope.created_at,
+                    new_envelope.updated_at,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_initial_transition.id,
+                    new_initial_transition.envelope_id,
+                    new_initial_transition.from_status.value
+                    if new_initial_transition.from_status is not None
+                    else None,
+                    new_initial_transition.to_status.value,
+                    new_initial_transition.actor,
+                    new_initial_transition.decision_ref,
+                    new_initial_transition.reason,
+                    new_initial_transition.recorded_at,
+                ),
+            )
+        return new_envelope
+
+    # --- EngineeringMemory (Entrega 2B) ---
+
+    @staticmethod
+    def _serialize_memory_payload(entry: EngineeringMemoryEntry) -> str:
+        return json.dumps(
+            {
+                "context_text": entry.context_text,
+                "cause_text": entry.cause_text,
+                "fix_text": entry.fix_text,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+
+    @staticmethod
+    def _row_to_engineering_memory(row: sqlite3.Row) -> EngineeringMemoryEntry:
+        payload = json.loads(row["payload_json"])
+        return EngineeringMemoryEntry(
+            id=row["id"],
+            project_id=row["project_id"],
+            memory_type=EngineeringMemoryType(row["memory_type"]),
+            title=row["title"],
+            summary=row["summary"],
+            origin_kind=row["origin_kind"],
+            origin_ref=row["origin_ref"],
+            author=row["author"],
+            mission_id=row["mission_id"],
+            envelope_id=row["envelope_id"],
+            context_text=payload.get("context_text", ""),
+            cause_text=payload.get("cause_text", ""),
+            fix_text=payload.get("fix_text", ""),
+            applicability_scope=json.loads(row["scope_json"]),
+            tags=json.loads(row["tags_json"]),
+            evidence_ids=json.loads(row["evidence_ids_json"]),
+            transient_env_failure=bool(row["transient_env_failure"]),
+            validity_status=MemoryValidityStatus(row["validity_status"]),
+            review_state=MemoryReviewState(row["review_state"]),
+            reviewed_by=row["reviewed_by"],
+            reviewed_at=row["reviewed_at"],
+            review_rationale=row["review_rationale"],
+            supersedes_memory_id=row["supersedes_memory_id"],
+            version=row["version"],
+            content_hash=row["content_hash"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_engineering_memory_event(row: sqlite3.Row) -> EngineeringMemoryEvent:
+        return EngineeringMemoryEvent(
+            seq=row["seq"],
+            id=row["id"],
+            memory_id=row["memory_id"],
+            event_type=row["event_type"],
+            from_validity=(
+                MemoryValidityStatus(row["from_validity"])
+                if row["from_validity"] is not None
+                else None
+            ),
+            to_validity=MemoryValidityStatus(row["to_validity"]),
+            from_review=(
+                MemoryReviewState(row["from_review"])
+                if row["from_review"] is not None
+                else None
+            ),
+            to_review=MemoryReviewState(row["to_review"]),
+            actor=row["actor"],
+            rationale=row["rationale"],
+            recorded_at=row["recorded_at"],
+        )
+
+    @staticmethod
+    def _insert_memory_event(conn: sqlite3.Connection, event: EngineeringMemoryEvent) -> None:
+        conn.execute(
+            """
+            INSERT INTO engineering_memory_events (
+                id, memory_id, event_type, from_validity, to_validity,
+                from_review, to_review, actor, rationale, recorded_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.id,
+                event.memory_id,
+                event.event_type,
+                event.from_validity.value if event.from_validity is not None else None,
+                event.to_validity.value,
+                event.from_review.value if event.from_review is not None else None,
+                event.to_review.value,
+                event.actor,
+                event.rationale,
+                event.recorded_at,
+            ),
+        )
+
+    def create_engineering_memory(
+        self,
+        entry: EngineeringMemoryEntry,
+        initial_event: EngineeringMemoryEvent,
+    ) -> EngineeringMemoryEntry:
+        payload_json = self._serialize_memory_payload(entry)
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO engineering_memory (
+                    id, project_id, memory_type, title, summary, origin_kind,
+                    origin_ref, author, mission_id, envelope_id, payload_json,
+                    tags_json, scope_json, evidence_ids_json, transient_env_failure,
+                    validity_status, review_state, reviewed_by, reviewed_at,
+                    review_rationale, supersedes_memory_id, version, content_hash,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.id,
+                    entry.project_id,
+                    entry.memory_type.value,
+                    entry.title,
+                    entry.summary,
+                    entry.origin_kind,
+                    entry.origin_ref,
+                    entry.author,
+                    entry.mission_id,
+                    entry.envelope_id,
+                    payload_json,
+                    json.dumps(entry.tags, ensure_ascii=False),
+                    json.dumps(entry.applicability_scope, ensure_ascii=False),
+                    json.dumps(entry.evidence_ids, ensure_ascii=False),
+                    1 if entry.transient_env_failure else 0,
+                    entry.validity_status.value,
+                    entry.review_state.value,
+                    entry.reviewed_by,
+                    entry.reviewed_at,
+                    entry.review_rationale,
+                    entry.supersedes_memory_id,
+                    entry.version,
+                    entry.content_hash,
+                    entry.created_at,
+                    entry.updated_at,
+                ),
+            )
+            self._insert_memory_event(conn, initial_event)
+        return entry
+
+    def get_engineering_memory(self, memory_id: str) -> EngineeringMemoryEntry | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM engineering_memory WHERE id = ?",
+                (memory_id,),
+            ).fetchone()
+            return self._row_to_engineering_memory(row) if row else None
+
+    def list_engineering_memories(self, project_id: str) -> list[EngineeringMemoryEntry]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM engineering_memory
+                WHERE project_id = ?
+                ORDER BY created_at ASC, version ASC
+                """,
+                (project_id,),
+            ).fetchall()
+            return [self._row_to_engineering_memory(row) for row in rows]
+
+    def list_engineering_memory_events(self, memory_id: str) -> list[EngineeringMemoryEvent]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM engineering_memory_events
+                WHERE memory_id = ?
+                ORDER BY seq ASC
+                """,
+                (memory_id,),
+            ).fetchall()
+            return [self._row_to_engineering_memory_event(row) for row in rows]
+
+    def transition_engineering_memory(
+        self,
+        memory_id: str,
+        *,
+        expected_validity: MemoryValidityStatus,
+        expected_review: MemoryReviewState,
+        new_validity: MemoryValidityStatus,
+        new_review: MemoryReviewState,
+        event: EngineeringMemoryEvent,
+        reviewed_by: str | None = None,
+        reviewed_at: str | None = None,
+        review_rationale: str | None = None,
+        updated_at: str | None = None,
+        require_evidence_project_id: str | None = None,
+        require_evidence_ids: tuple[str, ...] = (),
+    ) -> EngineeringMemoryEntry:
+        now = updated_at or utc_now_iso()
+        with self.db.transaction() as conn:
+            if require_evidence_project_id is not None and require_evidence_ids:
+                placeholders = ",".join("?" for _ in require_evidence_ids)
+                found_rows = conn.execute(
+                    f"""
+                    SELECT id FROM evidence
+                    WHERE project_id = ? AND id IN ({placeholders})
+                    """,
+                    (require_evidence_project_id, *require_evidence_ids),
+                ).fetchall()
+                found_ids = {r["id"] for r in found_rows}
+                missing = [eid for eid in require_evidence_ids if eid not in found_ids]
+                if missing:
+                    raise MissingEvidenceReferenceError(
+                        f"EvidÃªncias inexistentes ou de outro projeto na promoÃ§Ã£o: {missing}"
+                    )
+
+            cur = conn.execute(
+                """
+                UPDATE engineering_memory
+                SET validity_status = ?,
+                    review_state = ?,
+                    reviewed_by = COALESCE(?, reviewed_by),
+                    reviewed_at = COALESCE(?, reviewed_at),
+                    review_rationale = COALESCE(?, review_rationale),
+                    updated_at = ?
+                WHERE id = ? AND validity_status = ? AND review_state = ?
+                """,
+                (
+                    new_validity.value,
+                    new_review.value,
+                    reviewed_by,
+                    reviewed_at,
+                    review_rationale,
+                    now,
+                    memory_id,
+                    expected_validity.value,
+                    expected_review.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"EngineeringMemory {memory_id} mudou de estado concorrentemente."
+                )
+            self._insert_memory_event(conn, event)
+            row = conn.execute(
+                "SELECT * FROM engineering_memory WHERE id = ?",
+                (memory_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_engineering_memory(row)
+
+    def supersede_engineering_memory(
+        self,
+        *,
+        old_memory_id: str,
+        expected_validity: MemoryValidityStatus,
+        supersession_event: EngineeringMemoryEvent,
+        new_entry: EngineeringMemoryEntry,
+        new_initial_event: EngineeringMemoryEvent,
+        updated_at: str | None = None,
+    ) -> EngineeringMemoryEntry:
+        now = updated_at or utc_now_iso()
+        payload_json = self._serialize_memory_payload(new_entry)
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE engineering_memory
+                SET validity_status = ?, updated_at = ?
+                WHERE id = ? AND validity_status = ?
+                """,
+                (
+                    MemoryValidityStatus.SUPERSEDED.value,
+                    now,
+                    old_memory_id,
+                    expected_validity.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"EngineeringMemory {old_memory_id} nÃ£o estÃ¡ mais em {expected_validity.value}."
+                )
+            self._insert_memory_event(conn, supersession_event)
+            conn.execute(
+                """
+                INSERT INTO engineering_memory (
+                    id, project_id, memory_type, title, summary, origin_kind,
+                    origin_ref, author, mission_id, envelope_id, payload_json,
+                    tags_json, scope_json, evidence_ids_json, transient_env_failure,
+                    validity_status, review_state, reviewed_by, reviewed_at,
+                    review_rationale, supersedes_memory_id, version, content_hash,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_entry.id,
+                    new_entry.project_id,
+                    new_entry.memory_type.value,
+                    new_entry.title,
+                    new_entry.summary,
+                    new_entry.origin_kind,
+                    new_entry.origin_ref,
+                    new_entry.author,
+                    new_entry.mission_id,
+                    new_entry.envelope_id,
+                    payload_json,
+                    json.dumps(new_entry.tags, ensure_ascii=False),
+                    json.dumps(new_entry.applicability_scope, ensure_ascii=False),
+                    json.dumps(new_entry.evidence_ids, ensure_ascii=False),
+                    1 if new_entry.transient_env_failure else 0,
+                    new_entry.validity_status.value,
+                    new_entry.review_state.value,
+                    new_entry.reviewed_by,
+                    new_entry.reviewed_at,
+                    new_entry.review_rationale,
+                    new_entry.supersedes_memory_id,
+                    new_entry.version,
+                    new_entry.content_hash,
+                    new_entry.created_at,
+                    new_entry.updated_at,
+                ),
+            )
+            self._insert_memory_event(conn, new_initial_event)
+        return new_entry
+
+    # --- GoalPlans (Entrega 2C) ---
+
+    def _insert_mission_envelope_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        envelope: MissionEnvelope,
+        initial_transition: MissionEnvelopeTransition,
+    ) -> None:
+        contract_json = self._serialize_envelope_contract(envelope)
+        conn.execute(
+            """
+            INSERT INTO mission_envelopes (
+                id, mission_id, envelope_version, supersedes_envelope_id,
+                goal_id, project_id, base_ref, objective, contract_json,
+                status, envelope_hash, authorized_by, authorized_at,
+                authorization_ref, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                envelope.id,
+                envelope.mission_id,
+                envelope.envelope_version,
+                envelope.supersedes_envelope_id,
+                envelope.goal_id,
+                envelope.project_id,
+                envelope.base_ref,
+                envelope.objective,
+                contract_json,
+                envelope.status.value,
+                envelope.envelope_hash,
+                envelope.authorized_by,
+                envelope.authorized_at,
+                envelope.authorization_ref,
+                envelope.created_at,
+                envelope.updated_at,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO mission_envelope_transitions (
+                id, envelope_id, from_status, to_status, actor,
+                decision_ref, reason, recorded_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                initial_transition.id,
+                initial_transition.envelope_id,
+                initial_transition.from_status.value
+                if initial_transition.from_status is not None
+                else None,
+                initial_transition.to_status.value,
+                initial_transition.actor,
+                initial_transition.decision_ref,
+                initial_transition.reason,
+                initial_transition.recorded_at,
+            ),
+        )
+
+    def _hydrate_goal_plan(self, conn: sqlite3.Connection, row: sqlite3.Row) -> GoalPlan:
+        step_rows = conn.execute(
+            """
+            SELECT * FROM goal_plan_steps
+            WHERE plan_id = ?
+            ORDER BY step_order ASC
+            """,
+            (row["id"],),
+        ).fetchall()
+        steps = [
+            GoalPlanStep(
+                id=sr["id"],
+                plan_id=sr["plan_id"],
+                step_order=sr["step_order"],
+                step_key=sr["step_key"],
+                mission_id=sr["mission_id"],
+                envelope_id=sr["envelope_id"],
+                depends_on_mission_ids=json.loads(sr["depends_on_json"]),
+                status=sr["status"],
+            )
+            for sr in step_rows
+        ]
+        return GoalPlan(
+            id=row["id"],
+            project_id=row["project_id"],
+            goal_id=row["goal_id"],
+            objective=row["objective"],
+            package_id=row["package_id"],
+            planning_verdict=PlanningVerdict(row["planning_verdict"]),
+            verdict_reason=row["verdict_reason"],
+            budget=GoalBudget(
+                max_missions_per_goal=row["max_missions_per_goal"],
+                max_total_retries_per_goal=row["max_total_retries_per_goal"],
+                missions_created_count=row["missions_created_count"],
+                retries_used_count=row["retries_used_count"],
+            ),
+            status=GoalPlanStatus(row["status"]),
+            steps=steps,
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def _insert_goal_plan_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        plan: GoalPlan,
+        envelopes_with_transitions: list[tuple[MissionEnvelope, MissionEnvelopeTransition]],
+    ) -> GoalPlan:
+        if plan.budget.missions_created_count > 0:
+            used_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(missions_created_count), 0) AS used
+                FROM goal_plans
+                WHERE project_id = ? AND goal_id = ?
+                """,
+                (plan.project_id, plan.goal_id),
+            ).fetchone()
+            used_missions = int(used_row["used"]) if used_row is not None else 0
+            if used_missions + plan.budget.missions_created_count > plan.budget.max_missions_per_goal:
+                raise GoalBudgetExhaustedError(
+                    f"Orçamento compartilhado de missões excedido para goal {plan.goal_id!r}: "
+                    f"usadas={used_missions}, novas={plan.budget.missions_created_count}, "
+                    f"limite={plan.budget.max_missions_per_goal}."
+                )
+
+        conn.execute(
+            """
+            INSERT INTO goal_plans (
+                id, project_id, goal_id, objective, package_id,
+                planning_verdict, verdict_reason, max_missions_per_goal,
+                max_total_retries_per_goal, missions_created_count,
+                retries_used_count, status, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                plan.id,
+                plan.project_id,
+                plan.goal_id,
+                plan.objective,
+                plan.package_id,
+                plan.planning_verdict.value,
+                plan.verdict_reason,
+                plan.budget.max_missions_per_goal,
+                plan.budget.max_total_retries_per_goal,
+                plan.budget.missions_created_count,
+                plan.budget.retries_used_count,
+                plan.status.value,
+                plan.created_at,
+                plan.updated_at,
+            ),
+        )
+        for env, trans in envelopes_with_transitions:
+            self._insert_mission_envelope_in_tx(conn, env, trans)
+        for step in plan.steps:
+            conn.execute(
+                """
+                INSERT INTO goal_plan_steps (
+                    id, plan_id, step_order, step_key, mission_id,
+                    envelope_id, depends_on_json, status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    step.id,
+                    plan.id,
+                    step.step_order,
+                    step.step_key,
+                    step.mission_id,
+                    step.envelope_id,
+                    json.dumps(step.depends_on_mission_ids, ensure_ascii=False),
+                    step.status,
+                ),
+            )
+        return plan
+
+    def create_goal_plan_atomic(
+        self,
+        plan: GoalPlan,
+        envelopes_with_transitions: list[tuple[MissionEnvelope, MissionEnvelopeTransition]],
+    ) -> GoalPlan:
+        with self.db.immediate_transaction() as conn:
+            return self._insert_goal_plan_in_tx(conn, plan, envelopes_with_transitions)
+
+    def get_goal_plan(self, plan_id: str) -> GoalPlan | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM goal_plans WHERE id = ?",
+                (plan_id,),
+            ).fetchone()
+            return self._hydrate_goal_plan(conn, row) if row else None
+
+    def list_goal_plans(self, project_id: str) -> list[GoalPlan]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM goal_plans WHERE project_id = ? ORDER BY created_at ASC",
+                (project_id,),
+            ).fetchall()
+            return [self._hydrate_goal_plan(conn, row) for row in rows]
+
+    def replan_goal_plan_step_atomic(
+        self,
+        *,
+        plan_id: str,
+        step_id: str,
+        old_envelope_id: str,
+        expected_from_status: MissionEnvelopeStatus,
+        supersession_transition: MissionEnvelopeTransition,
+        new_envelope: MissionEnvelope,
+        new_initial_transition: MissionEnvelopeTransition,
+        updated_at: str | None = None,
+    ) -> tuple[GoalPlan, MissionEnvelope]:
+        now = updated_at or utc_now_iso()
+        with self.db.immediate_transaction() as conn:
+            cur_budget = conn.execute(
+                """
+                UPDATE goal_plans
+                SET retries_used_count = retries_used_count + 1,
+                    updated_at = ?
+                WHERE id = ? AND retries_used_count < max_total_retries_per_goal
+                """,
+                (now, plan_id),
+            )
+            if cur_budget.rowcount == 0:
+                raise GoalBudgetExhaustedError(
+                    f"GoalBudget esgotado ou GoalPlan {plan_id} inexistente para replanejamento."
+                )
+
+            cur_env = conn.execute(
+                """
+                UPDATE mission_envelopes
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    MissionEnvelopeStatus.SUPERSEDED.value,
+                    now,
+                    old_envelope_id,
+                    expected_from_status.value,
+                ),
+            )
+            if cur_env.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {old_envelope_id} nÃ£o estÃ¡ mais em {expected_from_status.value}."
+                )
+
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    supersession_transition.id,
+                    supersession_transition.envelope_id,
+                    supersession_transition.from_status.value
+                    if supersession_transition.from_status is not None
+                    else None,
+                    supersession_transition.to_status.value,
+                    supersession_transition.actor,
+                    supersession_transition.decision_ref,
+                    supersession_transition.reason,
+                    supersession_transition.recorded_at,
+                ),
+            )
+            self._insert_mission_envelope_in_tx(conn, new_envelope, new_initial_transition)
+
+            cur_step = conn.execute(
+                """
+                UPDATE goal_plan_steps
+                SET envelope_id = ?, status = ?
+                WHERE id = ? AND plan_id = ?
+                """,
+                (new_envelope.id, new_envelope.status.value, step_id, plan_id),
+            )
+            if cur_step.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"GoalPlanStep {step_id} nÃ£o encontrado no plano {plan_id}."
+                )
+
+            plan_row = conn.execute(
+                "SELECT * FROM goal_plans WHERE id = ?",
+                (plan_id,),
+            ).fetchone()
+            assert plan_row is not None
+            return self._hydrate_goal_plan(conn, plan_row), new_envelope
+
+    # --- Mission Executions (Entrega 3B) ---
+
+    @staticmethod
+    def _row_to_mission_execution(row: sqlite3.Row) -> MissionExecutionRecord:
+        return MissionExecutionRecord(
+            id=row["id"],
+            project_id=row["project_id"],
+            mission_id=row["mission_id"],
+            envelope_id=row["envelope_id"],
+            base_commit_sha=row["base_commit_sha"],
+            result_state_hash=row["result_state_hash"],
+            termination_state=row["termination_state"],
+            exit_code=row["exit_code"],
+            stdout=row["stdout"],
+            stderr=row["stderr"],
+            output_truncated=bool(row["output_truncated"]),
+            timed_out=bool(row["timed_out"]),
+            scope_allowed=bool(row["scope_allowed"]),
+            patch_discarded=bool(row["patch_discarded"]),
+            diff_text=row["diff_text"],
+            violations=json.loads(row["violations_json"]),
+            check_results=json.loads(row["check_results_json"]),
+            evidence_ids=json.loads(row["evidence_ids_json"]),
+            final_status=MissionEnvelopeStatus(row["final_status"]),
+            error_message=row["error_message"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+            declared_actor=row["declared_actor"],
+            authenticated_principal=row["authenticated_principal"],
+            auth_mechanism=row["auth_mechanism"],
+            human_confirmation_evidence=row["human_confirmation_evidence"],
+        )
+
+    def claim_mission_execution_atomic(
+        self,
+        envelope_id: str,
+        *,
+        expected_envelope_hash: str,
+        transition: MissionEnvelopeTransition,
+        record: MissionExecutionRecord,
+    ) -> tuple[MissionEnvelope, MissionExecutionRecord]:
+        if not expected_envelope_hash.strip():
+            raise ValueError("expected_envelope_hash é obrigatório para claim atômico.")
+        now = transition.recorded_at
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE mission_envelopes
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND status = ? AND envelope_hash = ?
+                """,
+                (
+                    MissionEnvelopeStatus.DISPATCHED.value,
+                    now,
+                    envelope_id,
+                    MissionEnvelopeStatus.AUTHORIZED.value,
+                    expected_envelope_hash,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {envelope_id} nÃ£o estÃ¡ mais em authorized."
+                )
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at,
+                    declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    transition.id,
+                    transition.envelope_id,
+                    transition.from_status.value if transition.from_status else None,
+                    transition.to_status.value,
+                    transition.actor,
+                    transition.decision_ref,
+                    transition.reason,
+                    transition.recorded_at,
+                    transition.declared_actor,
+                    transition.authenticated_principal,
+                    transition.auth_mechanism,
+                    transition.human_confirmation_evidence,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO mission_executions (
+                    id, project_id, mission_id, envelope_id, base_commit_sha,
+                    result_state_hash, termination_state, exit_code, stdout, stderr,
+                    output_truncated, timed_out, scope_allowed, patch_discarded,
+                    diff_text, violations_json, check_results_json, evidence_ids_json,
+                    final_status, error_message, started_at, finished_at,
+                    declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.id,
+                    record.project_id,
+                    record.mission_id,
+                    record.envelope_id,
+                    record.base_commit_sha,
+                    record.result_state_hash,
+                    record.termination_state,
+                    record.exit_code,
+                    record.stdout,
+                    record.stderr,
+                    int(record.output_truncated),
+                    int(record.timed_out),
+                    int(record.scope_allowed),
+                    int(record.patch_discarded),
+                    record.diff_text,
+                    json.dumps(record.violations),
+                    json.dumps(record.check_results),
+                    json.dumps(record.evidence_ids),
+                    record.final_status.value,
+                    record.error_message,
+                    record.started_at,
+                    record.finished_at,
+                    record.declared_actor,
+                    record.authenticated_principal,
+                    record.auth_mechanism,
+                    record.human_confirmation_evidence,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM mission_envelopes WHERE id = ?",
+                (envelope_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_mission_envelope(row), record
+
+    def finalize_mission_execution_atomic(
+        self,
+        record: MissionExecutionRecord,
+        *,
+        transition: MissionEnvelopeTransition,
+        evidence: Evidence | None = None,
+    ) -> MissionExecutionRecord:
+        """Persiste ``Evidence`` (opcional), ``mission_executions`` e ``DISPATCHED -> COMPLETED|INTERRUPTED`` atomicamente."""
+        now = transition.recorded_at
+        with self.db.transaction() as conn:
+            if evidence is not None:
+                conn.execute(
+                    """
+                    INSERT INTO evidence (
+                        id, project_id, source_type, locator, source_root, commit_sha,
+                        content_hash, observed_at, verification_method, notes,
+                        selector, excerpt_hash, revalidated_by, revalidated_at, previous_content_hash
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        evidence.id,
+                        evidence.project_id,
+                        evidence.source_type.value,
+                        evidence.locator,
+                        evidence.source_root,
+                        evidence.commit_sha,
+                        evidence.content_hash,
+                        evidence.observed_at,
+                        evidence.verification_method,
+                        evidence.notes,
+                        evidence.selector,
+                        evidence.excerpt_hash,
+                        evidence.revalidated_by,
+                        evidence.revalidated_at,
+                        evidence.previous_content_hash,
+                    ),
+                )
+
+            cur_exec = conn.execute(
+                """
+                UPDATE mission_executions
+                SET result_state_hash = ?, termination_state = ?, exit_code = ?,
+                    stdout = ?, stderr = ?, output_truncated = ?, timed_out = ?,
+                    scope_allowed = ?, patch_discarded = ?, diff_text = ?,
+                    violations_json = ?, check_results_json = ?, evidence_ids_json = ?,
+                    final_status = ?, error_message = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (
+                    record.result_state_hash,
+                    record.termination_state,
+                    record.exit_code,
+                    record.stdout,
+                    record.stderr,
+                    int(record.output_truncated),
+                    int(record.timed_out),
+                    int(record.scope_allowed),
+                    int(record.patch_discarded),
+                    record.diff_text,
+                    json.dumps(record.violations),
+                    json.dumps(record.check_results),
+                    json.dumps(record.evidence_ids),
+                    record.final_status.value,
+                    record.error_message,
+                    record.finished_at,
+                    record.id,
+                ),
+            )
+            if cur_exec.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionExecutionRecord {record.id} nÃ£o encontrado."
+                )
+
+            cur_env = conn.execute(
+                """
+                UPDATE mission_envelopes
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    transition.to_status.value,
+                    now,
+                    record.envelope_id,
+                    MissionEnvelopeStatus.DISPATCHED.value,
+                ),
+            )
+            if cur_env.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {record.envelope_id} nÃ£o estÃ¡ mais em dispatched."
+                )
+
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    transition.id,
+                    transition.envelope_id,
+                    transition.from_status.value if transition.from_status else None,
+                    transition.to_status.value,
+                    transition.actor,
+                    transition.decision_ref,
+                    transition.reason,
+                    transition.recorded_at,
+                ),
+            )
+        return record
+
+    def create_mission_execution(self, record: MissionExecutionRecord) -> MissionExecutionRecord:
+        with self.db.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO mission_executions (
+                    id, project_id, mission_id, envelope_id, base_commit_sha,
+                    result_state_hash, termination_state, exit_code, stdout, stderr,
+                    output_truncated, timed_out, scope_allowed, patch_discarded,
+                    diff_text, violations_json, check_results_json, evidence_ids_json,
+                    final_status, error_message, started_at, finished_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.id,
+                    record.project_id,
+                    record.mission_id,
+                    record.envelope_id,
+                    record.base_commit_sha,
+                    record.result_state_hash,
+                    record.termination_state,
+                    record.exit_code,
+                    record.stdout,
+                    record.stderr,
+                    int(record.output_truncated),
+                    int(record.timed_out),
+                    int(record.scope_allowed),
+                    int(record.patch_discarded),
+                    record.diff_text,
+                    json.dumps(record.violations),
+                    json.dumps(record.check_results),
+                    json.dumps(record.evidence_ids),
+                    record.final_status.value,
+                    record.error_message,
+                    record.started_at,
+                    record.finished_at,
+                ),
+            )
+        return record
+
+    def update_mission_execution(self, record: MissionExecutionRecord) -> MissionExecutionRecord:
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE mission_executions
+                SET result_state_hash = ?, termination_state = ?, exit_code = ?,
+                    stdout = ?, stderr = ?, output_truncated = ?, timed_out = ?,
+                    scope_allowed = ?, patch_discarded = ?, diff_text = ?,
+                    violations_json = ?, check_results_json = ?, evidence_ids_json = ?,
+                    final_status = ?, error_message = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (
+                    record.result_state_hash,
+                    record.termination_state,
+                    record.exit_code,
+                    record.stdout,
+                    record.stderr,
+                    int(record.output_truncated),
+                    int(record.timed_out),
+                    int(record.scope_allowed),
+                    int(record.patch_discarded),
+                    record.diff_text,
+                    json.dumps(record.violations),
+                    json.dumps(record.check_results),
+                    json.dumps(record.evidence_ids),
+                    record.final_status.value,
+                    record.error_message,
+                    record.finished_at,
+                    record.id,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionExecutionRecord {record.id} nÃ£o encontrado."
+                )
+        return record
+
+    def get_mission_execution(self, execution_id: str) -> MissionExecutionRecord | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM mission_executions WHERE id = ?",
+                (execution_id,),
+            ).fetchone()
+            return self._row_to_mission_execution(row) if row else None
+
+    def list_mission_executions(
+        self,
+        project_id: str,
+        *,
+        envelope_id: str | None = None,
+    ) -> list[MissionExecutionRecord]:
+        with self.db.transaction() as conn:
+            if envelope_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mission_executions
+                    WHERE project_id = ? AND envelope_id = ?
+                    ORDER BY started_at DESC
+                    """,
+                    (project_id, envelope_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mission_executions
+                    WHERE project_id = ?
+                    ORDER BY started_at DESC
+                    """,
+                    (project_id,),
+                ).fetchall()
+            return [self._row_to_mission_execution(row) for row in rows]
+
+    # --- Workspace Integrations (L3-3 / Contrato 4.4) ---
+
+    @staticmethod
+    def _row_to_workspace_integration(row: sqlite3.Row) -> WorkspaceIntegrationRecord:
+        return WorkspaceIntegrationRecord(
+            id=row["id"],
+            execution_id=row["execution_id"],
+            project_id=row["project_id"],
+            envelope_id=row["envelope_id"],
+            status=IntegrationStatus(row["status"]),
+            patch_hash=row["patch_hash"],
+            expected_base_commit_sha=row["expected_base_commit_sha"],
+            observed_head_sha=row["observed_head_sha"],
+            target_paths=json.loads(row["target_paths_json"]),
+            decided_by=row["decided_by"],
+            decision_ref=row["decision_ref"],
+            rationale=row["rationale"],
+            error_message=row["error_message"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_workspace_integration_event(row: sqlite3.Row) -> WorkspaceIntegrationEvent:
+        return WorkspaceIntegrationEvent(
+            seq=row["seq"],
+            id=row["id"],
+            integration_id=row["integration_id"],
+            execution_id=row["execution_id"],
+            action=row["action"],
+            from_status=IntegrationStatus(row["from_status"]) if row["from_status"] else None,
+            to_status=IntegrationStatus(row["to_status"]),
+            actor=row["actor"],
+            decision_ref=row["decision_ref"],
+            rationale=row["rationale"],
+            observed_head_sha=row["observed_head_sha"],
+            recorded_at=row["recorded_at"],
+            declared_actor=row["declared_actor"],
+            authenticated_principal=row["authenticated_principal"],
+            auth_mechanism=row["auth_mechanism"],
+            human_confirmation_evidence=row["human_confirmation_evidence"],
+        )
+
+    @staticmethod
+    def _insert_integration_event_in_tx(
+        conn: sqlite3.Connection, event: WorkspaceIntegrationEvent
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO workspace_integration_events (
+                id, integration_id, execution_id, action, from_status, to_status,
+                actor, decision_ref, rationale, observed_head_sha, recorded_at,
+                declared_actor, authenticated_principal,
+                auth_mechanism, human_confirmation_evidence
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.id,
+                event.integration_id,
+                event.execution_id,
+                event.action,
+                event.from_status.value if event.from_status else None,
+                event.to_status.value,
+                event.actor,
+                event.decision_ref,
+                event.rationale,
+                event.observed_head_sha,
+                event.recorded_at,
+                event.declared_actor,
+                event.authenticated_principal,
+                event.auth_mechanism,
+                event.human_confirmation_evidence,
+            ),
+        )
+
+    def get_workspace_integration_by_execution(
+        self, execution_id: str
+    ) -> WorkspaceIntegrationRecord | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM workspace_integrations WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            return self._row_to_workspace_integration(row) if row else None
+
+
+    def list_workspace_integration_events(
+        self, execution_id: str
+    ) -> list[WorkspaceIntegrationEvent]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM workspace_integration_events
+                WHERE execution_id = ?
+                ORDER BY seq ASC
+                """,
+                (execution_id,),
+            ).fetchall()
+            return [self._row_to_workspace_integration_event(row) for row in rows]
+
+    def upsert_workspace_integration_atomic(
+        self,
+        record: WorkspaceIntegrationRecord,
+        event: WorkspaceIntegrationEvent,
+        *,
+        allowed_from_statuses: set[IntegrationStatus],
+    ) -> WorkspaceIntegrationRecord:
+        """Cria ou transiciona o estado de integraÃ§Ã£o + evento append-only em uma transaÃ§Ã£o."""
+        with self.db.transaction() as conn:
+            existing = conn.execute(
+                "SELECT id, status FROM workspace_integrations WHERE execution_id = ?",
+                (record.execution_id,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO workspace_integrations (
+                        id, execution_id, project_id, envelope_id, status, patch_hash,
+                        expected_base_commit_sha, observed_head_sha, target_paths_json,
+                        decided_by, decision_ref, rationale, error_message, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.id,
+                        record.execution_id,
+                        record.project_id,
+                        record.envelope_id,
+                        record.status.value,
+                        record.patch_hash,
+                        record.expected_base_commit_sha,
+                        record.observed_head_sha,
+                        json.dumps(record.target_paths),
+                        record.decided_by,
+                        record.decision_ref,
+                        record.rationale,
+                        record.error_message,
+                        record.created_at,
+                        record.updated_at,
+                    ),
+                )
+                self._insert_integration_event_in_tx(conn, event)
+                return record
+
+            allowed_vals = [s.value for s in allowed_from_statuses]
+            placeholders = ", ".join("?" for _ in allowed_vals)
+            cur = conn.execute(
+                f"""
+                UPDATE workspace_integrations
+                SET status = ?, observed_head_sha = ?, target_paths_json = ?,
+                    decided_by = ?, decision_ref = ?, rationale = ?, error_message = ?,
+                    updated_at = ?
+                WHERE execution_id = ? AND status IN ({placeholders})
+                """,
+                (
+                    record.status.value,
+                    record.observed_head_sha,
+                    json.dumps(record.target_paths),
+                    record.decided_by,
+                    record.decision_ref,
+                    record.rationale,
+                    record.error_message,
+                    record.updated_at,
+                    record.execution_id,
+                    *allowed_vals,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"IntegraÃ§Ã£o da execuÃ§Ã£o {record.execution_id} nÃ£o estÃ¡ em estado elegÃ­vel "
+                    f"(atual={existing['status']!r})."
+                )
+            fixed_event = event.model_copy(
+                update={
+                    "integration_id": existing["id"],
+                    "from_status": IntegrationStatus(existing["status"]),
+                }
+            )
+            self._insert_integration_event_in_tx(conn, fixed_event)
+            row = conn.execute(
+                "SELECT * FROM workspace_integrations WHERE execution_id = ?",
+                (record.execution_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_workspace_integration(row) if row else None
+
+
+    def finalize_workspace_integration_atomic(
+        self,
+        execution_id: str,
+        *,
+        expected_from_status: IntegrationStatus,
+        new_status: IntegrationStatus,
+        observed_head_sha: str,
+        error_message: str,
+        event: WorkspaceIntegrationEvent,
+    ) -> WorkspaceIntegrationRecord:
+        """Finaliza transiÃ§Ã£o ``APPLYING -> APPLIED|DRIFT_BLOCKED|FAILED`` atomicamente."""
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE workspace_integrations
+                SET status = ?, observed_head_sha = ?, error_message = ?, updated_at = ?
+                WHERE execution_id = ? AND status = ?
+                """,
+                (
+                    new_status.value,
+                    observed_head_sha,
+                    error_message,
+                    event.recorded_at,
+                    execution_id,
+                    expected_from_status.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"IntegraÃ§Ã£o da execuÃ§Ã£o {execution_id} nÃ£o estÃ¡ mais em {expected_from_status.value}."
+                )
+            self._insert_integration_event_in_tx(conn, event)
+            row = conn.execute(
+                "SELECT * FROM workspace_integrations WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_workspace_integration(row) if row else None
+
+    def list_workspace_integrations(self, project_id: str) -> list[WorkspaceIntegrationRecord]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM workspace_integrations
+                WHERE project_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (project_id,),
+            ).fetchall()
+            return [self._row_to_workspace_integration(row) for row in rows]
+
+    # --- Evolution Snapshots (Etapa 4B) ---
+
+    @staticmethod
+    def _row_to_evolution_snapshot(row: sqlite3.Row) -> EvolutionSnapshot:
+        return EvolutionSnapshot(
+            id=row["id"],
+            project_id=row["project_id"],
+            version=row["version"],
+            label=row["label"],
+            notes=row["notes"],
+            actor=row["actor"],
+            captured_at=row["captured_at"],
+            snapshot_hash=row["snapshot_hash"],
+            metrics=json.loads(row["metrics_json"]),
+            state=json.loads(row["state_json"]),
+        )
+
+    @staticmethod
+    def _insert_evolution_snapshot_row(conn: sqlite3.Connection, snapshot: EvolutionSnapshot) -> None:
+        conn.execute(
+            """
+            INSERT INTO evolution_snapshots (
+                id, project_id, version, label, notes, actor, captured_at,
+                snapshot_hash, metrics_json, state_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                snapshot.id,
+                snapshot.project_id,
+                snapshot.version,
+                snapshot.label,
+                snapshot.notes,
+                snapshot.actor,
+                snapshot.captured_at,
+                snapshot.snapshot_hash,
+                json.dumps(snapshot.metrics, sort_keys=True, ensure_ascii=False),
+                json.dumps(snapshot.state, sort_keys=True, ensure_ascii=False),
+            ),
+        )
+
+    def create_evolution_snapshot(self, snapshot: EvolutionSnapshot) -> EvolutionSnapshot:
+        with self.db.transaction() as conn:
+            self._insert_evolution_snapshot_row(conn, snapshot)
+        return snapshot
+
+    def capture_evolution_snapshot_atomic(
+        self,
+        project_id: str,
+        builder_fn: Any,
+    ) -> EvolutionSnapshot:
+        """Captura todas as 6 dimensões + versão sequencial em uma única transação ``BEGIN IMMEDIATE``."""
+        with self.db.immediate_transaction() as conn:
+            prj_row = conn.execute(
+                "SELECT id FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+            if prj_row is None:
+                raise KeyError(project_id)
+
+            ver_row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS next_ver FROM evolution_snapshots WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            next_version = int(ver_row["next_ver"])
+
+            dec_rows = conn.execute(
+                "SELECT * FROM decisions WHERE project_id = ? ORDER BY id ASC",
+                (project_id,),
+            ).fetchall()
+            decisions = [self._row_to_decision(r) for r in dec_rows]
+
+            mem_rows = conn.execute(
+                "SELECT * FROM engineering_memory WHERE project_id = ? ORDER BY id ASC, version ASC",
+                (project_id,),
+            ).fetchall()
+            memories = [self._row_to_engineering_memory(r) for r in mem_rows]
+
+            plan_rows = conn.execute(
+                "SELECT * FROM goal_plans WHERE project_id = ? ORDER BY id ASC",
+                (project_id,),
+            ).fetchall()
+            plans = [self._hydrate_goal_plan(conn, r) for r in plan_rows]
+
+            env_rows = conn.execute(
+                "SELECT * FROM mission_envelopes WHERE project_id = ? ORDER BY id ASC, envelope_version ASC",
+                (project_id,),
+            ).fetchall()
+            envelopes = [self._row_to_mission_envelope(r) for r in env_rows]
+
+            exec_rows = conn.execute(
+                "SELECT * FROM mission_executions WHERE project_id = ? ORDER BY id ASC",
+                (project_id,),
+            ).fetchall()
+            executions = [self._row_to_mission_execution(r) for r in exec_rows]
+
+            int_rows = conn.execute(
+                "SELECT * FROM workspace_integrations WHERE project_id = ? ORDER BY id ASC",
+                (project_id,),
+            ).fetchall()
+            integrations = [self._row_to_workspace_integration(r) for r in int_rows]
+
+            snapshot: EvolutionSnapshot = builder_fn(
+                next_version,
+                decisions,
+                memories,
+                plans,
+                envelopes,
+                executions,
+                integrations,
+            )
+            self._insert_evolution_snapshot_row(conn, snapshot)
+            return snapshot
+
+    def get_evolution_snapshot(self, snapshot_id: str) -> EvolutionSnapshot | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM evolution_snapshots WHERE id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            return self._row_to_evolution_snapshot(row) if row else None
+
+    def list_evolution_snapshots(self, project_id: str) -> list[EvolutionSnapshot]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM evolution_snapshots
+                WHERE project_id = ?
+                ORDER BY version DESC
+                """,
+                (project_id,),
+            ).fetchall()
+            return [self._row_to_evolution_snapshot(row) for row in rows]
+
+    # --- Operational Recommendation Decisions (Etapa 4C) ---
+
+    @staticmethod
+    def _row_to_recommendation_decision(row: sqlite3.Row) -> RecommendationDecisionRecord:
+        return RecommendationDecisionRecord(
+            seq=row["seq"],
+            id=row["id"],
+            project_id=row["project_id"],
+            recommendation_key=row["recommendation_key"],
+            action_kind=RecommendationActionKind(row["action_kind"]),
+            decision=RecommendationDecisionType(row["decision"]),
+            actor=row["actor"],
+            rationale=row["rationale"],
+            modifications=json.loads(row["modifications_json"]),
+            created_plan_id=row["created_plan_id"],
+            related_ids=json.loads(row["related_ids_json"]),
+            recorded_at=row["recorded_at"],
+        )
+
+    @staticmethod
+    def _ensure_recommendation_not_terminal(
+        conn: sqlite3.Connection,
+        project_id: str,
+        recommendation_key: str,
+    ) -> None:
+        existing_terminal = conn.execute(
+            """
+            SELECT id FROM operational_recommendation_decisions
+            WHERE project_id = ?
+              AND recommendation_key = ?
+              AND decision IN ('accepted', 'modified_and_accepted', 'rejected')
+            LIMIT 1
+            """,
+            (project_id, recommendation_key),
+        ).fetchone()
+        if existing_terminal is not None:
+            raise ValueError(
+                f"Recomendação {recommendation_key!r} já possui decisão terminal."
+            )
+
+    def _insert_recommendation_decision_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        record: RecommendationDecisionRecord,
+    ) -> RecommendationDecisionRecord:
+        self._ensure_recommendation_not_terminal(
+            conn, record.project_id, record.recommendation_key
+        )
+        cur = conn.execute(
+            """
+            INSERT INTO operational_recommendation_decisions (
+                id, project_id, recommendation_key, action_kind, decision,
+                actor, rationale, modifications_json, created_plan_id,
+                related_ids_json, recorded_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.id,
+                record.project_id,
+                record.recommendation_key,
+                record.action_kind.value,
+                record.decision.value,
+                record.actor,
+                record.rationale,
+                json.dumps(record.modifications, sort_keys=True, ensure_ascii=False),
+                record.created_plan_id,
+                json.dumps(record.related_ids, ensure_ascii=False),
+                record.recorded_at,
+            ),
+        )
+        return record.model_copy(update={"seq": cur.lastrowid})
+
+    def record_recommendation_decision_atomic(
+        self,
+        record: RecommendationDecisionRecord,
+    ) -> RecommendationDecisionRecord:
+        """Persiste decisão humana em ledger append-only com lock de estado terminal."""
+        with self.db.immediate_transaction() as conn:
+            return self._insert_recommendation_decision_in_tx(conn, record)
+
+    def create_goal_plan_with_recommendation_decision_atomic(
+        self,
+        plan: GoalPlan,
+        envelopes_with_transitions: list[tuple[MissionEnvelope, MissionEnvelopeTransition]],
+        record: RecommendationDecisionRecord,
+    ) -> RecommendationDecisionRecord:
+        """Persiste GoalPlan + envelopes DRAFT + decisão humana em uma única transação atômica."""
+        with self.db.immediate_transaction() as conn:
+            self._ensure_recommendation_not_terminal(
+                conn, record.project_id, record.recommendation_key
+            )
+            persisted_plan = self._insert_goal_plan_in_tx(conn, plan, envelopes_with_transitions)
+            return self._insert_recommendation_decision_in_tx(
+                conn,
+                record.model_copy(update={"created_plan_id": persisted_plan.id}),
+            )
+
+    def list_recommendation_decisions(
+        self, project_id: str
+    ) -> list[RecommendationDecisionRecord]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM operational_recommendation_decisions
+                WHERE project_id = ?
+                ORDER BY seq DESC
+                """,
+                (project_id,),
+            ).fetchall()
+            return [self._row_to_recommendation_decision(r) for r in rows]
+
+    def get_latest_recommendation_decision(
+        self,
+        project_id: str,
+        recommendation_key: str,
+    ) -> RecommendationDecisionRecord | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM operational_recommendation_decisions
+                WHERE project_id = ? AND recommendation_key = ?
+                ORDER BY seq DESC
+                LIMIT 1
+                """,
+                (project_id, recommendation_key),
+            ).fetchone()
+            return self._row_to_recommendation_decision(row) if row else None
+
+    def list_abandoned_executions(
+        self,
+        project_id: str | None = None,
+    ) -> list[MissionExecutionRecord]:
+        with self.db.transaction() as conn:
+            if project_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mission_executions
+                    WHERE project_id = ? AND final_status = ?
+                    ORDER BY started_at ASC
+                    """,
+                    (project_id, MissionEnvelopeStatus.DISPATCHED.value),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM mission_executions
+                    WHERE final_status = ?
+                    ORDER BY started_at ASC
+                    """,
+                    (MissionEnvelopeStatus.DISPATCHED.value,),
+                ).fetchall()
+            return [self._row_to_mission_execution(row) for row in rows]

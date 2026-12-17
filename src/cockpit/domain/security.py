@@ -60,6 +60,14 @@ def detect_secrets(value: Any, field_path: str = "root") -> list[SecretFinding]:
     return findings
 
 
+def redact_secrets(text: str) -> str:
+    """Substitui padrões comuns de segredos em texto livre por marcador sanitizado."""
+    redacted = text
+    for rule_name, pattern in _SECRET_PATTERNS:
+        redacted = pattern.sub(f"[REDACTED:{rule_name}]", redacted)
+    return redacted
+
+
 def canonical_json(data: Any) -> str:
     """Serializa qualquer estrutura JSON de forma determinística (chaves ordenadas, UTF-8)."""
     return json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))

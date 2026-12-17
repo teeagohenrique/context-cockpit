@@ -61,6 +61,30 @@ class Database:
 
             for ver, mig_path in sorted(pending, key=lambda pair: pair[0]):
                 sql = mig_path.read_text(encoding="utf-8")
+                if ver == 18:
+                    audit_tables = (
+                        "mission_envelope_transitions",
+                        "mission_executions",
+                        "workspace_integration_events",
+                        "skill_resource_authorizations",
+                        "packages",
+                    )
+                    audit_cols = (
+                        "declared_actor",
+                        "authenticated_principal",
+                        "auth_mechanism",
+                        "human_confirmation_evidence",
+                    )
+                    stmts: list[str] = []
+                    for tbl in audit_tables:
+                        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl});").fetchall()}
+                        if not cols:
+                            continue
+                        for col in audit_cols:
+                            if col not in cols:
+                                stmts.append(f"ALTER TABLE {tbl} ADD COLUMN {col} TEXT;")
+                    stmts.append("PRAGMA user_version = 18;")
+                    sql = "\n".join(stmts)
                 if ver == 8:
                     cols = {r[1] for r in conn.execute("PRAGMA table_info(evidence);").fetchall()}
                     if "notes" in cols:
@@ -152,6 +176,22 @@ PRAGMA user_version = 8;
             conn.commit()
         except Exception:
             conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def immediate_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Transação SQLite iniciada com BEGIN IMMEDIATE para serializar escritas concorrentes."""
+        conn = self.connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            yield conn
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
             raise
         finally:
             conn.close()

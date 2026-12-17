@@ -1,0 +1,663 @@
+"""Testes HTTP para as rotas L3 (Autorização e Execução Governada de MissionEnvelope)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from cockpit.api.app import create_app
+from cockpit.domain.enums import LifecycleState, MissionEnvelopeStatus, StageStatus
+from cockpit.domain.models import Decision, MissionExecutionRecord, Project, Stage
+from cockpit.harness.win_appcontainer import (
+    AppContainerConfig,
+    AppContainerResult,
+    ExecutionEvidence,
+    PhaseStatus,
+    TerminationState,
+)
+from cockpit.repositories.database import Database
+from cockpit.repositories.store import CockpitRepository
+from cockpit.services.mission_envelope import MissionEnvelopeService
+from cockpit.services.mission_executor import MissionExecutorService
+
+
+def _init_git_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "ci@cockpit.local"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Cockpit CI"], cwd=repo_dir, check=True)
+    (repo_dir / "src").mkdir(exist_ok=True)
+    (repo_dir / "src" / "app.py").write_text("print('base')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+
+def _seed_l3_fixture(tmp_path: Path) -> dict[str, str]:
+    db_path = tmp_path / "l3.db"
+    db = Database(db_path)
+    repo = CockpitRepository(db)
+
+    project = repo.create_project(Project(name="L3 API", north_star="Execução governada"))
+    other_project = repo.create_project(Project(name="Other", north_star="Outro"))
+    stage = repo.create_stage(
+        Stage(
+            project_id=project.id,
+            title="Etapa L3",
+            objective="Testar API L3",
+            status=StageStatus.ACTIVE,
+        )
+    )
+    other_stage = repo.create_stage(
+        Stage(
+            project_id=other_project.id,
+            title="Other Stage",
+            objective="Outro",
+            status=StageStatus.ACTIVE,
+        )
+    )
+
+    dec_ok = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Autorizar L3",
+            rationale="Aprovado",
+            author="lead",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    dec_revoked = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Revogada",
+            rationale="Revogada",
+            author="lead",
+            lifecycle_state=LifecycleState.REVOKED,
+        )
+    )
+    dec_other = repo.create_decision(
+        Decision(
+            project_id=other_project.id,
+            stage_id=other_stage.id,
+            statement="Outro projeto",
+            rationale="Outro",
+            author="lead",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+
+    env_svc = MissionEnvelopeService(repo)
+    env_draft = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="goal_l3",
+        base_ref="HEAD",
+        objective="Envelope em DRAFT",
+        allowed_write_paths=["src"],
+        acceptance_criteria=["pytest pass"],
+    )
+    env_val = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="goal_l3",
+        base_ref="HEAD",
+        objective="Atualizar src/app.py",
+        allowed_write_paths=["src"],
+        acceptance_criteria=["pytest pass"],
+    )
+    env_val = env_svc.validate_envelope(env_val.id, actor="validator")
+
+    repo_root = tmp_path / "repo"
+    _init_git_repo(repo_root)
+    repo.update_project_source_root(project.id, str(repo_root))
+
+    return {
+        "db_path": str(db_path),
+        "repo_root": str(repo_root),
+        "project_id": project.id,
+        "dec_ok_id": dec_ok.id,
+        "dec_revoked_id": dec_revoked.id,
+        "dec_other_id": dec_other.id,
+        "env_draft_id": env_draft.id,
+        "env_val_id": env_val.id,
+        "env_val_mission_id": env_val.mission_id,
+    }
+
+
+def _fake_runner(tmp_path: Path):
+    def _runner(
+        config: AppContainerConfig,
+        python_args: Sequence[str],
+        *,
+        working_subdir: str | None = None,
+        pre_execution_hook: Callable[[Path], None] | None = None,
+        post_execution_hook: Callable[[Path, AppContainerResult], None] | None = None,
+    ) -> AppContainerResult:
+        work_dir = tmp_path / "sandbox_work"
+        if work_dir.exists():
+            shutil.rmtree(work_dir)
+        process_cwd = work_dir / (working_subdir or "cwd")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if pre_execution_hook is not None:
+                pre_execution_hook(process_cwd)
+            (process_cwd / "src" / "app.py").write_text(
+                "print('executed_via_l3')\n", encoding="utf-8"
+            )
+            res = AppContainerResult(
+                exit_code=0,
+                stdout="L3_OK\n",
+                stderr="",
+                output_truncated=False,
+                timed_out=False,
+                termination_state=TerminationState.TERMINATION_CONFIRMED,
+                evidence=ExecutionEvidence(
+                    creation=PhaseStatus.VERIFIED,
+                    identity=PhaseStatus.VERIFIED,
+                    environment=PhaseStatus.VERIFIED,
+                    filesystem=PhaseStatus.VERIFIED,
+                    network=PhaseStatus.NOT_APPLICABLE,
+                    termination=TerminationState.TERMINATION_CONFIRMED,
+                    cleanup=PhaseStatus.VERIFIED,
+                ),
+                cleanup_errors=(),
+                profile_name="cockpit.ac.l3",
+                work_root=work_dir,
+                cwd=process_cwd,
+            )
+            if post_execution_hook is not None:
+                post_execution_hook(process_cwd, res)
+            return res
+        finally:
+            if work_dir.exists():
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+    return _runner
+
+
+def _auth_client(app: object) -> TestClient:
+    client = TestClient(app)
+    code = app.state.session_manager.initial_bootstrap_code
+    assert code is not None
+    resp = client.get(f"/?bootstrap={code}", follow_redirects=False)
+    assert resp.status_code == 303
+    return client
+
+
+def test_l3_authorize_happy_path_and_negative_cases(tmp_path: Path) -> None:
+    ids = _seed_l3_fixture(tmp_path)
+
+    with _auth_client(create_app(ids["db_path"])) as client:
+        # 422 extra="forbid"
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={
+                    "authorized_by": "lead",
+                    "authorization_ref": ids["dec_ok_id"],
+                    "extra_field": "bad",
+                },
+            ).status_code
+            == 422
+        )
+
+        # 404 envelope inexistente
+        assert (
+            client.post(
+                "/api/envelopes/env_missing/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+            ).status_code
+            == 404
+        )
+
+        # 409 envelope em DRAFT
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_draft_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+            ).status_code
+            == 409
+        )
+
+        # 409 dec_ revogada
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_revoked_id"]},
+            ).status_code
+            == 409
+        )
+
+        # 409 dec_ de outro projeto
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_other_id"]},
+            ).status_code
+            == 409
+        )
+
+        # 200 fluxo feliz VALIDATED -> AUTHORIZED
+        ok = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/authorize",
+            json={
+                "authorized_by": "lead",
+                "authorization_ref": ids["dec_ok_id"],
+                "rationale": "Aprovado para execução.",
+            },
+        )
+        assert ok.status_code == 200
+        assert ok.json()["status"] == MissionEnvelopeStatus.AUTHORIZED.value
+
+
+def test_l3_execute_disabled_503_happy_path_and_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _seed_l3_fixture(tmp_path)
+    monkeypatch.delenv("COCKPIT_HARNESS_ENABLED", raising=False)
+
+    app = create_app(ids["db_path"])
+    with _auth_client(app) as client:
+        # 503 quando COCKPIT_HARNESS_ENABLED está desligado
+        res_off = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/execute",
+            json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+        )
+        assert res_off.status_code == 503
+
+        # Liga o gate + configura paths de ambiente + injeta executor determinístico
+        monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+        monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
+        monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+        monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+        repo = CockpitRepository(Database(ids["db_path"]))
+        app.state.l3_executor = MissionExecutorService(
+            repo, harness_runner=_fake_runner(tmp_path)
+        )
+
+        # 404 envelope inexistente
+        assert (
+            client.post(
+                "/api/envelopes/env_missing/execute",
+                json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+            ).status_code
+            == 404
+        )
+
+        # 422 repo_root inexistente
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/execute",
+                json={"repo_root": str(tmp_path / "missing_repo"), "python_args": ["-c", "pass"]},
+            ).status_code
+            == 422
+        )
+
+        # 409 envelope ainda não AUTHORIZED (está em VALIDATED)
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/execute",
+                json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+            ).status_code
+            == 409
+        )
+
+        # Autoriza e executa com sucesso -> COMPLETED
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+            ).status_code
+            == 200
+        )
+        exec_res = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/execute",
+            json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+        )
+        assert exec_res.status_code == 200
+        rec = exec_res.json()
+        assert rec["final_status"] == MissionEnvelopeStatus.COMPLETED.value
+        assert rec["scope_allowed"] is True
+        assert rec["patch_discarded"] is False
+        assert "executed_via_l3" in rec["diff_text"]
+        assert len(rec["evidence_ids"]) == 1
+
+        # Repositório principal intacto
+        assert (Path(ids["repo_root"]) / "src" / "app.py").read_text(encoding="utf-8") == "print('base')\n"
+
+
+def test_l3_execute_returns_503_on_non_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _seed_l3_fixture(tmp_path)
+    monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+    monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+    monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="posix", environ=os.environ))
+
+    with _auth_client(create_app(ids["db_path"])) as client:
+        res = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/execute",
+            json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+        )
+        assert res.status_code == 503
+        assert "unavailable on this platform" in res.json()["detail"]
+
+
+def test_l3_list_get_and_reconcile_executions(tmp_path: Path) -> None:
+    ids = _seed_l3_fixture(tmp_path)
+    repo = CockpitRepository(Database(ids["db_path"]))
+    abandoned = repo.create_mission_execution(
+        MissionExecutionRecord(
+            project_id=ids["project_id"],
+            mission_id=ids["env_val_mission_id"],
+            envelope_id=ids["env_val_id"],
+            base_commit_sha="deadbeef",
+            final_status=MissionEnvelopeStatus.DISPATCHED,
+        )
+    )
+
+    with _auth_client(create_app(ids["db_path"])) as client:
+        # 404 para IDs inexistentes
+        assert client.get("/api/projects/prj_missing/executions").status_code == 404
+        assert client.get("/api/executions/exe_missing").status_code == 404
+        assert client.post("/api/projects/prj_missing/executions/reconcile").status_code == 404
+
+        # Listagem com filtros e detalhe
+        list_res = client.get(
+            f"/api/projects/{ids['project_id']}/executions",
+            params={"mission_id": ids["env_val_mission_id"], "envelope_id": ids["env_val_id"]},
+        )
+        assert list_res.status_code == 200
+        assert [r["id"] for r in list_res.json()] == [abandoned.id]
+
+        det_res = client.get(f"/api/executions/{abandoned.id}")
+        assert det_res.status_code == 200
+        assert det_res.json()["final_status"] == MissionEnvelopeStatus.DISPATCHED.value
+
+        # Reconcile -> INTERRUPTED
+        rec_res = client.post(f"/api/projects/{ids['project_id']}/executions/reconcile")
+        assert rec_res.status_code == 200
+        assert len(rec_res.json()) == 1
+        assert rec_res.json()[0]["final_status"] == MissionEnvelopeStatus.INTERRUPTED.value
+
+
+def test_l3_workspace_integration_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ids = _seed_l3_fixture(tmp_path)
+    monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+    monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+
+    app = create_app(ids["db_path"])
+    repo = CockpitRepository(Database(ids["db_path"]))
+    app.state.l3_executor = MissionExecutorService(repo, harness_runner=_fake_runner(tmp_path))
+
+    with _auth_client(app) as client:
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+            ).status_code
+            == 200
+        )
+        exec_res = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/execute",
+            json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+        )
+        assert exec_res.status_code == 200
+        exec_id = exec_res.json()["id"]
+
+        # GET inicial (sem decisão ainda)
+        get0 = client.get(f"/api/executions/{exec_id}/integration")
+        assert get0.status_code == 200
+        assert get0.json() == {"integration": None, "events": []}
+
+        # 404 para execução inexistente e 422 extra="forbid"
+        assert client.get("/api/executions/exe_missing/integration").status_code == 404
+        assert (
+            client.post(
+                f"/api/executions/{exec_id}/integrate",
+                json={
+                    "action": "hold_for_review",
+                    "decided_by": "lead",
+                    "rationale": "ok",
+                    "diff_text": "forbidden",
+                },
+            ).status_code
+            == 422
+        )
+
+        # Hold -> HELD, depois Accept & Apply -> APPLIED
+        hold_res = client.post(
+            f"/api/executions/{exec_id}/integrate",
+            json={
+                "action": "hold_for_review",
+                "decided_by": "lead",
+                "rationale": "Analisando diff.",
+            },
+        )
+        assert hold_res.status_code == 200
+        assert hold_res.json()["integration"]["status"] == "held"
+
+        apply_res = client.post(
+            f"/api/executions/{exec_id}/integrate",
+            json={
+                "action": "accept_and_apply",
+                "decided_by": "lead",
+                "rationale": "Aplicar na working tree.",
+                "repo_root": ids["repo_root"],
+            },
+        )
+        assert apply_res.status_code == 200
+        assert apply_res.json()["integration"]["status"] == "applied"
+        assert len(apply_res.json()["events"]) == 3
+        assert (Path(ids["repo_root"]) / "src" / "app.py").read_text(encoding="utf-8") == (
+            "print('executed_via_l3')\n"
+        )
+
+        # Reaplicação -> 409
+        dup_res = client.post(
+            f"/api/executions/{exec_id}/integrate",
+            json={
+                "action": "accept_and_apply",
+                "decided_by": "lead",
+                "rationale": "Duplicado",
+                "repo_root": ids["repo_root"],
+            },
+        )
+        assert dup_res.status_code == 409
+
+        # Etapa 4A: GET /feedback-draft e POST /feedback
+        assert client.get("/api/executions/exe_missing/feedback-draft").status_code == 404
+        draft_res = client.get(f"/api/executions/{exec_id}/feedback-draft")
+        assert draft_res.status_code == 200
+        assert draft_res.json()["execution_id"] == exec_id
+        assert len(draft_res.json()["evidence_ids"]) == 1
+
+        # 422 extra="forbid" e segredo bloqueado sem vazamento
+        assert (
+            client.post(
+                f"/api/executions/{exec_id}/feedback",
+                json={"author": "lead", "extra": "bad"},
+            ).status_code
+            == 422
+        )
+        secret = "ghp_1234567890abcdefghijklmnopqrstuvwx99"
+        sec_res = client.post(
+            f"/api/executions/{exec_id}/feedback",
+            json={"author": "lead", "summary": f"leak {secret}"},
+        )
+        assert sec_res.status_code == 422
+        assert secret not in sec_res.text
+
+        # 201 cria memória CANDIDATE + UNREVIEWED e 409 em duplicidade
+        fb_res = client.post(
+            f"/api/executions/{exec_id}/feedback",
+            json={"author": "lead"},
+        )
+        assert fb_res.status_code == 201
+        assert fb_res.json()["validity_status"] == "candidate"
+        assert fb_res.json()["review_state"] == "unreviewed"
+
+        dup_fb = client.post(
+            f"/api/executions/{exec_id}/feedback",
+            json={"author": "lead"},
+        )
+        assert dup_fb.status_code == 409
+
+
+def test_l3_repo_root_validation_rejects_escape_outside_root_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cockpit.services.agent_gateway import AgentProposalResult, AgentProposalStatus
+
+    ids = _seed_l3_fixture(tmp_path)
+    outside_dir = tmp_path / "outside_repo"
+    _init_git_repo(outside_dir)
+    repo_path = Path(ids["repo_root"])
+    valid_subdir = repo_path / "src"
+
+    monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+    monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+
+    app = create_app(ids["db_path"])
+    repo = CockpitRepository(Database(ids["db_path"]))
+    app.state.l3_executor = MissionExecutorService(repo, harness_runner=_fake_runner(tmp_path))
+
+    class _FakeAdapter:
+        def propose(self, req):
+            return AgentProposalResult(
+                status=AgentProposalStatus.PROPOSAL_READY,
+                proposal_kind="draft_plan",
+                proposed_plan={"steps": ["ok"]},
+                sanitized_stdout="ok",
+                adapter_name="fake",
+                model=req.model,
+                request_hash="sha256:req",
+                output_hash="sha256:out",
+                started_at="2026-12-17T00:00:00+00:00",
+                finished_at="2026-12-17T00:00:01+00:00",
+            )
+
+    app.state.agent_adapter = _FakeAdapter()
+
+    with _auth_client(app) as client:
+        # Caminho válido dentro de project.source_root (subdiretório real) é aceito em /propose
+        prop_ok = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/propose",
+            json={"model": "ollama/qwen2.5-coder:3b", "repo_root": str(valid_subdir)},
+        )
+        assert prop_ok.status_code == 200
+
+        # Autoriza e executa no repo_root válido para obter execution_id
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+            ).status_code
+            == 200
+        )
+        exec_res = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/execute",
+            json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+        )
+        assert exec_res.status_code == 200
+        exec_id = exec_res.json()["id"]
+
+        # Traversal (..) e caminho fora da raiz são rejeitados com 422 em /propose, /execute e /integrate
+        traversal_path = str(repo_path / ".." / "outside_repo")
+        for bad_path in (traversal_path, str(outside_dir)):
+            assert (
+                client.post(
+                    f"/api/envelopes/{ids['env_val_id']}/propose",
+                    json={"model": "ollama/qwen2.5-coder:3b", "repo_root": bad_path},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    f"/api/envelopes/{ids['env_val_id']}/execute",
+                    json={"repo_root": bad_path, "python_args": ["-c", "pass"]},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    f"/api/executions/{exec_id}/integrate",
+                    json={
+                        "action": "accept_and_apply",
+                        "decided_by": "lead",
+                        "rationale": "Teste fora da raiz",
+                        "repo_root": bad_path,
+                    },
+                ).status_code
+                == 422
+            )
+
+        # Symlink (real se o SO permitir, ou simulado via is_symlink no Windows sem privilégio)
+        link_path = repo_path / "src_link"
+        created_real_symlink = False
+        try:
+            os.symlink(valid_subdir, link_path, target_is_directory=True)
+            created_real_symlink = True
+        except OSError:
+            link_path.mkdir(exist_ok=True)
+            orig_is_symlink = Path.is_symlink
+            monkeypatch.setattr(
+                Path,
+                "is_symlink",
+                lambda self: True if self.name == "src_link" else orig_is_symlink(self),
+            )
+
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/propose",
+                json={"model": "ollama/qwen2.5-coder:3b", "repo_root": str(link_path)},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/execute",
+                json={"repo_root": str(link_path), "python_args": ["-c", "pass"]},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                f"/api/executions/{exec_id}/integrate",
+                json={
+                    "action": "accept_and_apply",
+                    "decided_by": "lead",
+                    "rationale": "Teste symlink",
+                    "repo_root": str(link_path),
+                },
+            ).status_code
+            == 422
+        )
+        if not created_real_symlink:
+            monkeypatch.undo()
+
+        # Projeto sem source_root configurada falha fechado (422)
+        with repo.db.connect() as conn:
+            conn.execute(
+                "UPDATE projects SET source_root = NULL WHERE id = ?",
+                (ids["project_id"],),
+            )
+            conn.commit()
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/propose",
+                json={"model": "ollama/qwen2.5-coder:3b", "repo_root": ids["repo_root"]},
+            ).status_code
+            == 422
+        )

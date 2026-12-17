@@ -1,0 +1,562 @@
+"""Rotas FastAPI para L3 (Autorização de MissionEnvelope e Execução Governada)."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import os
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from cockpit.api.session_auth import LocalSessionManager
+from cockpit.domain.enums import (
+    EngineeringMemoryType,
+    IntegrationDecisionAction,
+    LifecycleState,
+)
+from cockpit.domain.models import CommandSpec
+from cockpit.harness import (
+    AclPolicyError,
+    AppContainerConfig,
+    AppContainerExecutionError,
+    EnvContractError,
+    PathContainmentError,
+    resolve_harness_paths_from_env,
+)
+from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
+from cockpit.services.agent_proposal import AgentProposalService
+from cockpit.services.mission_envelope import (
+    EnvelopeIntegrityError,
+    EnvelopeNotFoundError,
+    EnvelopeStateError,
+    EnvelopeValidationError,
+    MissionEnvelopeService,
+)
+from cockpit.services.mission_executor import (
+    ExecutionIntegrityError,
+    ExecutionPreconditionError,
+    MissionExecutorService,
+)
+from cockpit.services.operational_feedback import (
+    FeedbackDuplicateError,
+    FeedbackNotFoundError,
+    FeedbackValidationError,
+    OperationalFeedbackService,
+)
+from cockpit.services.repo_root_guard import (
+    RepoRootValidationError,
+    resolve_trusted_repo_root,
+)
+from cockpit.services.workspace_integration import (
+    IntegrationConflictError,
+    IntegrationDriftError,
+    IntegrationNotFoundError,
+    IntegrationValidationError,
+    WorkspaceIntegrationError,
+    WorkspaceIntegrationService,
+)
+from cockpit.services.workspace_isolation import WorkspaceIsolationError
+
+
+class AuthorizeEnvelopeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    authorized_by: str = Field(min_length=1)
+    authorization_ref: str = Field(min_length=1)
+    rationale: str = Field(default="Autorização explícita de execução.", min_length=1)
+
+    @field_validator("authorized_by", "authorization_ref", "rationale")
+    @classmethod
+    def _reject_blank_or_nul(cls, value: str) -> str:
+        if "\x00" in value or not value.strip():
+            raise ValueError("Campo obrigatório não pode ser vazio nem conter NUL.")
+        return value
+
+
+class ProposeEnvelopeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = Field(min_length=1)
+    compiled_context: str | None = None
+    repo_root: str | None = None
+    timeout_seconds: int = Field(default=60, ge=1, le=300)
+
+
+class ExecuteEnvelopeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo_root: str = Field(min_length=1)
+    python_args: list[str] = Field(min_length=1)
+    actor: str = Field(default="executor", min_length=1)
+    check_commands: list[CommandSpec] = Field(default_factory=list)
+
+    @field_validator("repo_root", "actor")
+    @classmethod
+    def _reject_nul_and_blank(cls, value: str) -> str:
+        if "\x00" in value or not value.strip():
+            raise ValueError("Campo não pode ser vazio nem conter byte NUL.")
+        return value
+
+    @field_validator("python_args")
+    @classmethod
+    def _reject_nul_in_args(cls, args: list[str]) -> list[str]:
+        for arg in args:
+            if "\x00" in arg:
+                raise ValueError("python_args não pode conter byte NUL.")
+        return args
+
+
+class IntegrateExecutionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: IntegrationDecisionAction
+    decided_by: str = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    repo_root: str | None = None
+    decision_ref: str | None = None
+
+    @field_validator("decided_by", "rationale")
+    @classmethod
+    def _reject_blank_or_nul(cls, value: str) -> str:
+        if "\x00" in value or not value.strip():
+            raise ValueError("Campo obrigatório não pode ser vazio nem conter NUL.")
+        return value
+
+    @field_validator("repo_root", "decision_ref")
+    @classmethod
+    def _reject_nul_optional(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("Campo não pode conter byte NUL.")
+        return value
+
+
+class ReconcileIntegrationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo_root: str | None = None
+    actor: str = Field(default="reconciler", min_length=1)
+    rationale: str = Field(
+        default="Reconciliação após falha/interrupção na aplicação.", min_length=1
+    )
+
+    @field_validator("actor", "rationale")
+    @classmethod
+    def _reject_blank_or_nul(cls, value: str) -> str:
+        if "\x00" in value or not value.strip():
+            raise ValueError("Campo obrigatório não pode ser vazio nem conter NUL.")
+        return value
+
+    @field_validator("repo_root")
+    @classmethod
+    def _reject_nul_repo_root(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("repo_root não pode conter byte NUL.")
+        return value
+
+
+class RecordFeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    author: str = Field(min_length=1)
+    memory_type: EngineeringMemoryType | None = None
+    title: str | None = None
+    summary: str | None = None
+    applicability_scope: list[str] | None = None
+    tags: list[str] | None = None
+
+    @field_validator("author")
+    @classmethod
+    def _reject_blank_or_nul(cls, value: str) -> str:
+        if "\x00" in value or not value.strip():
+            raise ValueError("author não pode ser vazio nem conter NUL.")
+        return value
+
+
+def create_l3_router(
+    repo: CockpitRepository,
+    *,
+    harness_semaphore: threading.BoundedSemaphore,
+    harness_executor: concurrent.futures.ThreadPoolExecutor,
+    is_shutting_down: Callable[[], bool],
+    harness_acquire_timeout_seconds: float = 0.5,
+    harness_acquire_poll_seconds: float = 0.05,
+    session_manager: LocalSessionManager | None = None,
+) -> APIRouter:
+    """Cria APIRouter dedicado à L3 (autorização, execução e reconciliação)."""
+    router = APIRouter()
+    active_session_mgr = session_manager or LocalSessionManager()
+    envelope_svc = MissionEnvelopeService(repo)
+    default_executor_svc = MissionExecutorService(repo)
+    integration_svc = WorkspaceIntegrationService(repo)
+    feedback_svc = OperationalFeedbackService(repo)
+
+    def _get_executor(request: Request) -> MissionExecutorService:
+        custom = getattr(request.app.state, "l3_executor", None)
+        return custom if custom is not None else default_executor_svc
+
+    def _require_project(project_id: str) -> None:
+        if repo.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+    def _resolve_trusted_repo_root(project_id: str, raw_repo_root: str) -> Path:
+        """Valida e resolve repo_root contra a source_root confiável do projeto."""
+        project = repo.get_project(project_id)
+        trusted_source_root = project.source_root if project is not None else None
+        try:
+            return resolve_trusted_repo_root(trusted_source_root, raw_repo_root)
+        except RepoRootValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @router.post(
+        "/api/envelopes/{envelope_id}/propose",
+        dependencies=[Depends(active_session_mgr.require_session)],
+    )
+    def propose_envelope(
+        envelope_id: str,
+        body: ProposeEnvelopeRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        adapter = getattr(request.app.state, "agent_adapter", None)
+        if adapter is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Nenhum ExternalAgentAdapter configurado na aplicação.",
+            )
+        envelope = repo.get_mission_envelope(envelope_id)
+        if envelope is None:
+            raise HTTPException(status_code=404, detail="MissionEnvelope não encontrado.")
+        repo_path = (
+            _resolve_trusted_repo_root(envelope.project_id, body.repo_root)
+            if body.repo_root
+            else None
+        )
+        svc = AgentProposalService(repo, adapter)
+        try:
+            res = svc.generate_and_evaluate_proposal(
+                envelope_id,
+                model=body.model,
+                compiled_context=body.compiled_context,
+                repo_root=repo_path,
+                timeout_seconds=body.timeout_seconds,
+            )
+        except EnvelopeNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (EnvelopeStateError, EnvelopeIntegrityError, ConcurrentModificationError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (EnvelopeValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return res.model_dump(mode="json")
+
+    @router.post(
+        "/api/envelopes/{envelope_id}/authorize",
+        dependencies=[Depends(active_session_mgr.require_session)],
+    )
+    def authorize_envelope(
+        envelope_id: str,
+        body: AuthorizeEnvelopeRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        session_ctx = request.state.session_ctx
+        auth_ref = body.authorization_ref.strip()
+        if auth_ref.startswith("dec_"):
+            decision = repo.get_decision(auth_ref)
+            if decision is not None and decision.lifecycle_state != LifecycleState.APPROVED:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Decisão autorizadora {auth_ref!r} não está APPROVED.",
+                )
+        try:
+            env = envelope_svc.authorize_envelope(
+                envelope_id,
+                authorized_by=body.authorized_by,
+                authorization_ref=body.authorization_ref,
+                reason=body.rationale,
+                auth_audit=session_ctx.to_audit_dict(body.authorized_by),
+            )
+        except EnvelopeNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (EnvelopeStateError, EnvelopeIntegrityError, ConcurrentModificationError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except EnvelopeValidationError as exc:
+            msg = str(exc)
+            status = 409 if "Decisão autorizadora" in msg else 422
+            raise HTTPException(status_code=status, detail=msg) from exc
+        return env.model_dump()
+
+    @router.get("/api/projects/{project_id}/executions")
+    def list_project_executions(
+        project_id: str,
+        mission_id: str | None = None,
+        envelope_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        _require_project(project_id)
+        rows = repo.list_mission_executions(project_id, envelope_id=envelope_id)
+        if mission_id is not None:
+            rows = [r for r in rows if r.mission_id == mission_id]
+        return [r.model_dump() for r in rows]
+
+    @router.get("/api/executions/{execution_id}")
+    def get_execution(execution_id: str) -> dict[str, Any]:
+        rec = repo.get_mission_execution(execution_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Execução não encontrada.")
+        return rec.model_dump()
+
+    @router.post("/api/projects/{project_id}/executions/reconcile")
+    def reconcile_project_executions(
+        project_id: str,
+        request: Request,
+    ) -> list[dict[str, Any]]:
+        _require_project(project_id)
+        exec_svc = _get_executor(request)
+        reconciled = exec_svc.reconcile_abandoned_executions(project_id=project_id)
+        return [r.model_dump() for r in reconciled]
+
+    @router.post(
+        "/api/envelopes/{envelope_id}/execute",
+        dependencies=[Depends(active_session_mgr.require_session)],
+    )
+    async def execute_envelope(
+        envelope_id: str,
+        body: ExecuteEnvelopeRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        session_ctx = request.state.session_ctx
+        harness_enabled = (
+            os.environ.get("COCKPIT_HARNESS_ENABLED", "").strip().lower() in {"1", "true"}
+        )
+        if not harness_enabled:
+            raise HTTPException(status_code=503, detail="AppContainer harness is disabled")
+
+        if os.name != "nt":
+            raise HTTPException(
+                status_code=503, detail="AppContainer harness unavailable on this platform"
+            )
+
+        sandbox_root, python_exe = resolve_harness_paths_from_env()
+        if python_exe is None:
+            raise HTTPException(
+                status_code=503, detail="AppContainer harness runtime is not configured"
+            )
+
+        if is_shutting_down():
+            raise HTTPException(status_code=503, detail="AppContainer harness is shutting down")
+
+        envelope = repo.get_mission_envelope(envelope_id)
+        if envelope is None:
+            raise HTTPException(status_code=404, detail="MissionEnvelope não encontrado.")
+
+        repo_path = _resolve_trusted_repo_root(envelope.project_id, body.repo_root)
+
+        deadline = time.monotonic() + harness_acquire_timeout_seconds
+        acquired = harness_semaphore.acquire(blocking=False)
+        while not acquired and time.monotonic() < deadline:
+            await asyncio.sleep(harness_acquire_poll_seconds)
+            acquired = harness_semaphore.acquire(blocking=False)
+
+        if not acquired:
+            raise HTTPException(
+                status_code=429,
+                detail="Harness execution concurrency limit reached; retry shortly",
+            )
+
+        slot_lock = threading.Lock()
+        released = False
+
+        def release_once() -> None:
+            nonlocal released
+            with slot_lock:
+                if released:
+                    return
+                released = True
+            harness_semaphore.release()
+
+        def _on_done(fut: concurrent.futures.Future[Any]) -> None:
+            try:
+                if not fut.cancelled():
+                    fut.exception()
+            finally:
+                release_once()
+
+        exec_svc = _get_executor(request)
+        cfg = AppContainerConfig(
+            python_exe=python_exe,
+            sandbox_root=sandbox_root,
+            timeout_seconds=30.0,
+            max_output_bytes=262144,
+            active_process_limit=8,
+            job_memory_limit_bytes=512 * 1024 * 1024,
+        )
+
+        scheduled = False
+        try:
+            if is_shutting_down():
+                raise RuntimeError("Harness executor is shutting down")
+
+            cf_future = harness_executor.submit(
+                exec_svc.execute_envelope,
+                envelope_id,
+                repo_root=repo_path,
+                appcontainer_config=cfg,
+                python_args=body.python_args,
+                actor=body.actor,
+                check_commands=body.check_commands,
+                auth_audit=session_ctx.to_audit_dict(body.actor),
+            )
+            cf_future.add_done_callback(_on_done)
+            scheduled = True
+            rec = await asyncio.wrap_future(cf_future)
+        except (
+            ExecutionPreconditionError,
+            ExecutionIntegrityError,
+            EnvelopeStateError,
+            EnvelopeIntegrityError,
+            ConcurrentModificationError,
+        ) as exc:
+            if not scheduled:
+                release_once()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (WorkspaceIsolationError, ValueError) as exc:
+            if not scheduled:
+                release_once()
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (
+            AclPolicyError,
+            PathContainmentError,
+            EnvContractError,
+            AppContainerExecutionError,
+            OSError,
+            RuntimeError,
+        ) as exc:
+            if not scheduled:
+                release_once()
+            raise HTTPException(
+                status_code=503,
+                detail="AppContainer harness unavailable or failed policy verification",
+            ) from exc
+        except BaseException:
+            if not scheduled:
+                release_once()
+            raise
+
+        return rec.model_dump()
+
+    @router.get("/api/executions/{execution_id}/integration")
+    def get_execution_integration(execution_id: str) -> dict[str, Any]:
+        try:
+            rec, events = integration_svc.get_integration_state(execution_id)
+        except IntegrationNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "integration": rec.model_dump() if rec is not None else None,
+            "events": [ev.model_dump() for ev in events],
+        }
+
+    @router.post(
+        "/api/executions/{execution_id}/integrate",
+        dependencies=[Depends(active_session_mgr.require_session)],
+    )
+    def integrate_execution(
+        execution_id: str,
+        body: IntegrateExecutionRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        session_ctx = request.state.session_ctx
+        repo_path: Path | None = None
+        if body.repo_root:
+            execution = repo.get_mission_execution(execution_id)
+            if execution is None:
+                raise HTTPException(status_code=404, detail="Execução não encontrada.")
+            envelope = repo.get_mission_envelope(execution.envelope_id)
+            if envelope is None:
+                raise HTTPException(status_code=404, detail="MissionEnvelope não encontrado.")
+            repo_path = _resolve_trusted_repo_root(envelope.project_id, body.repo_root)
+        try:
+            rec, events = integration_svc.decide_and_integrate(
+                execution_id,
+                action=body.action,
+                decided_by=body.decided_by,
+                rationale=body.rationale,
+                repo_root=repo_path,
+                decision_ref=body.decision_ref,
+                auth_audit=session_ctx.to_audit_dict(body.decided_by),
+            )
+        except IntegrationNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (IntegrationConflictError, IntegrationDriftError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except IntegrationValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except WorkspaceIntegrationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "integration": rec.model_dump(),
+            "events": [ev.model_dump() for ev in events],
+        }
+
+    @router.post("/api/executions/{execution_id}/integration/reconcile")
+    def reconcile_execution_integration(
+        execution_id: str,
+        body: ReconcileIntegrationRequest | None = None,
+    ) -> dict[str, Any]:
+        repo_path = Path(body.repo_root) if (body is not None and body.repo_root) else None
+        actor = body.actor if body is not None else "reconciler"
+        rationale = (
+            body.rationale
+            if body is not None
+            else "Reconciliação após falha/interrupção na aplicação."
+        )
+        try:
+            rec, events = integration_svc.reconcile_integration(
+                execution_id,
+                actor=actor,
+                rationale=rationale,
+                repo_root=repo_path,
+            )
+        except IntegrationNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except IntegrationConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "integration": rec.model_dump(),
+            "events": [ev.model_dump() for ev in events],
+        }
+
+    @router.get("/api/executions/{execution_id}/feedback-draft")
+    def get_execution_feedback_draft(execution_id: str) -> dict[str, Any]:
+        try:
+            draft = feedback_svc.build_feedback_draft(execution_id)
+        except FeedbackNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return draft.model_dump()
+
+    @router.post("/api/executions/{execution_id}/feedback", status_code=201)
+    def record_execution_feedback(
+        execution_id: str,
+        body: RecordFeedbackRequest,
+    ) -> dict[str, Any]:
+        try:
+            entry = feedback_svc.record_feedback_candidate(
+                execution_id,
+                author=body.author,
+                memory_type=body.memory_type,
+                title=body.title,
+                summary=body.summary,
+                applicability_scope=body.applicability_scope,
+                tags=body.tags,
+            )
+        except FeedbackNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FeedbackDuplicateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except FeedbackValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return entry.model_dump()
+
+    return router

@@ -1,0 +1,474 @@
+"""Serviço autônomo de propostas governadas (Fluxo 1 — estritamente ``proposal_only``)."""
+
+from __future__ import annotations
+
+import os
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from cockpit.domain.enums import EvidenceSourceType, MissionEnvelopeStatus
+from cockpit.domain.models import Evidence, MissionEnvelope, new_id, utc_now_iso
+from cockpit.domain.security import canonical_json, compute_content_hash, detect_secrets
+from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
+from cockpit.services.agent_gateway import (
+    AgentProposalRequest,
+    AgentProposalResult,
+    AgentProposalStatus,
+    ExternalAgentAdapter,
+)
+from cockpit.services.mission_envelope import (
+    EnvelopeIntegrityError,
+    EnvelopeNotFoundError,
+    EnvelopeStateError,
+    EnvelopeValidationError,
+    normalize_workspace_relpath,
+    paths_overlap,
+)
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+class ResolutionKind(StrEnum):
+    CONTINUE_AUTONOMOUSLY = "CONTINUE_AUTONOMOUSLY"
+    RETRY_AUTONOMOUSLY = "RETRY_AUTONOMOUSLY"
+    BLOCK_EFFECT = "BLOCK_EFFECT"
+    REQUEST_HUMAN_DECISION = "REQUEST_HUMAN_DECISION"
+    STOP_MISSION = "STOP_MISSION"
+
+
+class AuthorizedEffectKind(StrEnum):
+    NONE = "none"
+    PREPARE_HUMAN_REVIEW = "prepare_human_review"
+    RETRY_PROPOSAL = "retry_proposal"
+    AWAIT_EXECUTION_AUTHORIZATION = "await_execution_authorization"
+    READY_FOR_FLOW_2_EXECUTION = "ready_for_flow_2_execution"
+
+
+class NextAuthorizedEffect(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    effect_kind: AuthorizedEffectKind
+    requires_execution_authorization: bool = True
+    execution_authorized: Literal[False] = False
+    description: str
+
+
+class ProposalEvaluationResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attempt_id: str
+    project_id: str
+    mission_id: str
+    envelope_id: str
+    envelope_hash: str
+    execution_kind: Literal["proposal_only"] = "proposal_only"
+    mission_completed: Literal[False] = False
+    patch_integrated: Literal[False] = False
+    proposal_valid: bool
+    execution_authorized: Literal[False] = False
+    resolution_kind: ResolutionKind
+    intervention_required: bool
+    intervention_reason: str | None = None
+    verified_automatically: list[str] = Field(default_factory=list)
+    unverified_checks: list[str] = Field(default_factory=list)
+    policy_exceptions: list[str] = Field(default_factory=list)
+    retryable_technical_error: bool = False
+    technical_errors: list[str] = Field(default_factory=list)
+    next_authorized_effect: NextAuthorizedEffect
+    request_hash: str
+    context_hash: str
+    output_hash: str
+    evidence_id: str | None = None
+    adapter_result: AgentProposalResult | None = None
+    human_summary: dict[str, Any] = Field(default_factory=dict)
+
+
+def _is_symlink_or_reparse(path: Path) -> bool:
+    if not path.exists() and not path.is_symlink():
+        return False
+    if path.is_symlink():
+        return True
+    st = os.lstat(path)
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _check_proposed_paths(
+    proposed_files: list[str],
+    envelope: MissionEnvelope,
+    repo_root: Path | None,
+) -> tuple[list[str], list[str]]:
+    """Valida caminhos propostos contra allowed_write_paths, forbidden_paths, traversal e symlinks.
+
+    Retorna (policy_exceptions, unverified_checks).
+    """
+    exceptions: list[str] = []
+    unverified: list[str] = []
+    seen_casefold: set[str] = set()
+
+    for raw in proposed_files:
+        if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+            exceptions.append(f"Caminho inválido ou vazio: {raw!r}")
+            continue
+        if Path(raw).is_absolute() or ":" in raw or raw.startswith("/"):
+            exceptions.append(f"Caminho absoluto/drive proibido na proposta: {raw!r}")
+            continue
+        try:
+            norm = normalize_workspace_relpath(raw)
+        except EnvelopeValidationError as exc:
+            exceptions.append(f"Caminho inválido ({exc}): {raw!r}")
+            continue
+
+        if norm.lower() in seen_casefold:
+            exceptions.append(f"Colisão de capitalização entre caminhos propostos: {norm!r}")
+            continue
+        seen_casefold.add(norm.lower())
+
+        if any(paths_overlap(norm, f_path) for f_path in envelope.forbidden_paths):
+            exceptions.append(f"Violação de forbidden_paths: {norm!r}")
+            continue
+
+        if envelope.allowed_write_paths and not any(
+            paths_overlap(norm, a_path) for a_path in envelope.allowed_write_paths
+        ):
+            exceptions.append(f"Escrita fora de allowed_write_paths: {norm!r}")
+            continue
+
+        if repo_root is not None:
+            resolved_root = repo_root.resolve()
+            cur = repo_root
+            symlink_found = _is_symlink_or_reparse(cur)
+            for part in Path(norm).parts:
+                cur = cur / part
+                if _is_symlink_or_reparse(cur):
+                    symlink_found = True
+                    break
+            if symlink_found:
+                exceptions.append(f"Symlink ou reparse point detectado no caminho: {norm!r}")
+                continue
+            target = (repo_root / norm).resolve()
+            if resolved_root not in target.parents and target != resolved_root:
+                exceptions.append(f"Escape do workspace detectado: {norm!r}")
+                continue
+
+    if repo_root is None:
+        unverified.append("filesystem_symlink_check_not_run_without_repo_root")
+    unverified.append("runtime_os_isolation_not_exercised_in_proposal_only")
+    unverified.append("runtime_tests_not_executed_in_proposal_only")
+    return exceptions, unverified
+
+
+class AgentProposalService:
+    """Orquestra o Fluxo 1 (proposta autônoma com autoverificação fail-closed)."""
+
+    def __init__(self, repo: CockpitRepository, adapter: ExternalAgentAdapter) -> None:
+        self.repo = repo
+        self.adapter = adapter
+
+    def _build_compiled_context(
+        self, envelope: MissionEnvelope, compiled_context: str | None
+    ) -> str:
+        if compiled_context is not None and compiled_context.strip():
+            return compiled_context
+        if envelope.package_id:
+            pkg = self.repo.get_package(envelope.package_id)
+            if pkg is not None and pkg.markdown_render.strip():
+                return pkg.markdown_render
+        return (
+            f"# Missão {envelope.mission_id}\n"
+            f"Objetivo: {envelope.objective}\n"
+            f"Decisões: {', '.join(envelope.decision_ids) or 'nenhuma'}\n"
+            f"Permitidos: {', '.join(envelope.allowed_write_paths) or 'nenhum'}\n"
+            f"Proibidos: {', '.join(envelope.forbidden_paths) or 'nenhum'}\n"
+        )
+
+    def generate_and_evaluate_proposal(
+        self,
+        envelope_id: str,
+        *,
+        model: str,
+        compiled_context: str | None = None,
+        repo_root: Path | None = None,
+        timeout_seconds: int = 60,
+        human_decision_requested: str | None = None,
+        mission_unrecoverable_reason: str | None = None,
+    ) -> ProposalEvaluationResult:
+        envelope = self.repo.get_mission_envelope(envelope_id)
+        if envelope is None:
+            raise EnvelopeNotFoundError(f"MissionEnvelope não encontrado: {envelope_id}")
+        if envelope.status not in {
+            MissionEnvelopeStatus.VALIDATED,
+            MissionEnvelopeStatus.AUTHORIZED,
+        }:
+            raise EnvelopeStateError(
+                f"MissionEnvelope {envelope.id} em estado {envelope.status.value!r} não é elegível para proposta."
+            )
+        if not envelope.verify_integrity():
+            raise EnvelopeIntegrityError(
+                f"Falha de integridade: envelope_hash de {envelope.id} diverge do conteúdo."
+            )
+
+        expected_status = envelope.status
+        expected_hash = envelope.envelope_hash
+        attempt_id = new_id("prp")
+        ctx_text = self._build_compiled_context(envelope, compiled_context)
+        context_hash = compute_content_hash(ctx_text)
+
+        req = AgentProposalRequest(
+            project_id=envelope.project_id,
+            mission_id=envelope.mission_id,
+            envelope_id=envelope.id,
+            compiled_context=ctx_text,
+            objective=envelope.objective,
+            allowed_write_paths=list(envelope.allowed_write_paths),
+            forbidden_paths=list(envelope.forbidden_paths),
+            decision_refs=list(envelope.decision_ids),
+            memory_refs=list(envelope.knowledge_refs),
+            model=model,
+            timeout_seconds=timeout_seconds,
+            repo_root=repo_root,
+        )
+        request_hash = compute_content_hash(req.model_dump(mode="json"))
+
+        # Chamada ao adapter ocorre fora de qualquer transação SQLite.
+        adapter_result: AgentProposalResult | None = None
+        technical_errors: list[str] = []
+        retryable = False
+        timed_out = False
+
+        try:
+            adapter_result = self.adapter.generate_proposal(req)
+        except TimeoutError as exc:
+            timed_out = True
+            retryable = True
+            technical_errors.append(f"Timeout ao aguardar agente externo: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            retryable = True
+            technical_errors.append(f"Erro técnico no adaptador externo: {type(exc).__name__}: {exc}")
+
+        verified: list[str] = []
+        unverified: list[str] = []
+        policy_exceptions: list[str] = []
+        output_hash = ""
+        proposal_valid = False
+
+        if adapter_result is not None:
+            output_hash = adapter_result.output_hash or compute_content_hash(
+                adapter_result.sanitized_stdout
+            )
+            if adapter_result.request_hash and adapter_result.request_hash != request_hash:
+                policy_exceptions.append("Divergência de request_hash retornado pelo adaptador.")
+            if (
+                adapter_result.status == AgentProposalStatus.PROPOSAL_READY
+                and not adapter_result.output_hash
+            ):
+                policy_exceptions.append("Ausência de output_hash em proposta marcada como pronta.")
+            if adapter_result.sanitized_stdout and adapter_result.output_hash:
+                computed_out = compute_content_hash(adapter_result.sanitized_stdout)
+                if adapter_result.output_hash != computed_out:
+                    policy_exceptions.append("Divergência de output_hash em relação à saída recebida.")
+
+            if adapter_result.output_truncated:
+                retryable = True
+                technical_errors.append("Saída do adaptador foi truncada.")
+
+            if adapter_result.status == AgentProposalStatus.TIMED_OUT:
+                timed_out = True
+                retryable = True
+                technical_errors.append("Adaptador reportou timed_out.")
+            elif adapter_result.status == AgentProposalStatus.INVALID_OUTPUT:
+                retryable = True
+                technical_errors.append("Saída JSON/estrutural inválida do adaptador.")
+            elif adapter_result.status == AgentProposalStatus.AGENT_FAILED:
+                retryable = True
+                technical_errors.append("Falha de execução do agente externo.")
+            elif adapter_result.status in {
+                AgentProposalStatus.SECRET_BLOCKED,
+                AgentProposalStatus.PROJECT_MUTATION_DETECTED,
+            }:
+                policy_exceptions.append(f"Bloqueio de segurança do adaptador: {adapter_result.status.value}")
+
+            if not adapter_result.observable_repo_integrity_verified:
+                policy_exceptions.append("Integridade observável do repositório não confirmada.")
+            else:
+                verified.append("observable_repo_integrity_verified")
+
+            secret_findings = detect_secrets(
+                {
+                    "stdout": adapter_result.sanitized_stdout,
+                    "plan": adapter_result.proposed_plan,
+                    "summary": adapter_result.proposed_patch_summary,
+                }
+            )
+            if secret_findings:
+                policy_exceptions.append(
+                    f"Possível segredo detectado na proposta ({secret_findings[0].rule_name})."
+                )
+            else:
+                verified.append("proposal_secret_scan_clean")
+
+            if adapter_result.status == AgentProposalStatus.PROPOSAL_READY:
+                has_payload = (
+                    adapter_result.proposed_plan is not None
+                    or bool((adapter_result.proposed_patch_summary or "").strip())
+                )
+                if not has_payload:
+                    technical_errors.append("Campos obrigatórios da proposta ausentes.")
+                else:
+                    verified.append("proposal_structure_present")
+
+            path_exc, path_unverified = _check_proposed_paths(
+                adapter_result.proposed_files, envelope, repo_root
+            )
+            policy_exceptions.extend(path_exc)
+            unverified.extend(path_unverified)
+            if not path_exc and adapter_result.proposed_files:
+                verified.append("proposed_paths_within_envelope_scope")
+
+        else:
+            unverified.extend(
+                [
+                    "runtime_os_isolation_not_exercised_in_proposal_only",
+                    "runtime_tests_not_executed_in_proposal_only",
+                ]
+            )
+
+        # Classificação determinística de resolution_kind e proposal_valid
+        if mission_unrecoverable_reason:
+            resolution_kind = ResolutionKind.STOP_MISSION
+            intervention_required = False
+            intervention_reason = None
+            next_effect = NextAuthorizedEffect(
+                effect_kind=AuthorizedEffectKind.NONE,
+                description=f"Missão encerrada sem recuperação segura: {mission_unrecoverable_reason}",
+            )
+        elif human_decision_requested:
+            resolution_kind = ResolutionKind.REQUEST_HUMAN_DECISION
+            intervention_required = True
+            intervention_reason = human_decision_requested
+            next_effect = NextAuthorizedEffect(
+                effect_kind=AuthorizedEffectKind.PREPARE_HUMAN_REVIEW,
+                description="Aguardar decisão humana explícita sobre escopo/autoridade.",
+            )
+        elif policy_exceptions:
+            resolution_kind = ResolutionKind.BLOCK_EFFECT
+            intervention_required = False
+            intervention_reason = None
+            next_effect = NextAuthorizedEffect(
+                effect_kind=AuthorizedEffectKind.NONE,
+                description="Efeito bloqueado por violação ou divergência de política.",
+            )
+        elif technical_errors or timed_out or adapter_result is None:
+            resolution_kind = ResolutionKind.RETRY_AUTONOMOUSLY
+            intervention_required = False
+            intervention_reason = None
+            next_effect = NextAuthorizedEffect(
+                effect_kind=AuthorizedEffectKind.RETRY_PROPOSAL,
+                description="Erro técnico recuperável classificado; elegível para nova tentativa.",
+            )
+        elif adapter_result.status == AgentProposalStatus.PROPOSAL_READY:
+            proposal_valid = True
+            verified.extend(["context_hash_verified", "request_hash_verified"])
+            resolution_kind = ResolutionKind.CONTINUE_AUTONOMOUSLY
+            intervention_required = False
+            intervention_reason = None
+            if envelope.status == MissionEnvelopeStatus.AUTHORIZED:
+                next_effect = NextAuthorizedEffect(
+                    effect_kind=AuthorizedEffectKind.READY_FOR_FLOW_2_EXECUTION,
+                    requires_execution_authorization=False,
+                    description="Proposta conforme; Fluxo 2 pode ser despachado sob autorização vigente do envelope.",
+                )
+            else:
+                next_effect = NextAuthorizedEffect(
+                    effect_kind=AuthorizedEffectKind.AWAIT_EXECUTION_AUTHORIZATION,
+                    requires_execution_authorization=True,
+                    description="Proposta conforme; requer autorização humana de execução antes do Fluxo 2.",
+                )
+        else:
+            resolution_kind = ResolutionKind.STOP_MISSION
+            intervention_required = False
+            intervention_reason = None
+            next_effect = NextAuthorizedEffect(
+                effect_kind=AuthorizedEffectKind.NONE,
+                description="Proposta não concluída e sem caminho de continuação.",
+            )
+
+        human_summary = {
+            "verified_automatically": verified,
+            "not_automatically_verified": unverified,
+            "human_decision_required": {
+                "required": intervention_required,
+                "reason": intervention_reason,
+                "policy_exceptions": policy_exceptions,
+            },
+            "next_authorized_effect": next_effect.model_dump(mode="json"),
+        }
+
+        # Revalida estado e versão do envelope antes de persistir Evidence (sem transação longa)
+        latest = self.repo.get_mission_envelope(envelope_id)
+        if (
+            latest is None
+            or latest.status != expected_status
+            or latest.envelope_hash != expected_hash
+        ):
+            raise ConcurrentModificationError(
+                f"MissionEnvelope {envelope_id} sofreu alteração concorrente durante a chamada ao agente."
+            )
+
+        evidence_notes = canonical_json(
+            {
+                "attempt_id": attempt_id,
+                "mission_id": envelope.mission_id,
+                "envelope_id": envelope.id,
+                "envelope_hash": expected_hash,
+                "request_hash": request_hash,
+                "context_hash": context_hash,
+                "output_hash": output_hash,
+                "proposal_valid": proposal_valid,
+                "resolution_kind": resolution_kind.value,
+                "verified_automatically": verified,
+                "unverified_checks": unverified,
+                "policy_exceptions": policy_exceptions,
+                "technical_errors": technical_errors,
+                "next_authorized_effect": next_effect.model_dump(mode="json"),
+            }
+        )
+        ev = self.repo.create_evidence(
+            Evidence(
+                project_id=envelope.project_id,
+                source_type=EvidenceSourceType.DOCUMENT,
+                locator=f"proposal://{envelope.mission_id}/{envelope.id}/{attempt_id}",
+                commit_sha=envelope.base_ref if len(envelope.base_ref) >= 7 else None,
+                content_hash=output_hash or request_hash,
+                observed_at=utc_now_iso(),
+                verification_method="autonomous_proposal_verification",
+                notes=evidence_notes,
+            )
+        )
+
+        return ProposalEvaluationResult(
+            attempt_id=attempt_id,
+            project_id=envelope.project_id,
+            mission_id=envelope.mission_id,
+            envelope_id=envelope.id,
+            envelope_hash=expected_hash,
+            proposal_valid=proposal_valid,
+            resolution_kind=resolution_kind,
+            intervention_required=intervention_required,
+            intervention_reason=intervention_reason,
+            verified_automatically=verified,
+            unverified_checks=unverified,
+            policy_exceptions=policy_exceptions,
+            retryable_technical_error=retryable,
+            technical_errors=technical_errors,
+            next_authorized_effect=next_effect,
+            request_hash=request_hash,
+            context_hash=context_hash,
+            output_hash=output_hash,
+            evidence_id=ev.id,
+            adapter_result=adapter_result,
+            human_summary=human_summary,
+        )

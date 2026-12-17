@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import html
 import json
 import math
+import re
 from typing import Any, Protocol
 
 from cockpit import COMPILER_VERSION, SCHEMA_VERSION
@@ -45,7 +47,61 @@ class CharDiv4Estimator:
         return max(1, math.ceil(len(text) / 4))
 
 
-def format_skill_payload(skill: Skill, level: IncludedLevel) -> dict[str, Any]:
+_UNTRUSTED_SKILL_CLOSE_RE = re.compile(r"</untrusted_skill>", re.IGNORECASE)
+_UNTRUSTED_RESOURCE_CLOSE_RE = re.compile(r"</untrusted_skill_resource>", re.IGNORECASE)
+
+
+def neutralize_untrusted_tag(text: str, tag_name: str) -> str:
+    """Neutraliza fechamentos da tag delimitadora de forma case-insensitive."""
+    if tag_name == "untrusted_skill":
+        return _UNTRUSTED_SKILL_CLOSE_RE.sub("&lt;/untrusted_skill&gt;", text)
+    if tag_name == "untrusted_skill_resource":
+        return _UNTRUSTED_RESOURCE_CLOSE_RE.sub("&lt;/untrusted_skill_resource&gt;", text)
+    pattern = re.compile(re.escape(f"</{tag_name}>"), re.IGNORECASE)
+    return pattern.sub(f"&lt;/{tag_name}&gt;", text)
+
+
+def format_skill_resource_block(skill_name: str, resource: dict[str, Any]) -> str:
+    """Formata bloco único de recurso N3 (compartilhado entre estimador e Markdown)."""
+    safe_skill = html.escape(skill_name, quote=True)
+    safe_path = html.escape(str(resource.get("path") or resource.get("name") or ""), quote=True)
+    safe_sha = html.escape(str(resource.get("sha256") or resource.get("content_hash") or ""), quote=True)
+    content = str(resource.get("content") or "")
+    safe_content = neutralize_untrusted_tag(content, "untrusted_skill_resource")
+    safe_content = neutralize_untrusted_tag(safe_content, "untrusted_skill")
+    return (
+        f'<untrusted_skill_resource skill="{safe_skill}" path="{safe_path}" sha256="{safe_sha}">\n'
+        f"{safe_content}\n"
+        "</untrusted_skill_resource>\n"
+    )
+
+
+def format_skill_block(skl: dict[str, Any]) -> str:
+    """Formata o bloco completo da skill (N1/N2/N3), compartilhado entre estimador e Markdown."""
+    lines: list[str] = [
+        f"### {skl['name']} (`{skl['included_level']}`)",
+        f"- **Descrição:** {skl['description']}",
+    ]
+    if not skl.get("body_included"):
+        lines.append(f"- **Aviso:** {skl.get('notice', 'Corpo integral N2 não enviado.')}")
+    else:
+        safe_name = html.escape(str(skl["name"]), quote=True)
+        safe_body = neutralize_untrusted_tag(str(skl["body_markdown"]), "untrusted_skill")
+        lines.append("")
+        lines.append(f'<untrusted_skill name="{safe_name}">')
+        lines.append(safe_body)
+        lines.append("</untrusted_skill>")
+        if skl.get("included_level") == IncludedLevel.N3.value:
+            for res in skl.get("selected_resources") or []:
+                lines.append(format_skill_resource_block(str(skl["name"]), res).rstrip("\n"))
+    return "\n".join(lines) + "\n"
+
+
+def format_skill_payload(
+    skill: Skill,
+    level: IncludedLevel,
+    selected_resources: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Serializa uma skill conforme o nível progressivo N1/N2/N3."""
     base: dict[str, Any] = {
         "id": skill.id,
@@ -62,7 +118,7 @@ def format_skill_payload(skill: Skill, level: IncludedLevel) -> dict[str, Any]:
     if level in (IncludedLevel.N2, IncludedLevel.N3):
         base["body_markdown"] = skill.body_markdown
     if level == IncludedLevel.N3:
-        base["resources"] = skill.resources
+        base["selected_resources"] = selected_resources if selected_resources is not None else []
     return base
 
 
@@ -79,6 +135,7 @@ def build_canonical_snapshot(
     included_skills: list[tuple[Skill, IncludedLevel]],
     candidates: list[CompilationCandidate],
     approval: dict[str, Any] | None = None,
+    included_skill_resources: dict[str, list[dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Constrói o snapshot canônico e calcula seu SHA-256 excluindo campos voláteis."""
     hard_facts = [
@@ -137,7 +194,11 @@ def build_canonical_snapshot(
         }
         for dec in included_decisions
     ]
-    skills_payload = [format_skill_payload(skill, level) for skill, level in included_skills]
+    resource_map = included_skill_resources or {}
+    skills_payload = [
+        format_skill_payload(skill, level, resource_map.get(skill.id))
+        for skill, level in included_skills
+    ]
 
     core_snapshot: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -306,17 +367,7 @@ def render_package_markdown(snapshot: dict[str, Any]) -> str:
         )
         lines.append("")
         for skl in snapshot["skills"]:
-            lines.append(f"### {skl['name']} (`{skl['included_level']}`)")
-            lines.append(f"- **Descrição:** {skl['description']}")
-            if not skl["body_included"]:
-                lines.append(f"- **Aviso:** {skl.get('notice', 'Corpo integral N2 não enviado.')}")
-            else:
-                lines.append("")
-                lines.append(f"<untrusted_skill name=\"{skl['name']}\">")
-                # Neutraliza tentativa da skill fechar o próprio bloco delimitador
-                safe_body = skl["body_markdown"].replace("</untrusted_skill>", "&lt;/untrusted_skill&gt;")
-                lines.append(safe_body)
-                lines.append("</untrusted_skill>")
+            lines.append(format_skill_block(skl).rstrip("\n"))
             lines.append("")
 
     return "\n".join(lines).strip() + "\n"

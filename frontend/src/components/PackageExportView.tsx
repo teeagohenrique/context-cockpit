@@ -9,7 +9,13 @@ import {
   ClipboardList,
   ListPlus,
 } from "lucide-react";
-import type { PackageDiff, PackageRecord } from "../types";
+import type {
+  PackageDiff,
+  PackageRecord,
+  SnapshotExcludedResource,
+  SnapshotSkillResource,
+} from "../types";
+import { humanReason } from "../utils/labels";
 import { useI18n } from "../contexts/I18nContext";
 
 interface Props {
@@ -43,6 +49,20 @@ export function PackageExportView({
   }
 
   const pkg = activePackage ?? packages[packages.length - 1];
+  const snapshotSkills = Array.isArray(pkg.snapshot?.skills)
+    ? (pkg.snapshot.skills as Array<{
+        id?: string;
+        name?: string;
+        selected_resources?: SnapshotSkillResource[];
+        excluded_resources?: SnapshotExcludedResource[];
+      }>)
+    : [];
+  const includedN3 = snapshotSkills.flatMap((s) =>
+    (s.selected_resources ?? []).map((r) => ({ skillName: s.name ?? s.id ?? "", ...r }))
+  );
+  const excludedN3 = snapshotSkills.flatMap((s) =>
+    (s.excluded_resources ?? []).map((r) => ({ skillName: s.name ?? s.id ?? "", ...r }))
+  );
   const content =
     format === "markdown" ? pkg.markdown_render : JSON.stringify(pkg.snapshot, null, 2);
 
@@ -247,6 +267,49 @@ export function PackageExportView({
       <pre className="max-h-[65vh] overflow-auto whitespace-pre-wrap break-words rounded-xl border border-borderSubtle bg-panel p-5 font-mono text-xs leading-relaxed text-ink-primary shadow-card">
         {content}
       </pre>
+
+      {(includedN3.length > 0 || excludedN3.length > 0) && (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className="rounded-xl border border-borderSubtle bg-panel p-4 text-xs shadow-card">
+            <p className="mb-2 font-semibold text-emerald-400">
+              {t.n3Resources.packageIncludedTitle} ({includedN3.length})
+            </p>
+            <ul className="space-y-1.5">
+              {includedN3.map((item) => (
+                <li
+                  key={`${item.skillName}-${item.resource_path}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded bg-canvas px-2.5 py-1.5"
+                >
+                  <span className="font-mono text-ink-primary">{item.resource_path}</span>
+                  <span className="font-mono text-[11px] text-ink-muted">
+                    {item.estimated_tokens ?? 0} tokens ·{" "}
+                    {(item.observed_skill_commit_sha ?? item.authorized_skill_commit_sha ?? "").slice(0, 7)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="rounded-xl border border-borderSubtle bg-panel p-4 text-xs shadow-card">
+            <p className="mb-2 font-semibold text-amber-400">
+              {t.n3Resources.packageExcludedTitle} ({excludedN3.length})
+            </p>
+            <ul className="space-y-1.5">
+              {excludedN3.map((item) => (
+                <li
+                  key={`${item.skillName}-${item.resource_path}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded bg-canvas px-2.5 py-1.5"
+                >
+                  <span className="font-mono text-ink-primary">{item.resource_path}</span>
+                  <span className="text-[11px] text-amber-300">
+                    {humanReason(item.reason_code)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
