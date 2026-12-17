@@ -226,9 +226,7 @@ def create_l3_router(
         trusted_prefix = (
             trusted_root_str if trusted_root_str.endswith(_OS_SEP) else trusted_root_str + _OS_SEP
         )
-        if os_path.normcase(candidate_real) != os_path.normcase(trusted_root_str) and not (
-            os_path.normcase(candidate_real).startswith(os_path.normcase(trusted_prefix))
-        ):
+        if candidate_real != trusted_root_str and not candidate_real.startswith(trusted_prefix):
             raise HTTPException(
                 status_code=422,
                 detail="repo_root fora da source_root autorizada do projeto.",
@@ -237,17 +235,18 @@ def create_l3_router(
         # Rejeita symlinks/reparse points no caminho informado pelo cliente
         try:
             trusted_abs = os_path.abspath(project.source_root)
+            trusted_abs_prefix = (
+                trusted_abs if trusted_abs.endswith(_OS_SEP) else trusted_abs + _OS_SEP
+            )
             candidate_abs = os_path.abspath(raw_repo_root)
-            if os_path.commonpath(
-                [os_path.normcase(trusted_abs), os_path.normcase(candidate_abs)]
-            ) != os_path.normcase(trusted_abs):
+            if candidate_abs != trusted_abs and not candidate_abs.startswith(trusted_abs_prefix):
                 raise HTTPException(
                     status_code=422,
                     detail="repo_root fora da source_root autorizada do projeto.",
                 )
             rel_from_abs = Path(os_path.relpath(candidate_abs, trusted_abs))
-            cur = trusted_root
-            if cur.is_symlink():
+            cur_str = trusted_root_str
+            if Path(cur_str).is_symlink():
                 raise HTTPException(
                     status_code=422,
                     detail="source_root não pode ser symlink.",
@@ -255,12 +254,18 @@ def create_l3_router(
             for part in rel_from_abs.parts:
                 if part in ("", "."):
                     continue
-                cur = cur / part
-                if cur.is_symlink():
+                next_str = os_path.abspath(os_path.join(cur_str, part))
+                if not next_str.startswith(trusted_prefix):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="repo_root fora da source_root autorizada do projeto.",
+                    )
+                if Path(next_str).is_symlink():
                     raise HTTPException(
                         status_code=422,
                         detail="repo_root não pode conter symlinks ou reparse points.",
                     )
+                cur_str = next_str
         except HTTPException:
             raise
         except (OSError, ValueError) as exc:

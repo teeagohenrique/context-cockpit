@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import os
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2 as httpx
 import pytest
@@ -69,7 +71,7 @@ def test_execute_python_success_and_production_defaults(
         return _fake_result()
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", fake_runner)
-    monkeypatch.setattr(app_module.os, "name", "nt")
+    monkeypatch.setattr(app_module, "os", SimpleNamespace(name="nt", environ=os.environ))
     with TestClient(create_app(tmp_path / "cockpit.db")) as client:
         resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
     assert resp.status_code == 200
@@ -93,7 +95,7 @@ def test_execute_python_preserves_termination_unconfirmed(
 ) -> None:
     monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "TRUE")
     monkeypatch.setenv("COCKPIT_PYTHON_EXE", r"C:\ProgramData\CockpitRuntime\python314\python.exe")
-    monkeypatch.setattr(app_module.os, "name", "nt")
+    monkeypatch.setattr(app_module, "os", SimpleNamespace(name="nt", environ=os.environ))
     monkeypatch.setattr(
         app_module,
         "run_python_in_appcontainer",
@@ -154,7 +156,7 @@ def test_execute_python_returns_503_when_runtime_missing_blank_or_non_windows(
     assert resp_blank.status_code == 503
 
     monkeypatch.setenv("COCKPIT_PYTHON_EXE", r"C:\ProgramData\CockpitRuntime\python314\python.exe")
-    monkeypatch.setattr(app_module.os, "name", "posix")
+    monkeypatch.setattr(app_module, "os", SimpleNamespace(name="posix", environ=os.environ))
     resp_posix = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
     assert resp_posix.status_code == 503
 
@@ -176,7 +178,7 @@ def test_execute_python_sanitizes_503_errors(
         raise exc
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", failing_runner)
-    monkeypatch.setattr(app_module.os, "name", "nt")
+    monkeypatch.setattr(app_module, "os", SimpleNamespace(name="nt", environ=os.environ))
     with TestClient(create_app(tmp_path / "cockpit.db")) as client:
         resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
     assert resp.status_code == 503
@@ -196,7 +198,7 @@ async def test_execute_python_semaphore_returns_429_when_saturated(
         return _fake_result()
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", slow_runner)
-    monkeypatch.setattr(app_module.os, "name", "nt")
+    monkeypatch.setattr(app_module, "os", SimpleNamespace(name="nt", environ=os.environ))
     app = create_app(tmp_path / "cockpit.db")
 
     transport = httpx.ASGITransport(app=app)
@@ -238,7 +240,7 @@ async def test_execute_python_cancellation_holds_slot_until_thread_finishes(
         return _fake_result()
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", controlled_runner)
-    monkeypatch.setattr(app_module.os, "name", "nt")
+    monkeypatch.setattr(app_module, "os", SimpleNamespace(name="nt", environ=os.environ))
     app = create_app(tmp_path / "cockpit.db")
 
     transport = httpx.ASGITransport(app=app)
@@ -303,7 +305,7 @@ async def test_execute_python_queued_cancellation_does_not_leak_semaphore(
         return _fake_result()
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", runner)
-    monkeypatch.setattr(app_module.os, "name", "nt")
+    monkeypatch.setattr(app_module, "os", SimpleNamespace(name="nt", environ=os.environ))
     app = create_app(tmp_path / "cockpit.db")
 
     transport = httpx.ASGITransport(app=app)
@@ -347,7 +349,7 @@ def test_execute_python_returns_503_during_or_after_shutdown(
 ) -> None:
     monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
     monkeypatch.setenv("COCKPIT_PYTHON_EXE", r"C:\ProgramData\CockpitRuntime\python314\python.exe")
-    monkeypatch.setattr(app_module.os, "name", "nt")
+    monkeypatch.setattr(app_module, "os", SimpleNamespace(name="nt", environ=os.environ))
     monkeypatch.setattr(
         app_module,
         "run_python_in_appcontainer",
