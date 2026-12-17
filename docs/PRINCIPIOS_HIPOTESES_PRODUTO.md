@@ -93,11 +93,27 @@ A recorrência deve ser observada pelo comportamento, não presumida a partir de
 
 ## 3. Princípios do produto
 
-### Princípio 1 — O Cockpit governa contexto, não agentes
+### Princípio 1 — Autonomia por padrão, governança contínua e separação de responsabilidades
 
-O núcleo do produto deve permanecer independente de modelos, agentes e runtimes específicos.
+> **Frase-guia:** *Autonomy by default. Continuous governance. Self-correction before escalation. Human intervention by exception.*
 
-A execução local e a execução por API são destinos possíveis. Nenhuma deve ser requisito obrigatório para utilizar as capacidades centrais de governança.
+O núcleo do produto permanece independente de modelos, agentes e runtimes específicos, separando explicitamente cinco responsabilidades:
+
+1. **Control Plane:** governança da missão, memória de engenharia, compilação determinística de contexto, políticas, decisões e trilha de evidências.
+2. **Agent Gateway:** contrato neutro de delegação e verificação autônoma de propostas (`AgentProposalService`, `ExternalAgentAdapter`), desacoplado de harnesses específicos.
+3. **Harness / Agent:** executor probabilístico e substituível que propõe mudanças ou executa tarefas dentro do escopo delegado.
+4. **Execution Runtime:** imposição operacional e isolamento de execução (no estado atual, AppContainer, `win_acl` e Win32 Job Objects no Windows; retorno intencional `503` para execução em plataformas não-Windows).
+5. **Human Operator:** direção estratégica, definição de políticas/limites e intervenção por exceção para decisões genuinamente humanas e integração final.
+
+Esta separação preserva cinco invariantes inegociáveis:
+
+- Autonomia operacional não equivale a aprovação implícita.
+- `intervention_required = False` não implica `execution_authorized = True`.
+- `proposal_valid = True` não implica `patch_integrated = True`.
+- Relevância, descoberta e recomendações não concedem autoridade.
+- Problemas técnicos corrigíveis com segurança dentro da política devem ser tratados autonomamente antes da escalada.
+
+A execução local e a execução por API são destinos possíveis; nenhuma deve ser requisito obrigatório para utilizar as capacidades centrais de governança.
 
 ### Princípio 2 — O Cockpit registra decisões, não presume execução
 

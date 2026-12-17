@@ -1,52 +1,111 @@
-# Cockpit de Contexto
+# Context Cockpit (`cockpit-context`)
 
 [![CI](https://github.com/teeagohenrique/context-cockpit/actions/workflows/ci.yml/badge.svg)](https://github.com/teeagohenrique/context-cockpit/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/teeagohenrique/context-cockpit/actions/workflows/codeql.yml/badge.svg)](https://github.com/teeagohenrique/context-cockpit/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/teeagohenrique/context-cockpit/badge)](https://scorecard.dev/viewer/?uri=github.com/teeagohenrique/context-cockpit)
 
-> **Estrela Guia:** Antes de gastar tokens, decidir o que a IA precisa saber e mostrar ao humano, em um mapa vivo, o caminho que ele pode escolher.
+> **Autonomy by default. Continuous governance. Self-correction before escalation. Human intervention by exception.**
 
-Camada local-first de governança de conhecimento para desenvolvimento assistido por IA. Organiza fatos rígidos, resumos narrativos, restrições, critérios de pronto, decisões humanas (mini-ADRs), evidências e skills em SQLite, compila deterministicamente duas rotas comparáveis (**Rota de Foco** e **Rota de Cobertura**) sob o mesmo teto de orçamento e gera snapshots imutáveis em JSON e Markdown.
+Context Cockpit is a **local-first engineering intelligence and context governance layer** for AI-assisted software development. It organizes verified project facts, architectural decisions (mini-ADRs), engineering memory, controlled mission plans, skill resources, and execution evidence in SQLite, compiles deterministic context routes (**Focus** vs. **Coverage**) under an explicit token budget, and enforces strict boundaries between context preparation, agent proposals, isolated execution, and human integration.
 
-## Documentação
-- [Especificação de Produto e Engenharia (v1.1)](docs/PRODUCT_SPEC.md)
-- [Modelo de Domínio e Contratos](docs/DOMAIN_MODEL.md)
-- [ADR-002 — Interface Web Local e Mapa Vivo](docs/ADR/ADR-002-interface-web-mapa-vivo.md)
-- [Avaliação do Marco 3](docs/evaluacao-marco-3.md) e [Avaliação do Marco 4A (`ADR-014`)](docs/evaluacao-marco-4a.md)
-- [Guia de Contribuição](CONTRIBUTING.md), [Código de Conduta](CODE_OF_CONDUCT.md) e [Política de Segurança](SECURITY.md)
+---
 
-## Como rodar localmente
+## Architecture & Flow Separation
 
-### Primeira instalação (uma única vez)
-```bash
-pip install -e ".[api,dev]"
-cd frontend && npm ci && npm run build && cd ..
+The system separates five responsibilities — **Control Plane**, **Agent Gateway**, **Harness / Agent**, **Execution Runtime**, and **Human Operator** — and keeps **`proposal_only`** strictly isolated from **Windows execution**:
+
+```mermaid
+flowchart LR
+  subgraph ControlPlane["Control Plane (Local-First Governance)"]
+    ME["MissionEnvelope"]
+    APS["AgentProposalService"]
+    EV["Evidence (SQLite)"]
+    ME --> APS
+    APS --> EV
+  end
+
+  subgraph Gateway["Flow 1: Proposal Only (No Code Execution / No Patch Integration)"]
+    AG["Agent Gateway (ExternalAgentAdapter)"]
+    EXT["External Harness / Agent"]
+    APS <--> AG
+    AG <--> EXT
+  end
+
+  subgraph Runtime["Flow 2: Execution Runtime (Windows-Only)"]
+    EXE["POST /api/envelopes/{id}/execute"]
+    AC["AppContainer + win_acl + Win32 Job Objects"]
+    INT["Human Integration Decision"]
+    EXE --> AC --> INT
+  end
 ```
-*(Opcional: para popular o cenário demonstrável `User Management API`, execute `python examples/user-management-api/seed.py`.)*
 
-### Iniciar no dia a dia (1 comando)
+- **Flow 1 (`proposal_only`):** `AgentProposalService` compiles governed context, delegates through the neutral `Agent Gateway` to an external harness/agent, validates scope/paths/secrets autonomously, and persists `Evidence`. External agents never call `AgentProposalService` directly, `proposal_only` never executes code, and `proposal_valid = True` never implies `patch_integrated = True`.
+- **Flow 2 (Execution Runtime):** Effective code execution requires an explicitly authorized `MissionEnvelope` and runs inside Windows isolation controls (`AppContainer`, `win_acl`, Win32 Job Objects). On non-Windows platforms, the execution route intentionally returns HTTP `503`.
+
+---
+
+## Visual Walkthrough (Synthetic Demo Project)
+
+| Engineering Memory & Decisions | Controlled Planning & MissionEnvelope | Signals & Evolution Snapshots |
+| :---: | :---: | :---: |
+| ![Engineering Memory and Decisions](docs/assets/01-memory-and-decisions.png) | ![Mission Envelope](docs/assets/02-mission-envelope.png) | ![Signals and Evolution](docs/assets/03-signals-evolution.png) |
+
+---
+
+## Quickstart (Local)
+
+### 1. Install dependencies & build frontend
+```bash
+python -m pip install -e ".[api,dev]"
+npm --prefix frontend ci
+npm --prefix frontend run build
+```
+
+*(Optional: populate the synthetic `User Management API` demo project with `python examples/user-management-api/seed.py`.)*
+
+### 2. Start the local server
 ```bash
 python -m cockpit --open
 ```
-*(Ou simplesmente `cockpit --open` após o `pip install -e ".[api,dev]"`.)*
 
-Por segurança, o servidor aceita exclusivamente endereços de loopback (`127.0.0.1`, `localhost` ou `::1`) e recusa qualquer `--host` externo, pois a API local não possui autenticação.
+- By default, the server binds exclusively to loopback (`127.0.0.1:8000`) and rejects non-loopback `--host` values.
+- `--open` opens the temporary, **single-use** bootstrap URL (`http://127.0.0.1:8000/?bootstrap=<code>`) printed in the terminal to establish an authenticated browser session.
+- Opening bare `http://127.0.0.1:8000` without the bootstrap URL or an active session cookie does **not** authenticate the browser; protected API routes fail closed with HTTP `401`.
 
-Acesse **http://127.0.0.1:8000** no navegador. Nenhuma API key de LLM é necessária.
+---
 
-## Backup e Restauração Local (Windows / SQLite)
-Todos os seus projetos, etapas, decisões, pacotes e resultados ficam em um único arquivo local: `data/cockpit.db` (ignorado pelo Git).
-- **Backup rápido (PowerShell):** encerre o servidor (`Ctrl+C`) e execute:
-  ```powershell
-  Copy-Item data\cockpit.db "data\cockpit-backup-$(Get-Date -Format yyyyMMdd-HHmm).db"
-  ```
-- **Restauração:** encerre o servidor e substitua `data\cockpit.db` pela cópia desejada.
-- **Migrações:** ao atualizar o repositório, o Cockpit aplica migrações SQLite automaticamente de forma atômica via `PRAGMA user_version`.
+## Security & Platform Boundaries
 
-## Testes e Lint
-```bash
-pytest -v --cov=cockpit --cov-fail-under=80
-ruff check src tests examples
-npm --prefix frontend test -- --run
-npm --prefix frontend run build
-```
+- **Local session trust boundary:** Ephemeral in-memory session manager, single-use `bootstrap_code`, `HttpOnly; SameSite=Strict` session cookie, logout revocation, CSRF/origin checks, loopback-only bind (`127.0.0.1`), and server-side audit fields. In the current local session mechanism, `human_confirmation_evidence` remains `None` (the session authenticates the local browser session, not independent physical human identity).
+- **Path & repository containment:** L3 `/propose`, `/execute`, and `/integrate` routes validate `repo_root` against `project.source_root` stored in SQLite (`repo_root_guard.py`), rejecting path traversal, out-of-root paths, and symlinks.
+- **Secret scanning:** `detect_secrets()` inspects outputs and payloads before persistence, without claiming full semantic data-classification coverage.
+- **Transactional SQLite persistence:** State, envelopes, transitions, and append-only audit events are persisted in `data/cockpit.db` with atomic migrations (`database/migrations/001`–`018`).
+- **Platform isolation scope:** `AppContainer`, `win_acl`, and Win32 Job Objects are **Windows-only** controls; non-Windows hosts intentionally return HTTP `503` on execution routes. Local OS isolation is defense-in-depth, not absolute, and cloud egress governance (`Stage 6.3`) is a future milestone.
+
+---
+
+## Maturity & Verification (`main` `6811bb8`)
+
+Verified on Ubuntu CI (`main` `6811bb8`):
+- **Backend:** `398` passed, `1` skipped (`83.83%` coverage, threshold `>= 80%`) via `pytest -v --cov=cockpit --cov-fail-under=80`
+- **Lint:** `ruff check src tests examples`
+- **Frontend:** `67` component tests (`17` test files) passed via `npm --prefix frontend test`, and `npm --prefix frontend run build` (`tsc && vite build`) passed
+
+Current roadmap status (see [ROADMAP](docs/ROADMAP.md)):
+- **Stage 5C (Local Comparative Evaluation):** Paused / Inconclusive due to local hardware limits.
+- **Stage 6.3 (Cloud Egress Governance):** Future milestone (`local_only` vs. `cloud_allowlisted`, pre-egress classification, physical exclusion of `forbidden_paths`, `egress_authorization_ref` <-> `context_hash` audit).
+- **Second harness / SQLite Knowledge Graph / RAG:** Future and conditional on empirical evidence from real-world usage.
+
+---
+
+## Documentation
+
+- [Product Vision](docs/VISION.md)
+- [Product Principles & Hypotheses](docs/PRINCIPIOS_HIPOTESES_PRODUTO.md)
+- [Strategic Roadmap & Maturity Matrix](docs/ROADMAP.md)
+- [Product & Engineering Spec](docs/PRODUCT_SPEC.md)
+- [Domain Model & Contracts](docs/DOMAIN_MODEL.md)
+- [Architecture Contracts](docs/architecture/CONTRACTS.md)
+- [Architecture Decision Records (`docs/ADR/`)](docs/ADR/)
+- [Security Policy](SECURITY.md)
+- [Contributing Guide](CONTRIBUTING.md)
