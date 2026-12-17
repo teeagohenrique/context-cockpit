@@ -3,11 +3,31 @@
 from __future__ import annotations
 
 import os
+import stat
+import sys
 from pathlib import Path
 
 
 class RepoRootValidationError(ValueError):
     """Erro determinístico quando ``repo_root`` viola contenção ou usa symlinks."""
+
+
+def _is_symlink_or_reparse_point(path: Path) -> bool:
+    """Detecta symlinks (POSIX/Windows) e junctions/reparse points no Windows."""
+    if path.is_symlink():
+        return True
+    if sys.platform == "win32" or os.name == "nt":
+        is_junction = getattr(path, "is_junction", None)
+        if callable(is_junction) and is_junction():
+            return True
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if getattr(st, "st_file_attributes", 0) & reparse_flag:
+            return True
+    return False
 
 
 def resolve_trusted_repo_root(
@@ -46,8 +66,8 @@ def resolve_trusted_repo_root(
 
         rel_from_abs = Path(os.path.relpath(candidate_abs, trusted_abs))
         cur_str = trusted_root_str
-        if Path(cur_str).is_symlink():
-            raise RepoRootValidationError("source_root não pode ser symlink.")
+        if _is_symlink_or_reparse_point(Path(cur_str)):
+            raise RepoRootValidationError("source_root não pode ser symlink ou reparse point.")
         for part in rel_from_abs.parts:
             if part in ("", "."):
                 continue
@@ -56,7 +76,7 @@ def resolve_trusted_repo_root(
                 raise RepoRootValidationError(
                     "repo_root fora da source_root autorizada do projeto."
                 )
-            if Path(next_str).is_symlink():
+            if _is_symlink_or_reparse_point(Path(next_str)):
                 raise RepoRootValidationError(
                     "repo_root não pode conter symlinks ou reparse points."
                 )
