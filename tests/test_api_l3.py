@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -261,6 +263,7 @@ def test_l3_execute_disabled_503_happy_path_and_failures(
 
         # Liga o gate + configura paths de ambiente + injeta executor determinístico
         monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+        monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
         monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
         monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
         repo = CockpitRepository(Database(ids["db_path"]))
@@ -319,6 +322,24 @@ def test_l3_execute_disabled_503_happy_path_and_failures(
         assert (Path(ids["repo_root"]) / "src" / "app.py").read_text(encoding="utf-8") == "print('base')\n"
 
 
+def test_l3_execute_returns_503_on_non_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _seed_l3_fixture(tmp_path)
+    monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+    monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+    monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="posix", environ=os.environ))
+
+    with TestClient(create_app(ids["db_path"])) as client:
+        res = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/execute",
+            json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+        )
+        assert res.status_code == 503
+        assert "unavailable on this platform" in res.json()["detail"]
+
+
 def test_l3_list_get_and_reconcile_executions(tmp_path: Path) -> None:
     ids = _seed_l3_fixture(tmp_path)
     repo = CockpitRepository(Database(ids["db_path"]))
@@ -360,6 +381,7 @@ def test_l3_list_get_and_reconcile_executions(tmp_path: Path) -> None:
 def test_l3_workspace_integration_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ids = _seed_l3_fixture(tmp_path)
     monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
     monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
     monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
 
