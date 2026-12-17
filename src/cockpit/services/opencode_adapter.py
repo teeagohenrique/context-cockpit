@@ -18,16 +18,20 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from enum import StrEnum
 from pathlib import Path
-from typing import Any, Literal, Protocol
-
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from typing import Any, Literal
 
 from cockpit.domain.models import utc_now_iso
 from cockpit.domain.security import compute_content_hash, detect_secrets, redact_secrets
+from cockpit.services.agent_gateway import (
+    AgentProposalRequest,
+    AgentProposalResult,
+    AgentProposalStatus,
+)
+from cockpit.services.agent_gateway import (
+    ExternalAgentAdapter as ExternalAgentAdapter,
+)
 
-_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@#\-]+$")
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?[ \t]*\r?\n(.*?)\r?\n```$", re.DOTALL | re.IGNORECASE)
 
 _SAFE_ENV_KEYS = (
@@ -51,98 +55,6 @@ class OpenCodeDisabledError(OpenCodeAdapterError):
 
 class OpenCodeBinaryNotFoundError(OpenCodeAdapterError):
     """Executável ``opencode`` não encontrado."""
-
-
-class AgentProposalStatus(StrEnum):
-    PROPOSAL_READY = "proposal_ready"
-    AGENT_FAILED = "agent_failed"
-    TIMED_OUT = "timed_out"
-    CANCELLED = "cancelled"
-    INVALID_OUTPUT = "invalid_output"
-    TERMINATION_UNCONFIRMED = "termination_unconfirmed"
-    SECRET_BLOCKED = "secret_blocked"
-    PROJECT_MUTATION_DETECTED = "project_mutation_detected"
-
-
-class AgentProposalRequest(BaseModel):
-    """Contrato de entrada imutável para solicitação de proposta a agente externo."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    project_id: str = Field(min_length=1)
-    mission_id: str | None = None
-    envelope_id: str | None = None
-    compiled_context: str = Field(min_length=1)
-    objective: str = Field(min_length=1)
-    allowed_write_paths: list[str] = Field(default_factory=list)
-    forbidden_paths: list[str] = Field(default_factory=list)
-    decision_refs: list[str] = Field(default_factory=list)
-    memory_refs: list[str] = Field(default_factory=list)
-    model: str = Field(min_length=1)
-    timeout_seconds: int = Field(default=60, ge=1, le=300)
-    max_output_bytes: int = Field(default=262_144, ge=1024, le=4_194_304)
-    repo_root: Path | None = None
-
-    @field_validator("project_id", "compiled_context", "objective")
-    @classmethod
-    def _reject_blank_or_nul(cls, value: str) -> str:
-        if "\x00" in value or not value.strip():
-            raise ValueError("Campo obrigatório não pode ser vazio nem conter NUL.")
-        return value
-
-    @field_validator("model")
-    @classmethod
-    def _validate_model(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned or cleaned.startswith("-") or not _MODEL_RE.fullmatch(cleaned):
-            raise ValueError(
-                "model inválido: deve corresponder a ^[A-Za-z0-9._:/@#\\-]+$ sem prefixo '-'."
-            )
-        return cleaned
-
-
-class AgentProposalResult(BaseModel):
-    """Contrato de saída não-executável retornado pelo adaptador externo."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    execution_kind: Literal["proposal_only"] = "proposal_only"
-    mission_completed: Literal[False] = False
-    patch_integrated: Literal[False] = False
-    observable_repo_integrity_verified: bool
-
-    status: AgentProposalStatus
-    termination_state: Literal[
-        "termination_confirmed", "termination_unconfirmed", "not_started"
-    ]
-    exit_code: int | None = None
-
-    proposal_kind: Literal["draft_plan", "patch_proposal", "none"] = "none"
-    proposed_plan: dict[str, Any] | None = None
-    proposed_patch_summary: str | None = None
-    proposed_files: list[str] = Field(default_factory=list)
-
-    sanitized_stdout: str = ""
-    sanitized_stderr: str = ""
-    output_truncated: bool = False
-    cleanup_verified: bool = True
-    cleanup_error: str = ""
-
-    adapter_name: str
-    cli_version: str = ""
-    model: str
-    request_hash: str
-    output_hash: str = ""
-    started_at: str
-    finished_at: str
-
-
-class ExternalAgentAdapter(Protocol):
-    """Protocolo desacoplado e reutilizável para adaptadores de agentes externos."""
-
-    adapter_name: str
-
-    def generate_proposal(self, request: AgentProposalRequest) -> AgentProposalResult: ...
 
 
 @dataclass(frozen=True)
