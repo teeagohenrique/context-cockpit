@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from typing import Literal
+from typing import Any, Literal
 
 from cockpit.domain.enums import (
     CandidateStatus,
@@ -41,6 +41,7 @@ from cockpit.domain.models import (
     EngineeringMemoryEntry,
     EngineeringMemoryEvent,
     Evidence,
+    EvolutionSnapshot,
     GoalBudget,
     GoalPlan,
     GoalPlanStep,
@@ -3018,6 +3019,7 @@ class CockpitRepository:
             ).fetchone()
             return self._row_to_workspace_integration(row) if row else None
 
+
     def list_workspace_integration_events(
         self, execution_id: str
     ) -> list[WorkspaceIntegrationEvent]:
@@ -3116,7 +3118,8 @@ class CockpitRepository:
                 (record.execution_id,),
             ).fetchone()
             assert row is not None
-            return self._row_to_workspace_integration(row)
+            return self._row_to_workspace_integration(row) if row else None
+
 
     def finalize_workspace_integration_atomic(
         self,
@@ -3155,7 +3158,153 @@ class CockpitRepository:
                 (execution_id,),
             ).fetchone()
             assert row is not None
-            return self._row_to_workspace_integration(row)
+            return self._row_to_workspace_integration(row) if row else None
+
+    def list_workspace_integrations(self, project_id: str) -> list[WorkspaceIntegrationRecord]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM workspace_integrations
+                WHERE project_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (project_id,),
+            ).fetchall()
+            return [self._row_to_workspace_integration(row) for row in rows]
+
+    # --- Evolution Snapshots (Etapa 4B) ---
+
+    @staticmethod
+    def _row_to_evolution_snapshot(row: sqlite3.Row) -> EvolutionSnapshot:
+        return EvolutionSnapshot(
+            id=row["id"],
+            project_id=row["project_id"],
+            version=row["version"],
+            label=row["label"],
+            notes=row["notes"],
+            actor=row["actor"],
+            captured_at=row["captured_at"],
+            snapshot_hash=row["snapshot_hash"],
+            metrics=json.loads(row["metrics_json"]),
+            state=json.loads(row["state_json"]),
+        )
+
+    @staticmethod
+    def _insert_evolution_snapshot_row(conn: sqlite3.Connection, snapshot: EvolutionSnapshot) -> None:
+        conn.execute(
+            """
+            INSERT INTO evolution_snapshots (
+                id, project_id, version, label, notes, actor, captured_at,
+                snapshot_hash, metrics_json, state_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                snapshot.id,
+                snapshot.project_id,
+                snapshot.version,
+                snapshot.label,
+                snapshot.notes,
+                snapshot.actor,
+                snapshot.captured_at,
+                snapshot.snapshot_hash,
+                json.dumps(snapshot.metrics, sort_keys=True, ensure_ascii=False),
+                json.dumps(snapshot.state, sort_keys=True, ensure_ascii=False),
+            ),
+        )
+
+    def create_evolution_snapshot(self, snapshot: EvolutionSnapshot) -> EvolutionSnapshot:
+        with self.db.transaction() as conn:
+            self._insert_evolution_snapshot_row(conn, snapshot)
+        return snapshot
+
+    def capture_evolution_snapshot_atomic(
+        self,
+        project_id: str,
+        builder_fn: Any,
+    ) -> EvolutionSnapshot:
+        """Captura todas as 6 dimensões + versão sequencial em uma única transação ``BEGIN IMMEDIATE``."""
+        with self.db.immediate_transaction() as conn:
+            prj_row = conn.execute(
+                "SELECT id FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+            if prj_row is None:
+                raise KeyError(project_id)
+
+            ver_row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS next_ver FROM evolution_snapshots WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            next_version = int(ver_row["next_ver"])
+
+            dec_rows = conn.execute(
+                "SELECT * FROM decisions WHERE project_id = ? ORDER BY id ASC",
+                (project_id,),
+            ).fetchall()
+            decisions = [self._row_to_decision(r) for r in dec_rows]
+
+            mem_rows = conn.execute(
+                "SELECT * FROM engineering_memory WHERE project_id = ? ORDER BY id ASC, version ASC",
+                (project_id,),
+            ).fetchall()
+            memories = [self._row_to_engineering_memory(r) for r in mem_rows]
+
+            plan_rows = conn.execute(
+                "SELECT * FROM goal_plans WHERE project_id = ? ORDER BY id ASC",
+                (project_id,),
+            ).fetchall()
+            plans = [self._hydrate_goal_plan(conn, r) for r in plan_rows]
+
+            env_rows = conn.execute(
+                "SELECT * FROM mission_envelopes WHERE project_id = ? ORDER BY id ASC, envelope_version ASC",
+                (project_id,),
+            ).fetchall()
+            envelopes = [self._row_to_mission_envelope(r) for r in env_rows]
+
+            exec_rows = conn.execute(
+                "SELECT * FROM mission_executions WHERE project_id = ? ORDER BY id ASC",
+                (project_id,),
+            ).fetchall()
+            executions = [self._row_to_mission_execution(r) for r in exec_rows]
+
+            int_rows = conn.execute(
+                "SELECT * FROM workspace_integrations WHERE project_id = ? ORDER BY id ASC",
+                (project_id,),
+            ).fetchall()
+            integrations = [self._row_to_workspace_integration(r) for r in int_rows]
+
+            snapshot: EvolutionSnapshot = builder_fn(
+                next_version,
+                decisions,
+                memories,
+                plans,
+                envelopes,
+                executions,
+                integrations,
+            )
+            self._insert_evolution_snapshot_row(conn, snapshot)
+            return snapshot
+
+    def get_evolution_snapshot(self, snapshot_id: str) -> EvolutionSnapshot | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM evolution_snapshots WHERE id = ?",
+                (snapshot_id,),
+            ).fetchone()
+            return self._row_to_evolution_snapshot(row) if row else None
+
+    def list_evolution_snapshots(self, project_id: str) -> list[EvolutionSnapshot]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM evolution_snapshots
+                WHERE project_id = ?
+                ORDER BY version DESC
+                """,
+                (project_id,),
+            ).fetchall()
+            return [self._row_to_evolution_snapshot(row) for row in rows]
 
     def list_abandoned_executions(
         self,

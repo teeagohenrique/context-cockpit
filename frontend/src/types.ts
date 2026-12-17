@@ -678,3 +678,44 @@ export interface RecordFeedbackPayload {
   applicability_scope?: string[];
   tags?: string[];
 }
+
+export interface EvolutionSnapshot {
+  id: string;
+  project_id: string;
+  version: number;
+  label: string;
+  notes: string;
+  actor: string;
+  captured_at: string;
+  snapshot_hash: string;
+  metrics: Record<string, number>;
+  state: Record<string, Array<Record<string, unknown>>>;
+}
+
+export interface DimensionDiff {
+  added: string[];
+  removed: string[];
+  changed: Array<{
+    id: string;
+    before: Record<string, unknown>;
+    after: Record<string, unknown>;
+  }>;
+}
+
+export interface EvolutionComparison {
+  project_id: string;
+  from_snapshot_id: string;
+  to_snapshot_id: string;
+  from_version: number;
+  to_version: number;
+  summary_deltas: Record<string, number>;
+  dimensions: Record<string, DimensionDiff>;
+  improvements: string[];
+  regressions: string[];
+}
+
+export interface CaptureEvolutionSnapshotPayload {
+  actor: string;
+  label?: string;
+  notes?: string;
+}

@@ -42,6 +42,7 @@ import { CommandPalette, type CommandPaletteItem } from "./components/CommandPal
 import { EngineeringMemoryView } from "./components/EngineeringMemoryView";
 import { PlanningView } from "./components/PlanningView";
 import { ExecutionView } from "./components/ExecutionView";
+import { EvolutionSnapshotsView } from "./components/EvolutionSnapshotsView";
 
 type TabId =
   | "overview"
@@ -58,7 +59,7 @@ export default function App() {
   const { theme, toggleTheme } = useTheme();
   const { locale, setLocale, t } = useI18n();
   const [tab, setTab] = useState<TabId>("intelligence");
-  const [evolutionSubTab, setEvolutionSubTab] = useState<"packages" | "outcomes">("packages");
+  const [evolutionSubTab, setEvolutionSubTab] = useState<"packages" | "outcomes" | "snapshots">("packages");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -767,6 +768,17 @@ export default function App() {
             >
               {t.nav.evolutionOutcomes}
             </button>
+            <button
+              type="button"
+              onClick={() => setEvolutionSubTab("snapshots")}
+              className={`rounded-md px-3 py-1 text-xs font-medium transition ${
+                evolutionSubTab === "snapshots"
+                  ? "bg-panelHover text-ink-primary ring-1 ring-amber-500/40"
+                  : "text-ink-secondary hover:text-ink-primary"
+              }`}
+            >
+              {t.nav.evolutionSnapshots}
+            </button>
           </div>
 
           {evolutionSubTab === "packages" && (
@@ -807,6 +819,10 @@ export default function App() {
                 }
               }}
             />
+          )}
+
+          {evolutionSubTab === "snapshots" && (
+            <EvolutionSnapshotsView projectId={project?.id ?? null} />
           )}
         </div>
       )}

@@ -1,4 +1,4 @@
-"""Testes unitários e de persistência SQLite para Memória de Engenharia (Entrega 2B)."""
+﻿"""Testes unitários e de persistência SQLite para Memória de Engenharia (Entrega 2B)."""
 
 from __future__ import annotations
 
@@ -451,7 +451,7 @@ def test_migration_012_upgrades_from_user_version_11(tmp_path: Path) -> None:
 
     db = Database(db_file)
     with db.transaction() as check:
-        assert int(check.execute("PRAGMA user_version;").fetchone()[0]) == 15
+        assert int(check.execute("PRAGMA user_version;").fetchone()[0]) == 16
         tables = {
             r[0]
             for r in check.execute(

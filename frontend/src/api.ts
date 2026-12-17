@@ -1,10 +1,13 @@
 import type {
   AuthorizeEnvelopePayload,
   CandidateBatchResponse,
+  CaptureEvolutionSnapshotPayload,
   CompiledRouteResult,
   CreatePlanPayload,
   DiscoveredCandidateRecord,
   EngineeringMemory,
+  EvolutionComparison,
+  EvolutionSnapshot,
   ExecuteEnvelopePayload,
   ExecutionFeedbackDraft,
   GoalPlan,
@@ -418,4 +421,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  listEvolutionSnapshots: (projectId: string) =>
+    request<EvolutionSnapshot[]>(`/projects/${projectId}/evolution-snapshots`),
+  captureEvolutionSnapshot: (projectId: string, body: CaptureEvolutionSnapshotPayload) =>
+    request<EvolutionSnapshot>(`/projects/${projectId}/evolution-snapshots`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  compareEvolutionSnapshots: (projectId: string, fromId: string, toId: string) =>
+    request<EvolutionComparison>(
+      `/projects/${projectId}/evolution-snapshots/compare?from_id=${encodeURIComponent(fromId)}&to_id=${encodeURIComponent(toId)}`
+    ),
 };

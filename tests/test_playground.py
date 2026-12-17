@@ -1,4 +1,4 @@
-"""Testes da Entrega 2: resolução centralizada de banco e CLI Playground (Modelo C)."""
+﻿"""Testes da Entrega 2: resolução centralizada de banco e CLI Playground (Modelo C)."""
 
 from __future__ import annotations
 
@@ -361,7 +361,7 @@ def test_reset_removes_db_wal_shm_and_recreates_schema_v10(tmp_path: Path) -> No
     db = Database(pg)
     with db.transaction() as conn:
         ver = conn.execute("PRAGMA user_version;").fetchone()[0]
-    assert ver == 15
+    assert ver == 16
     assert CockpitRepository(db).list_projects() == []
 
 

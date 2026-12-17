@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cockpit import __version__
+from cockpit.api.evolution_routes import create_evolution_router
 from cockpit.api.l2_routes import create_l2_router
 from cockpit.api.l3_routes import create_l3_router
 from cockpit.config import resolve_db_path
@@ -1305,6 +1306,7 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
             harness_acquire_poll_seconds=harness_acquire_poll_seconds,
         )
     )
+    app.include_router(create_evolution_router(repo))
 
     if FRONTEND_DIST_DIR.exists():
         app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend")

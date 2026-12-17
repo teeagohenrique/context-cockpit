@@ -883,3 +883,54 @@ class WorkspaceIntegrationEvent(BaseModel):
     rationale: str = Field(min_length=1)
     observed_head_sha: str = ""
     recorded_at: str = Field(default_factory=utc_now_iso)
+
+
+class EvolutionSnapshot(BaseModel):
+    """Snapshot imutável e versionado do estado de governança e execução do projeto (Etapa 4B)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: new_id("evs"))
+    project_id: str = Field(min_length=1)
+    version: int = Field(ge=1)
+    label: str = ""
+    notes: str = ""
+    actor: str = Field(min_length=1)
+    captured_at: str = Field(default_factory=utc_now_iso)
+    snapshot_hash: str = ""
+    metrics: dict[str, int] = Field(default_factory=dict)
+    state: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+
+    def canonical_payload(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "version": self.version,
+            "label": self.label,
+            "notes": self.notes,
+            "metrics": self.metrics,
+            "state": self.state,
+        }
+
+    def compute_snapshot_hash(self) -> str:
+        return compute_content_hash(self.canonical_payload())
+
+    def verify_integrity(self) -> bool:
+        if not self.snapshot_hash:
+            return False
+        return self.snapshot_hash == self.compute_snapshot_hash()
+
+
+class EvolutionComparison(BaseModel):
+    """Comparação determinística e semântica entre dois snapshots de um mesmo projeto."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: str
+    from_snapshot_id: str
+    to_snapshot_id: str
+    from_version: int
+    to_version: int
+    summary_deltas: dict[str, int] = Field(default_factory=dict)
+    dimensions: dict[str, dict[str, list[Any]]] = Field(default_factory=dict)
+    improvements: list[str] = Field(default_factory=list)
+    regressions: list[str] = Field(default_factory=list)
