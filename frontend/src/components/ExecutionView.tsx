@@ -14,6 +14,7 @@ import {
 import { api } from "../api";
 import { useI18n } from "../contexts/I18nContext";
 import type {
+  DecisionRecord,
   EngineeringMemoryType,
   ExecutionFeedbackDraft,
   IntegrationDecisionAction,
@@ -25,6 +26,9 @@ import type {
 
 interface ExecutionViewProps {
   projectId: string | null;
+  projectSourceRoot?: string | null;
+  initialEnvelopeId?: string | null;
+  onOpenMemory?: (memoryId?: string) => void;
 }
 
 function parseHttpError(err: unknown): { status: number | null; detail: string } {
@@ -68,13 +72,19 @@ function statusBadgeClass(status: MissionEnvelopeStatus): string {
   }
 }
 
-export function ExecutionView({ projectId }: ExecutionViewProps) {
+export function ExecutionView({
+  projectId,
+  projectSourceRoot = null,
+  initialEnvelopeId = null,
+  onOpenMemory,
+}: ExecutionViewProps) {
   const { t } = useI18n();
   const et = t.execution;
   const pt = t.planning;
 
   const [envelopes, setEnvelopes] = useState<MissionEnvelope[]>([]);
   const [executions, setExecutions] = useState<MissionExecutionRecord[]>([]);
+  const [approvedDecisions, setApprovedDecisions] = useState<DecisionRecord[]>([]);
   const [selectedEnvId, setSelectedEnvId] = useState<string | null>(null);
   const [selectedExecId, setSelectedExecId] = useState<string | null>(null);
   const [selectedExecDetail, setSelectedExecDetail] = useState<MissionExecutionRecord | null>(null);
@@ -85,6 +95,7 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [lastCreatedMemoryId, setLastCreatedMemoryId] = useState<string | null>(null);
 
   // Formulário de autorização
   const [authRef, setAuthRef] = useState("");
@@ -113,6 +124,7 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
     if (!projectId) {
       setEnvelopes([]);
       setExecutions([]);
+      setApprovedDecisions([]);
       setSelectedEnvId(null);
       setSelectedExecId(null);
       setSelectedExecDetail(null);
@@ -121,13 +133,26 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [envs, execs] = await Promise.all([
+      const decisionsPromise =
+        typeof api.listDecisions === "function"
+          ? Promise.resolve(api.listDecisions(projectId)).catch(() => [] as DecisionRecord[])
+          : Promise.resolve([] as DecisionRecord[]);
+      const [envs, execs, decs] = await Promise.all([
         api.listEnvelopes(projectId),
         api.listProjectExecutions(projectId),
+        decisionsPromise,
       ]);
       setEnvelopes(envs);
       setExecutions(execs);
+      setApprovedDecisions(
+        Array.isArray(decs)
+          ? decs.filter((d) => d.project_id === projectId && d.lifecycle_state === "approved")
+          : []
+      );
       setSelectedEnvId((prev) => {
+        if (initialEnvelopeId && envs.some((e) => e.id === initialEnvelopeId)) {
+          return initialEnvelopeId;
+        }
         if (prev && envs.some((e) => e.id === prev)) return prev;
         return (
           envs.find((e) => e.status === "authorized" || e.status === "validated")?.id ??
@@ -144,11 +169,20 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
     } finally {
       setLoading(false);
     }
-  }, [projectId]);
+  }, [projectId, initialEnvelopeId]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // Pré-preenche repoRoot/intRepoRoot com source_root do projeto quando disponível (sem sobrescrever edição manual)
+  useEffect(() => {
+    const cleanRoot = projectSourceRoot?.trim() ?? "";
+    setRepoRoot(cleanRoot);
+    setIntRepoRoot(cleanRoot);
+    setAuthRef("");
+    setLastCreatedMemoryId(null);
+  }, [projectId, projectSourceRoot]);
 
   useEffect(() => {
     setFbDraft(null);
@@ -330,6 +364,7 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
         applicability_scope: splitCsvArgs(fbScope),
       });
       setInfoMsg(`${et.feedback.successPrefix} ${created.id}`);
+      setLastCreatedMemoryId(created.id);
       setFbDraft(null);
     } catch (err) {
       setErrorMsg(parseHttpError(err).detail);
@@ -393,10 +428,21 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
       {infoMsg && (
         <div
           role="status"
-          className="flex items-start gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2.5 text-xs text-cyan-700 dark:text-cyan-300"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3.5 py-2.5 text-xs text-cyan-700 dark:text-cyan-300"
         >
-          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-          <span>{infoMsg}</span>
+          <div className="flex items-start gap-2">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{infoMsg}</span>
+          </div>
+          {lastCreatedMemoryId && onOpenMemory && (
+            <button
+              type="button"
+              onClick={() => onOpenMemory(lastCreatedMemoryId)}
+              className="rounded border border-cyan-500/40 bg-panel px-2.5 py-1 text-[11px] font-semibold text-cyan-700 transition hover:bg-panelHover dark:text-cyan-300"
+            >
+              {et.feedback.openMemoryBtn}
+            </button>
+          )}
         </div>
       )}
 
@@ -451,6 +497,34 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
                     <Lock className="h-3.5 w-3.5" />
                     <span>{et.authorizeForm.title}</span>
                   </div>
+                  <div className="space-y-1">
+                    <div className="text-[11px] text-ink-muted">
+                      {et.authorizeForm.suggestedDecisionsLabel}
+                    </div>
+                    {approvedDecisions.length === 0 ? (
+                      <p className="text-[11px] text-ink-muted">
+                        {et.authorizeForm.noApprovedDecisions}
+                      </p>
+                    ) : (
+                      <select
+                        aria-label={et.authorizeForm.suggestedDecisionsLabel}
+                        value={
+                          approvedDecisions.some((d) => d.id === authRef) ? authRef : ""
+                        }
+                        onChange={(e) => {
+                          if (e.target.value) setAuthRef(e.target.value);
+                        }}
+                        className="w-full rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 text-xs text-ink-primary"
+                      >
+                        <option value="">{et.authorizeForm.selectDecisionPlaceholder}</option>
+                        {approvedDecisions.map((d) => (
+                          <option key={d.id} value={d.id}>
+                            {d.id} — {d.statement} ({d.lifecycle_state})
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
                   <div className="grid gap-2 sm:grid-cols-2">
                     <input
                       type="text"
@@ -504,6 +578,9 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
                     placeholder={et.executeForm.repoRootPlaceholder}
                     className="w-full rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 font-mono text-xs text-ink-primary"
                   />
+                  {projectSourceRoot?.trim() && (
+                    <p className="text-[11px] text-ink-muted">{et.repoRootPreFilledHint}</p>
+                  )}
                   <div className="grid gap-2 sm:grid-cols-2">
                     <input
                       type="text"
@@ -810,6 +887,9 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
                           placeholder={et.integration.repoRootPlaceholder}
                           className="w-full rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 font-mono text-xs text-ink-primary"
                         />
+                        {projectSourceRoot?.trim() && (
+                          <p className="text-[11px] text-ink-muted">{et.repoRootPreFilledHint}</p>
+                        )}
                         <div className="flex flex-wrap gap-2">
                           <button
                             type="button"

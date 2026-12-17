@@ -24,6 +24,8 @@ import type {
 
 interface EngineeringMemoryViewProps {
   projectId: string | null;
+  initialMemoryId?: string | null;
+  onOpenEvolution?: () => void;
 }
 
 const MEMORY_TYPES: EngineeringMemoryType[] = [
@@ -94,7 +96,11 @@ function reviewBadgeClass(state: MemoryReviewState): string {
   }
 }
 
-export function EngineeringMemoryView({ projectId }: EngineeringMemoryViewProps) {
+export function EngineeringMemoryView({
+  projectId,
+  initialMemoryId = null,
+  onOpenEvolution,
+}: EngineeringMemoryViewProps) {
   const { t } = useI18n();
   const mt = t.memory;
 
@@ -151,6 +157,9 @@ export function EngineeringMemoryView({ projectId }: EngineeringMemoryViewProps)
       });
       setMemories(data);
       setSelectedId((prev) => {
+        if (initialMemoryId && data.some((m) => m.id === initialMemoryId)) {
+          return initialMemoryId;
+        }
         if (prev && data.some((m) => m.id === prev)) return prev;
         return data[0]?.id ?? null;
       });
@@ -159,7 +168,7 @@ export function EngineeringMemoryView({ projectId }: EngineeringMemoryViewProps)
     } finally {
       setLoading(false);
     }
-  }, [projectId, typeFilter, validityFilter, reviewFilter, scopePrefix, includeHistorical]);
+  }, [projectId, initialMemoryId, typeFilter, validityFilter, reviewFilter, scopePrefix, includeHistorical]);
 
   useEffect(() => {
     void loadMemories();
@@ -323,6 +332,15 @@ export function EngineeringMemoryView({ projectId }: EngineeringMemoryViewProps)
           <p className="mt-0.5 text-xs text-ink-muted">{mt.subtitle}</p>
         </div>
         <div className="flex items-center gap-2">
+          {onOpenEvolution && (
+            <button
+              type="button"
+              onClick={onOpenEvolution}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/20"
+            >
+              {mt.openEvolutionBtn}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void loadMemories()}

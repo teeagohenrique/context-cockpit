@@ -23,6 +23,7 @@ import type {
 
 interface PlanningViewProps {
   projectId: string | null;
+  onOpenExecution?: (envelopeId?: string) => void;
 }
 
 function extractErrorDetail(err: unknown): string {
@@ -78,7 +79,7 @@ function envelopeBadgeClass(status: MissionEnvelopeStatus): string {
   }
 }
 
-export function PlanningView({ projectId }: PlanningViewProps) {
+export function PlanningView({ projectId, onOpenExecution }: PlanningViewProps) {
   const { t } = useI18n();
   const pt = t.planning;
 
@@ -719,6 +720,17 @@ export function PlanningView({ projectId }: PlanningViewProps) {
                   {(selectedEnvelope.status === "validated" ||
                     selectedEnvelope.status === "authorized") && (
                     <div className="space-y-2 rounded-lg border border-borderSubtle bg-canvas/50 p-3">
+                      {onOpenExecution && (
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => onOpenExecution(selectedEnvelope.id)}
+                            className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-500"
+                          >
+                            {pt.actions.goToExecutionBtn}
+                          </button>
+                        </div>
+                      )}
                       <div className="text-xs font-semibold text-ink-primary">
                         {pt.actions.replanTitle}
                       </div>

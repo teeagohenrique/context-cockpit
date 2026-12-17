@@ -155,4 +155,18 @@ describe("EvolutionSnapshotsView", () => {
       expect(alert.textContent).toContain("Segredo detectado");
     });
   });
+
+  it("aciona atalho contextual para Sinais & Recomendações", async () => {
+    const onOpenSignals = vi.fn();
+    mocks.listEvolutionSnapshots.mockResolvedValue([]);
+    render(
+      <I18nProvider>
+        <EvolutionSnapshotsView projectId="prj_1" onOpenSignals={onOpenSignals} />
+      </I18nProvider>
+    );
+
+    const btn = await screen.findByRole("button", { name: /Ir para Sinais & Recomendações/i });
+    fireEvent.click(btn);
+    expect(onOpenSignals).toHaveBeenCalledTimes(1);
+  });
 });

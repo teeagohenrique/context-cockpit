@@ -5,6 +5,7 @@ import type {
   CompiledRouteResult,
   CreatePlanPayload,
   DecideRecommendationPayload,
+  DecisionRecord,
   DiscoveredCandidateRecord,
   EngineeringMemory,
   EvolutionComparison,
@@ -79,6 +80,8 @@ export const api = {
       `/projects/${projectId}/items`,
       { method: "POST", body: JSON.stringify(body) }
     ),
+  listDecisions: (projectId: string) =>
+    request<DecisionRecord[]>(`/projects/${projectId}/decisions`),
   createDecision: (
     projectId: string,
     body: { stage_id: string | null; statement: string; rationale: string; scope: string[] }

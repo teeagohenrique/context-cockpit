@@ -61,6 +61,8 @@ export default function App() {
   const { locale, setLocale, t } = useI18n();
   const [tab, setTab] = useState<TabId>("intelligence");
   const [evolutionSubTab, setEvolutionSubTab] = useState<"packages" | "outcomes" | "snapshots" | "signals">("packages");
+  const [focusedEnvelopeId, setFocusedEnvelopeId] = useState<string | null>(null);
+  const [focusedMemoryId, setFocusedMemoryId] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -714,9 +716,26 @@ export default function App() {
         />
       )}
 
-      {tab === "memory" && <EngineeringMemoryView projectId={project?.id ?? null} />}
+      {tab === "memory" && (
+        <EngineeringMemoryView
+          projectId={project?.id ?? null}
+          initialMemoryId={focusedMemoryId}
+          onOpenEvolution={() => {
+            setEvolutionSubTab("snapshots");
+            setTab("evolution");
+          }}
+        />
+      )}
 
-      {tab === "planning" && <PlanningView projectId={project?.id ?? null} />}
+      {tab === "planning" && (
+        <PlanningView
+          projectId={project?.id ?? null}
+          onOpenExecution={(envId) => {
+            setFocusedEnvelopeId(envId ?? null);
+            setTab("execution");
+          }}
+        />
+      )}
 
       {tab === "governance" && (
         <DecisionRoomView
@@ -742,7 +761,17 @@ export default function App() {
         />
       )}
 
-      {tab === "execution" && <ExecutionView projectId={project?.id ?? null} />}
+      {tab === "execution" && (
+        <ExecutionView
+          projectId={project?.id ?? null}
+          projectSourceRoot={project?.source_root ?? null}
+          initialEnvelopeId={focusedEnvelopeId}
+          onOpenMemory={(memId) => {
+            setFocusedMemoryId(memId ?? null);
+            setTab("memory");
+          }}
+        />
+      )}
 
       {tab === "evolution" && (
         <div className="flex flex-col">
@@ -834,7 +863,10 @@ export default function App() {
           )}
 
           {evolutionSubTab === "snapshots" && (
-            <EvolutionSnapshotsView projectId={project?.id ?? null} />
+            <EvolutionSnapshotsView
+              projectId={project?.id ?? null}
+              onOpenSignals={() => setEvolutionSubTab("signals")}
+            />
           )}
 
           {evolutionSubTab === "signals" && (

@@ -5,9 +5,10 @@ import type { EvolutionComparison, EvolutionSnapshot } from "../types";
 
 interface Props {
   projectId: string | null;
+  onOpenSignals?: () => void;
 }
 
-export function EvolutionSnapshotsView({ projectId }: Props) {
+export function EvolutionSnapshotsView({ projectId, onOpenSignals }: Props) {
   const { t } = useI18n();
   const s = t.snapshots;
 
@@ -115,14 +116,25 @@ export function EvolutionSnapshotsView({ projectId }: Props) {
           <h2 className="text-lg font-semibold text-ink-primary">{s.title}</h2>
           <p className="text-xs text-ink-secondary">{s.subtitle}</p>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadSnapshots()}
-          disabled={loading}
-          className="rounded-md border border-borderSubtle bg-panel px-3 py-1.5 text-xs font-medium text-ink-primary hover:bg-panelHover disabled:opacity-50"
-        >
-          {s.refreshBtn}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenSignals && (
+            <button
+              type="button"
+              onClick={onOpenSignals}
+              className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
+            >
+              {s.openSignalsBtn}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void loadSnapshots()}
+            disabled={loading}
+            className="rounded-md border border-borderSubtle bg-panel px-3 py-1.5 text-xs font-medium text-ink-primary hover:bg-panelHover disabled:opacity-50"
+          >
+            {s.refreshBtn}
+          </button>
+        </div>
       </div>
 
       {error && (

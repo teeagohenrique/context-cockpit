@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   reconcileExecutionIntegration: vi.fn(),
   getExecutionFeedbackDraft: vi.fn(),
   recordExecutionFeedback: vi.fn(),
+  listDecisions: vi.fn(),
 }));
 
 vi.mock("../api", () => ({
@@ -329,5 +330,88 @@ describe("ExecutionView", () => {
     await screen.findByDisplayValue("[completed/applied] Atualizar app");
     fireEvent.click(screen.getByRole("button", { name: /Registrar como Candidato/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/Candidato equivalente/i);
+  });
+
+  it("pré-preenche repo_root a partir de projectSourceRoot mantendo edição manual", async () => {
+    mocks.listEnvelopes.mockResolvedValue([{ ...envValidated, status: "authorized", authorized_by: "lead" }]);
+    render(
+      <I18nProvider>
+        <ExecutionView projectId="prj_1" projectSourceRoot={"C:\\repo\\piloto"} />
+      </I18nProvider>
+    );
+
+    const repoInput = (await screen.findByPlaceholderText(
+      /Caminho do repositório Git/i
+    )) as HTMLInputElement;
+    expect(repoInput.value).toBe("C:\\repo\\piloto");
+    expect(screen.getAllByText(/Preenchido com source_root do projeto/i).length).toBeGreaterThan(0);
+
+    fireEvent.change(repoInput, { target: { value: "C:\\repo\\outro" } });
+    expect(repoInput.value).toBe("C:\\repo\\outro");
+  });
+
+  it("sugere apenas decisões aprovadas do mesmo projeto sem aprovar automaticamente", async () => {
+    mocks.listDecisions.mockResolvedValue([
+      {
+        id: "dec_ok_p1",
+        project_id: "prj_1",
+        statement: "Decisão válida P1",
+        rationale: "Segurança",
+        lifecycle_state: "approved",
+      },
+      {
+        id: "dec_rev_p1",
+        project_id: "prj_1",
+        statement: "Decisão revogada P1",
+        rationale: "Obsoleta",
+        lifecycle_state: "revoked",
+      },
+      {
+        id: "dec_other_p2",
+        project_id: "prj_2",
+        statement: "Decisão outro projeto",
+        rationale: "Isolada",
+        lifecycle_state: "approved",
+      },
+    ]);
+
+    renderView();
+    const picker = (await screen.findByLabelText(
+      /Decisões aprovadas do projeto/i
+    )) as HTMLSelectElement;
+
+    expect(picker.value).toBe("");
+    expect(mocks.authorizeEnvelope).not.toHaveBeenCalled();
+
+    const optionsText = Array.from(picker.options).map((o) => o.textContent);
+    expect(optionsText.some((t) => t?.includes("dec_ok_p1"))).toBe(true);
+    expect(optionsText.some((t) => t?.includes("dec_rev_p1"))).toBe(false);
+    expect(optionsText.some((t) => t?.includes("dec_other_p2"))).toBe(false);
+
+    fireEvent.change(picker, { target: { value: "dec_ok_p1" } });
+    const authInput = screen.getByPlaceholderText(/Decisão rastreável/i) as HTMLInputElement;
+    expect(authInput.value).toBe("dec_ok_p1");
+    expect(mocks.authorizeEnvelope).not.toHaveBeenCalled();
+  });
+
+  it("oferece atalho contextual para Memória após registrar feedback", async () => {
+    const onOpenMemory = vi.fn();
+    render(
+      <I18nProvider>
+        <ExecutionView projectId="prj_1" onOpenMemory={onOpenMemory} />
+      </I18nProvider>
+    );
+    await screen.findByText("exe_ok_1");
+
+    fireEvent.click(screen.getByRole("button", { name: /Carregar rascunho/i }));
+    await screen.findByDisplayValue("[completed/applied] Atualizar app");
+    fireEvent.change(screen.getByPlaceholderText(/Autor do aprendizado/i), {
+      target: { value: "lead" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Registrar como Candidato/i }));
+
+    const openBtn = await screen.findByRole("button", { name: /Abrir na Memória de Engenharia/i });
+    fireEvent.click(openBtn);
+    expect(onOpenMemory).toHaveBeenCalledWith("mem_fb_1");
   });
 });

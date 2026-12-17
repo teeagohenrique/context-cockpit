@@ -803,3 +803,15 @@ export interface DecideRecommendationPayload {
   rationale: string;
   modifications?: Record<string, unknown>;
 }
+
+export interface DecisionRecord {
+  id: string;
+  project_id: string;
+  stage_id?: string | null;
+  statement: string;
+  rationale: string;
+  lifecycle_state: string;
+  verification_state?: string;
+  mandatory?: boolean;
+  author?: string;
+}
