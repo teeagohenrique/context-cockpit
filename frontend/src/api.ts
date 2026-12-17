@@ -6,6 +6,7 @@ import type {
   DiscoveredCandidateRecord,
   EngineeringMemory,
   ExecuteEnvelopePayload,
+  ExecutionFeedbackDraft,
   GoalPlan,
   IntegrateExecutionPayload,
   MemoryEvent,
@@ -20,6 +21,7 @@ import type {
   Project,
   ProjectMetrics,
   ProjectSkillRecord,
+  RecordFeedbackPayload,
   RecordMemoryPayload,
   ReplanStepPayload,
   ResourceSelectionInput,
@@ -409,4 +411,11 @@ export const api = {
       `/executions/${executionId}/integration/reconcile`,
       { method: "POST" }
     ),
+  getExecutionFeedbackDraft: (executionId: string) =>
+    request<ExecutionFeedbackDraft>(`/executions/${executionId}/feedback-draft`),
+  recordExecutionFeedback: (executionId: string, body: RecordFeedbackPayload) =>
+    request<EngineeringMemory>(`/executions/${executionId}/feedback`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };

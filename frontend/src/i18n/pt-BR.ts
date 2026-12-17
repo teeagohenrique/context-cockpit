@@ -672,6 +672,21 @@ export const ptBR = {
       eventsTitle: "Ledger Imutável de Decisões de Integração",
       noEvents: "Nenhuma decisão de integração registrada ainda.",
     },
+    feedback: {
+      title: "Registrar aprendizado na Memória (Candidato)",
+      notice:
+        "O registro entrará como CANDIDATE + UNREVIEWED aguardando revisão humana na aba Memória de Engenharia (sem promoção automática).",
+      loadDraftBtn: "Carregar rascunho",
+      typeLabel: "Tipo de memória",
+      titleLabel: "Título",
+      summaryLabel: "Conteúdo / Resumo",
+      scopeLabel: "Escopo (vírgula)",
+      authorPlaceholder: "Autor do aprendizado (ex.: lead)",
+      evidencesLabel: "Evidências reais vinculadas",
+      noEvidences: "Nenhuma evidência real vinculada (use tipo não-factual ou anexe evidência na revisão).",
+      submitBtn: "Registrar como Candidato",
+      successPrefix: "Aprendizado registrado como CANDIDATE:",
+    },
   },
 } as const;
 

@@ -651,3 +651,30 @@ export interface IntegrateExecutionPayload {
   repo_root?: string | null;
   decision_ref?: string | null;
 }
+
+export interface ExecutionFeedbackDraft {
+  execution_id: string;
+  project_id: string;
+  mission_id: string;
+  envelope_id: string;
+  memory_type: EngineeringMemoryType;
+  title: string;
+  summary: string;
+  origin_kind: string;
+  origin_ref: string;
+  applicability_scope: string[];
+  tags: string[];
+  evidence_ids: string[];
+  transient_env_failure: boolean;
+  execution_status: string;
+  integration_status: string | null;
+}
+
+export interface RecordFeedbackPayload {
+  author: string;
+  memory_type?: EngineeringMemoryType;
+  title?: string;
+  summary?: string;
+  applicability_scope?: string[];
+  tags?: string[];
+}

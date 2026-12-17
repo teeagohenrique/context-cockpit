@@ -441,3 +441,41 @@ def test_l3_workspace_integration_routes(tmp_path: Path, monkeypatch: pytest.Mon
             },
         )
         assert dup_res.status_code == 409
+
+        # Etapa 4A: GET /feedback-draft e POST /feedback
+        assert client.get("/api/executions/exe_missing/feedback-draft").status_code == 404
+        draft_res = client.get(f"/api/executions/{exec_id}/feedback-draft")
+        assert draft_res.status_code == 200
+        assert draft_res.json()["execution_id"] == exec_id
+        assert len(draft_res.json()["evidence_ids"]) == 1
+
+        # 422 extra="forbid" e segredo bloqueado sem vazamento
+        assert (
+            client.post(
+                f"/api/executions/{exec_id}/feedback",
+                json={"author": "lead", "extra": "bad"},
+            ).status_code
+            == 422
+        )
+        secret = "ghp_1234567890abcdefghijklmnopqrstuvwx99"
+        sec_res = client.post(
+            f"/api/executions/{exec_id}/feedback",
+            json={"author": "lead", "summary": f"leak {secret}"},
+        )
+        assert sec_res.status_code == 422
+        assert secret not in sec_res.text
+
+        # 201 cria memória CANDIDATE + UNREVIEWED e 409 em duplicidade
+        fb_res = client.post(
+            f"/api/executions/{exec_id}/feedback",
+            json={"author": "lead"},
+        )
+        assert fb_res.status_code == 201
+        assert fb_res.json()["validity_status"] == "candidate"
+        assert fb_res.json()["review_state"] == "unreviewed"
+
+        dup_fb = client.post(
+            f"/api/executions/{exec_id}/feedback",
+            json={"author": "lead"},
+        )
+        assert dup_fb.status_code == 409

@@ -14,7 +14,11 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from cockpit.domain.enums import IntegrationDecisionAction, LifecycleState
+from cockpit.domain.enums import (
+    EngineeringMemoryType,
+    IntegrationDecisionAction,
+    LifecycleState,
+)
 from cockpit.domain.models import CommandSpec
 from cockpit.harness import (
     AclPolicyError,
@@ -36,6 +40,12 @@ from cockpit.services.mission_executor import (
     ExecutionIntegrityError,
     ExecutionPreconditionError,
     MissionExecutorService,
+)
+from cockpit.services.operational_feedback import (
+    FeedbackDuplicateError,
+    FeedbackNotFoundError,
+    FeedbackValidationError,
+    OperationalFeedbackService,
 )
 from cockpit.services.workspace_integration import (
     IntegrationConflictError,
@@ -135,6 +145,24 @@ class ReconcileIntegrationRequest(BaseModel):
         return value
 
 
+class RecordFeedbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    author: str = Field(min_length=1)
+    memory_type: EngineeringMemoryType | None = None
+    title: str | None = None
+    summary: str | None = None
+    applicability_scope: list[str] | None = None
+    tags: list[str] | None = None
+
+    @field_validator("author")
+    @classmethod
+    def _reject_blank_or_nul(cls, value: str) -> str:
+        if "\x00" in value or not value.strip():
+            raise ValueError("author não pode ser vazio nem conter NUL.")
+        return value
+
+
 def create_l3_router(
     repo: CockpitRepository,
     *,
@@ -149,6 +177,7 @@ def create_l3_router(
     envelope_svc = MissionEnvelopeService(repo)
     default_executor_svc = MissionExecutorService(repo)
     integration_svc = WorkspaceIntegrationService(repo)
+    feedback_svc = OperationalFeedbackService(repo)
 
     def _get_executor(request: Request) -> MissionExecutorService:
         custom = getattr(request.app.state, "l3_executor", None)
@@ -410,5 +439,36 @@ def create_l3_router(
             "integration": rec.model_dump(),
             "events": [ev.model_dump() for ev in events],
         }
+
+    @router.get("/api/executions/{execution_id}/feedback-draft")
+    def get_execution_feedback_draft(execution_id: str) -> dict[str, Any]:
+        try:
+            draft = feedback_svc.build_feedback_draft(execution_id)
+        except FeedbackNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return draft.model_dump()
+
+    @router.post("/api/executions/{execution_id}/feedback", status_code=201)
+    def record_execution_feedback(
+        execution_id: str,
+        body: RecordFeedbackRequest,
+    ) -> dict[str, Any]:
+        try:
+            entry = feedback_svc.record_feedback_candidate(
+                execution_id,
+                author=body.author,
+                memory_type=body.memory_type,
+                title=body.title,
+                summary=body.summary,
+                applicability_scope=body.applicability_scope,
+                tags=body.tags,
+            )
+        except FeedbackNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FeedbackDuplicateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except FeedbackValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return entry.model_dump()
 
     return router

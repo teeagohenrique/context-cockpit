@@ -14,6 +14,8 @@ import {
 import { api } from "../api";
 import { useI18n } from "../contexts/I18nContext";
 import type {
+  EngineeringMemoryType,
+  ExecutionFeedbackDraft,
   IntegrationDecisionAction,
   MissionEnvelope,
   MissionEnvelopeStatus,
@@ -99,6 +101,14 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
   const [intRationale, setIntRationale] = useState("");
   const [intRepoRoot, setIntRepoRoot] = useState("");
 
+  // Retroalimentação para Memória de Engenharia (4A)
+  const [fbDraft, setFbDraft] = useState<ExecutionFeedbackDraft | null>(null);
+  const [fbType, setFbType] = useState<EngineeringMemoryType>("lesson_learned");
+  const [fbTitle, setFbTitle] = useState("");
+  const [fbSummary, setFbSummary] = useState("");
+  const [fbScope, setFbScope] = useState("");
+  const [fbAuthor, setFbAuthor] = useState("");
+
   const loadData = useCallback(async () => {
     if (!projectId) {
       setEnvelopes([]);
@@ -141,6 +151,7 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
   }, [loadData]);
 
   useEffect(() => {
+    setFbDraft(null);
     if (!selectedExecId) {
       setSelectedExecDetail(null);
       setIntegrationState(null);
@@ -278,6 +289,48 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
     try {
       const next = await api.reconcileExecutionIntegration(selectedExecDetail.id);
       setIntegrationState(next);
+    } catch (err) {
+      setErrorMsg(parseHttpError(err).detail);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLoadFeedbackDraft = async () => {
+    if (!selectedExecDetail) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setInfoMsg(null);
+    try {
+      const draft = await api.getExecutionFeedbackDraft(selectedExecDetail.id);
+      setFbDraft(draft);
+      setFbType(draft.memory_type);
+      setFbTitle(draft.title);
+      setFbSummary(draft.summary);
+      setFbScope(draft.applicability_scope.join(", "));
+    } catch (err) {
+      setErrorMsg(parseHttpError(err).detail);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecordFeedback = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedExecDetail) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setInfoMsg(null);
+    try {
+      const created = await api.recordExecutionFeedback(selectedExecDetail.id, {
+        author: fbAuthor,
+        memory_type: fbType,
+        title: fbTitle,
+        summary: fbSummary,
+        applicability_scope: splitCsvArgs(fbScope),
+      });
+      setInfoMsg(`${et.feedback.successPrefix} ${created.id}`);
+      setFbDraft(null);
     } catch (err) {
       setErrorMsg(parseHttpError(err).detail);
     } finally {
@@ -826,6 +879,126 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
                     </div>
                   </div>
                 )}
+
+              {/* Retroalimentação para Memória de Engenharia (4A) */}
+              <div className="space-y-2.5 border-t border-borderSubtle pt-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-ink-primary">{et.feedback.title}</span>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleLoadFeedbackDraft()}
+                    className="rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1 text-[11px] font-medium text-ink-secondary transition hover:border-brand-500/60 hover:text-ink-primary disabled:opacity-50"
+                  >
+                    {et.feedback.loadDraftBtn}
+                  </button>
+                </div>
+                <p className="text-[11px] text-ink-muted">{et.feedback.notice}</p>
+
+                {fbDraft && (
+                  <form
+                    onSubmit={handleRecordFeedback}
+                    className="space-y-2.5 rounded-lg border border-borderSubtle bg-canvas/60 p-3"
+                  >
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-ink-muted">
+                          {et.feedback.typeLabel}
+                        </span>
+                        <select
+                          aria-label={et.feedback.typeLabel}
+                          value={fbType}
+                          onChange={(e) => setFbType(e.target.value as EngineeringMemoryType)}
+                          className="w-full rounded-lg border border-borderSubtle bg-panel px-2 py-1.5 text-xs text-ink-primary"
+                        >
+                          {(
+                            [
+                              "lesson_learned",
+                              "execution_failure",
+                              "regression",
+                              "fix_pattern",
+                              "verified_fact",
+                              "hypothesis",
+                              "recommendation",
+                            ] as EngineeringMemoryType[]
+                          ).map((k) => (
+                            <option key={k} value={k}>
+                              {t.memory.types[k]}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[11px] text-ink-muted">
+                          {et.feedback.scopeLabel}
+                        </span>
+                        <input
+                          type="text"
+                          value={fbScope}
+                          onChange={(e) => setFbScope(e.target.value)}
+                          className="w-full rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 font-mono text-xs text-ink-primary"
+                        />
+                      </label>
+                    </div>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-ink-muted">{et.feedback.titleLabel}</span>
+                      <input
+                        type="text"
+                        required
+                        value={fbTitle}
+                        onChange={(e) => setFbTitle(e.target.value)}
+                        className="w-full rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 text-xs text-ink-primary"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-ink-muted">{et.feedback.summaryLabel}</span>
+                      <textarea
+                        required
+                        rows={2}
+                        value={fbSummary}
+                        onChange={(e) => setFbSummary(e.target.value)}
+                        className="w-full rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 text-xs text-ink-primary"
+                      />
+                    </label>
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-ink-muted">{et.feedback.evidencesLabel}</div>
+                      {fbDraft.evidence_ids.length === 0 ? (
+                        <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                          {et.feedback.noEvidences}
+                        </p>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {fbDraft.evidence_ids.map((eid) => (
+                            <span
+                              key={eid}
+                              className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300"
+                            >
+                              {eid}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        required
+                        value={fbAuthor}
+                        onChange={(e) => setFbAuthor(e.target.value)}
+                        placeholder={et.feedback.authorPlaceholder}
+                        className="flex-1 rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 text-xs text-ink-primary"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-brand-500 disabled:opacity-50"
+                      >
+                        {et.feedback.submitBtn}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
             </div>
           )}
         </div>

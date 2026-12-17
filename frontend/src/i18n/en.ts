@@ -672,5 +672,20 @@ export const en = {
       eventsTitle: "Immutable Integration Decision Ledger",
       noEvents: "No integration decisions recorded yet.",
     },
+    feedback: {
+      title: "Record learning to Memory (Candidate)",
+      notice:
+        "The entry will be created as CANDIDATE + UNREVIEWED awaiting human review in Engineering Memory (no automatic promotion).",
+      loadDraftBtn: "Load draft",
+      typeLabel: "Memory type",
+      titleLabel: "Title",
+      summaryLabel: "Content / Summary",
+      scopeLabel: "Scope (comma-separated)",
+      authorPlaceholder: "Author (e.g. lead)",
+      evidencesLabel: "Linked real evidence",
+      noEvidences: "No real evidence linked (use a non-factual type or attach evidence during review).",
+      submitBtn: "Record as Candidate",
+      successPrefix: "Learning recorded as CANDIDATE:",
+    },
   },
 } as const;

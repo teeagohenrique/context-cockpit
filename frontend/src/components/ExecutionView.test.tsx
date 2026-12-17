@@ -14,6 +14,8 @@ const mocks = vi.hoisted(() => ({
   getExecutionIntegration: vi.fn(),
   integrateExecution: vi.fn(),
   reconcileExecutionIntegration: vi.fn(),
+  getExecutionFeedbackDraft: vi.fn(),
+  recordExecutionFeedback: vi.fn(),
 }));
 
 vi.mock("../api", () => ({
@@ -168,6 +170,28 @@ describe("ExecutionView", () => {
         },
       ],
     });
+    mocks.getExecutionFeedbackDraft.mockResolvedValue({
+      execution_id: "exe_ok_1",
+      project_id: "prj_1",
+      mission_id: "msn_1",
+      envelope_id: "env_auth_1",
+      memory_type: "lesson_learned",
+      title: "[completed/applied] Atualizar app",
+      summary: "Execução concluída com evidência real.",
+      origin_kind: "mission_execution",
+      origin_ref: "exe_ok_1",
+      applicability_scope: ["src"],
+      tags: ["operational_feedback"],
+      evidence_ids: ["evd_1"],
+      transient_env_failure: false,
+      execution_status: "completed",
+      integration_status: "applied",
+    });
+    mocks.recordExecutionFeedback.mockResolvedValue({
+      id: "mem_fb_1",
+      validity_status: "candidate",
+      review_state: "unreviewed",
+    });
   });
 
   it("exibe envelopes, execuções, result_state_hash, banner de patch isolado e violações", async () => {
@@ -272,5 +296,38 @@ describe("ExecutionView", () => {
       await screen.findByText(/Aplicado na working tree \(APPLIED — sem commit\)/i)
     ).toBeInTheDocument();
     expect(await screen.findByText(/#1 applied_to_working_tree/i)).toBeInTheDocument();
+  });
+
+  it("carrega rascunho de aprendizado 4A, registra CANDIDATE e exibe erro 409 inline", async () => {
+    renderView();
+    await screen.findByText("exe_ok_1");
+
+    fireEvent.click(screen.getByRole("button", { name: /Carregar rascunho/i }));
+    expect(await screen.findByDisplayValue("[completed/applied] Atualizar app")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText(/Autor do aprendizado/i), {
+      target: { value: "lead" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Registrar como Candidato/i }));
+
+    await waitFor(() =>
+      expect(mocks.recordExecutionFeedback).toHaveBeenCalledWith(
+        "exe_ok_1",
+        expect.objectContaining({
+          author: "lead",
+          memory_type: "lesson_learned",
+        })
+      )
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent(/mem_fb_1/i);
+
+    // Erro 409 inline em duplicidade
+    mocks.recordExecutionFeedback.mockRejectedValueOnce(
+      new Error('HTTP 409: {"detail": "Candidato equivalente já registrado."}')
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Carregar rascunho/i }));
+    await screen.findByDisplayValue("[completed/applied] Atualizar app");
+    fireEvent.click(screen.getByRole("button", { name: /Registrar como Candidato/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Candidato equivalente/i);
   });
 });
