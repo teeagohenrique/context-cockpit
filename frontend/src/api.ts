@@ -7,6 +7,7 @@ import type {
   EngineeringMemory,
   ExecuteEnvelopePayload,
   GoalPlan,
+  IntegrateExecutionPayload,
   MemoryEvent,
   MemoryQueryParams,
   MemoryTransitionPayload,
@@ -29,6 +30,7 @@ import type {
   Stage,
   StageGraphResponse,
   SupersedeMemoryPayload,
+  WorkspaceIntegrationStateResponse,
 } from "./types";
 
 const BASE = "/api";
@@ -395,4 +397,16 @@ export const api = {
     request<MissionExecutionRecord[]>(`/projects/${projectId}/executions/reconcile`, {
       method: "POST",
     }),
+  getExecutionIntegration: (executionId: string) =>
+    request<WorkspaceIntegrationStateResponse>(`/executions/${executionId}/integration`),
+  integrateExecution: (executionId: string, body: IntegrateExecutionPayload) =>
+    request<WorkspaceIntegrationStateResponse>(`/executions/${executionId}/integrate`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  reconcileExecutionIntegration: (executionId: string) =>
+    request<WorkspaceIntegrationStateResponse>(
+      `/executions/${executionId}/integration/reconcile`,
+      { method: "POST" }
+    ),
 };

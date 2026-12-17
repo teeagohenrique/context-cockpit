@@ -649,6 +649,29 @@ export const ptBR = {
       diffTitle: "Diff coletado (somente leitura)",
       noDiff: "Nenhum diff disponível.",
     },
+    integration: {
+      title: "Integração Governada no Repositório (Contrato 4.4)",
+      disclaimer:
+        "Aplicar modifica apenas a working tree local (sem commit e sem push) e não significa aceitação definitiva do trabalho.",
+      statusLabels: {
+        held: "Em análise (HELD)",
+        rejected: "Rejeitado (REJECTED)",
+        drift_blocked: "Bloqueado por deriva (DRIFT_BLOCKED)",
+        applying: "Aplicando (APPLYING)",
+        applied: "Aplicado na working tree (APPLIED — sem commit)",
+        apply_failed: "Falha na aplicação (APPLY_FAILED)",
+        outcome_unknown: "Resultado incerto (OUTCOME_UNKNOWN — bloqueado)",
+      },
+      decidedByPlaceholder: "Decisor humano (ex.: lead)",
+      rationalePlaceholder: "Justificativa obrigatória da decisão",
+      repoRootPlaceholder: "Caminho do repositório principal (para aplicar)",
+      acceptApplyBtn: "Aceitar e aplicar patch",
+      holdBtn: "Manter para análise",
+      rejectBtn: "Rejeitar e descartar",
+      reconcileIntegrationBtn: "Reconciliar integração",
+      eventsTitle: "Ledger Imutável de Decisões de Integração",
+      noEvents: "Nenhuma decisão de integração registrada ainda.",
+    },
   },
 } as const;
 

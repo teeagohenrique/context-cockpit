@@ -11,6 +11,9 @@ const mocks = vi.hoisted(() => ({
   authorizeEnvelope: vi.fn(),
   executeEnvelope: vi.fn(),
   reconcileExecutions: vi.fn(),
+  getExecutionIntegration: vi.fn(),
+  integrateExecution: vi.fn(),
+  reconcileExecutionIntegration: vi.fn(),
 }));
 
 vi.mock("../api", () => ({
@@ -129,6 +132,42 @@ describe("ExecutionView", () => {
     mocks.authorizeEnvelope.mockResolvedValue({ ...envValidated, status: "authorized" });
     mocks.executeEnvelope.mockResolvedValue(completedExec);
     mocks.reconcileExecutions.mockResolvedValue([discardedExec]);
+    mocks.getExecutionIntegration.mockResolvedValue({ integration: null, events: [] });
+    mocks.integrateExecution.mockResolvedValue({
+      integration: {
+        id: "wsi_1",
+        execution_id: "exe_ok_1",
+        project_id: "prj_1",
+        envelope_id: "env_auth_1",
+        status: "applied",
+        patch_hash: "sha256:p",
+        expected_base_commit_sha: "abc1234",
+        observed_head_sha: "abc1234",
+        target_paths: ["src/app.py"],
+        decided_by: "lead",
+        decision_ref: null,
+        rationale: "Aprovado",
+        error_message: "",
+        created_at: "2026-12-16T10:05:00+00:00",
+        updated_at: "2026-12-16T10:05:00+00:00",
+      },
+      events: [
+        {
+          seq: 1,
+          id: "wie_1",
+          integration_id: "wsi_1",
+          execution_id: "exe_ok_1",
+          action: "applied_to_working_tree",
+          from_status: "applying",
+          to_status: "applied",
+          actor: "lead",
+          decision_ref: null,
+          rationale: "Aprovado",
+          observed_head_sha: "abc1234",
+          recorded_at: "2026-12-16T10:05:00+00:00",
+        },
+      ],
+    });
   });
 
   it("exibe envelopes, execuções, result_state_hash, banner de patch isolado e violações", async () => {
@@ -202,5 +241,36 @@ describe("ExecutionView", () => {
     // Reconciliação
     fireEvent.click(screen.getByRole("button", { name: /Reconciliar abandonadas/i }));
     expect(await screen.findByRole("status")).toHaveTextContent(/Reconciliação concluída: 1/i);
+  });
+
+  it("permite decidir integração governada (aceitar/reter/rejeitar) e exibe ledger", async () => {
+    renderView();
+    await screen.findByText("exe_ok_1");
+
+    fireEvent.change(screen.getByPlaceholderText(/Decisor humano/i), {
+      target: { value: "lead" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/Justificativa obrigatória da decisão/i), {
+      target: { value: "Aprovado" },
+    });
+    fireEvent.change(screen.getByPlaceholderText(/Caminho do repositório principal/i), {
+      target: { value: "C:/repo" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Aceitar e aplicar patch/i }));
+
+    await waitFor(() =>
+      expect(mocks.integrateExecution).toHaveBeenCalledWith(
+        "exe_ok_1",
+        expect.objectContaining({
+          action: "accept_and_apply",
+          decided_by: "lead",
+          repo_root: "C:/repo",
+        })
+      )
+    );
+    expect(
+      await screen.findByText(/Aplicado na working tree \(APPLIED — sem commit\)/i)
+    ).toBeInTheDocument();
+    expect(await screen.findByText(/#1 applied_to_working_tree/i)).toBeInTheDocument();
   });
 });

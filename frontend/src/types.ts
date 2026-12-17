@@ -591,3 +591,63 @@ export interface ExecuteEnvelopePayload {
   python_args: string[];
   actor?: string;
 }
+
+export type IntegrationDecisionAction =
+  | "accept_and_apply"
+  | "reject_and_discard"
+  | "hold_for_review";
+
+export type IntegrationStatus =
+  | "held"
+  | "rejected"
+  | "drift_blocked"
+  | "applying"
+  | "applied"
+  | "apply_failed"
+  | "outcome_unknown";
+
+export interface WorkspaceIntegrationRecord {
+  id: string;
+  execution_id: string;
+  project_id: string;
+  envelope_id: string;
+  status: IntegrationStatus;
+  patch_hash: string;
+  expected_base_commit_sha: string;
+  observed_head_sha: string;
+  target_paths: string[];
+  decided_by: string;
+  decision_ref: string | null;
+  rationale: string;
+  error_message: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceIntegrationEvent {
+  seq: number | null;
+  id: string;
+  integration_id: string;
+  execution_id: string;
+  action: string;
+  from_status: IntegrationStatus | null;
+  to_status: IntegrationStatus;
+  actor: string;
+  decision_ref: string | null;
+  rationale: string;
+  observed_head_sha: string;
+  recorded_at: string;
+}
+
+export interface WorkspaceIntegrationStateResponse {
+  integration: WorkspaceIntegrationRecord | null;
+  events: WorkspaceIntegrationEvent[];
+}
+
+export interface IntegrateExecutionPayload {
+  action: IntegrationDecisionAction;
+  decided_by: string;
+  rationale: string;
+  repo_root?: string | null;
+  decision_ref?: string | null;
+}

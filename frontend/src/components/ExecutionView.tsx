@@ -13,7 +13,13 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../contexts/I18nContext";
-import type { MissionEnvelope, MissionEnvelopeStatus, MissionExecutionRecord } from "../types";
+import type {
+  IntegrationDecisionAction,
+  MissionEnvelope,
+  MissionEnvelopeStatus,
+  MissionExecutionRecord,
+  WorkspaceIntegrationStateResponse,
+} from "../types";
 
 interface ExecutionViewProps {
   projectId: string | null;
@@ -70,6 +76,8 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
   const [selectedEnvId, setSelectedEnvId] = useState<string | null>(null);
   const [selectedExecId, setSelectedExecId] = useState<string | null>(null);
   const [selectedExecDetail, setSelectedExecDetail] = useState<MissionExecutionRecord | null>(null);
+  const [integrationState, setIntegrationState] =
+    useState<WorkspaceIntegrationStateResponse | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -85,6 +93,11 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
   const [repoRoot, setRepoRoot] = useState("");
   const [pythonArgs, setPythonArgs] = useState("-c, pass");
   const [execActor, setExecActor] = useState("executor");
+
+  // Formulário de integração governada (3C)
+  const [intDecidedBy, setIntDecidedBy] = useState("");
+  const [intRationale, setIntRationale] = useState("");
+  const [intRepoRoot, setIntRepoRoot] = useState("");
 
   const loadData = useCallback(async () => {
     if (!projectId) {
@@ -130,6 +143,7 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
   useEffect(() => {
     if (!selectedExecId) {
       setSelectedExecDetail(null);
+      setIntegrationState(null);
       return;
     }
     let cancelled = false;
@@ -141,6 +155,16 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
       .catch((err) => {
         if (!cancelled) setErrorMsg(parseHttpError(err).detail);
       });
+    if (typeof api.getExecutionIntegration === "function") {
+      void api
+        .getExecutionIntegration(selectedExecId)
+        .then((state) => {
+          if (!cancelled) setIntegrationState(state);
+        })
+        .catch(() => {
+          if (!cancelled) setIntegrationState(null);
+        });
+    }
     return () => {
       cancelled = true;
     };
@@ -210,6 +234,50 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
         rows.length > 0 ? `${et.reconcileSuccess} ${rows.length}` : et.reconcileNone
       );
       await loadData();
+    } catch (err) {
+      setErrorMsg(parseHttpError(err).detail);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleIntegrate = async (action: IntegrationDecisionAction) => {
+    if (!selectedExecDetail) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setInfoMsg(null);
+    try {
+      const next = await api.integrateExecution(selectedExecDetail.id, {
+        action,
+        decided_by: intDecidedBy,
+        rationale: intRationale,
+        repo_root:
+          action === "accept_and_apply"
+            ? intRepoRoot.trim() || repoRoot.trim() || null
+            : null,
+      });
+      setIntegrationState(next);
+      setIntRationale("");
+    } catch (err) {
+      setErrorMsg(parseHttpError(err).detail);
+      if (typeof api.getExecutionIntegration === "function") {
+        void api
+          .getExecutionIntegration(selectedExecDetail.id)
+          .then(setIntegrationState)
+          .catch(() => {});
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReconcileIntegration = async () => {
+    if (!selectedExecDetail) return;
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const next = await api.reconcileExecutionIntegration(selectedExecDetail.id);
+      setIntegrationState(next);
     } catch (err) {
       setErrorMsg(parseHttpError(err).detail);
     } finally {
@@ -639,6 +707,125 @@ export function ExecutionView({ projectId }: ExecutionViewProps) {
                   <p className="text-ink-muted">{et.detail.noDiff}</p>
                 )}
               </div>
+
+              {/* Integração Governada no Repositório (Contrato 4.4) */}
+              {selectedExecDetail.final_status === "completed" &&
+                !selectedExecDetail.patch_discarded && (
+                  <div className="space-y-3 border-t border-borderSubtle pt-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-ink-primary">
+                        {et.integration.title}
+                      </span>
+                      {integrationState?.integration && (
+                        <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] text-cyan-700 dark:text-cyan-300">
+                          {et.integration.statusLabels[integrationState.integration.status]}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-ink-muted">{et.integration.disclaimer}</p>
+
+                    {integrationState?.integration?.error_message && (
+                      <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+                        {integrationState.integration.error_message}
+                      </div>
+                    )}
+
+                    {(!integrationState?.integration ||
+                      integrationState.integration.status === "held" ||
+                      integrationState.integration.status === "drift_blocked") && (
+                      <div className="space-y-2 rounded-lg border border-borderSubtle bg-canvas/60 p-3">
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <input
+                            type="text"
+                            value={intDecidedBy}
+                            onChange={(e) => setIntDecidedBy(e.target.value)}
+                            placeholder={et.integration.decidedByPlaceholder}
+                            className="rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 text-xs text-ink-primary"
+                          />
+                          <input
+                            type="text"
+                            value={intRationale}
+                            onChange={(e) => setIntRationale(e.target.value)}
+                            placeholder={et.integration.rationalePlaceholder}
+                            className="rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 text-xs text-ink-primary"
+                          />
+                        </div>
+                        <input
+                          type="text"
+                          value={intRepoRoot}
+                          onChange={(e) => setIntRepoRoot(e.target.value)}
+                          placeholder={et.integration.repoRootPlaceholder}
+                          className="w-full rounded-lg border border-borderSubtle bg-panel px-2.5 py-1.5 font-mono text-xs text-ink-primary"
+                        />
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleIntegrate("accept_and_apply")}
+                            className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-50"
+                          >
+                            {et.integration.acceptApplyBtn}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleIntegrate("hold_for_review")}
+                            className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-700 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+                          >
+                            {et.integration.holdBtn}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleIntegrate("reject_and_discard")}
+                            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-700 transition hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+                          >
+                            {et.integration.rejectBtn}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {(integrationState?.integration?.status === "applying" ||
+                      integrationState?.integration?.status === "apply_failed") && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleReconcileIntegration()}
+                        className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-700 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+                      >
+                        {et.integration.reconcileIntegrationBtn}
+                      </button>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-ink-muted">
+                        {et.integration.eventsTitle}
+                      </div>
+                      {!integrationState || integrationState.events.length === 0 ? (
+                        <p className="text-[11px] text-ink-muted">{et.integration.noEvents}</p>
+                      ) : (
+                        <ol className="space-y-1">
+                          {integrationState.events.map((ev) => (
+                            <li
+                              key={ev.id}
+                              className="rounded border border-borderSubtle bg-canvas/50 px-2.5 py-1.5 text-[11px]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2 font-mono">
+                                <span className="font-semibold text-ink-primary">
+                                  #{ev.seq ?? "-"} {ev.action} ({ev.from_status ?? "—"} →{" "}
+                                  {ev.to_status})
+                                </span>
+                                <span className="text-ink-muted">{ev.actor}</span>
+                              </div>
+                              <div className="mt-0.5 text-ink-secondary">{ev.rationale}</div>
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                    </div>
+                  </div>
+                )}
             </div>
           )}
         </div>

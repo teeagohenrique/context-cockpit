@@ -355,3 +355,89 @@ def test_l3_list_get_and_reconcile_executions(tmp_path: Path) -> None:
         assert rec_res.status_code == 200
         assert len(rec_res.json()) == 1
         assert rec_res.json()[0]["final_status"] == MissionEnvelopeStatus.INTERRUPTED.value
+
+
+def test_l3_workspace_integration_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ids = _seed_l3_fixture(tmp_path)
+    monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+    monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+
+    app = create_app(ids["db_path"])
+    repo = CockpitRepository(Database(ids["db_path"]))
+    app.state.l3_executor = MissionExecutorService(repo, harness_runner=_fake_runner(tmp_path))
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+            ).status_code
+            == 200
+        )
+        exec_res = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/execute",
+            json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+        )
+        assert exec_res.status_code == 200
+        exec_id = exec_res.json()["id"]
+
+        # GET inicial (sem decisão ainda)
+        get0 = client.get(f"/api/executions/{exec_id}/integration")
+        assert get0.status_code == 200
+        assert get0.json() == {"integration": None, "events": []}
+
+        # 404 para execução inexistente e 422 extra="forbid"
+        assert client.get("/api/executions/exe_missing/integration").status_code == 404
+        assert (
+            client.post(
+                f"/api/executions/{exec_id}/integrate",
+                json={
+                    "action": "hold_for_review",
+                    "decided_by": "lead",
+                    "rationale": "ok",
+                    "diff_text": "forbidden",
+                },
+            ).status_code
+            == 422
+        )
+
+        # Hold -> HELD, depois Accept & Apply -> APPLIED
+        hold_res = client.post(
+            f"/api/executions/{exec_id}/integrate",
+            json={
+                "action": "hold_for_review",
+                "decided_by": "lead",
+                "rationale": "Analisando diff.",
+            },
+        )
+        assert hold_res.status_code == 200
+        assert hold_res.json()["integration"]["status"] == "held"
+
+        apply_res = client.post(
+            f"/api/executions/{exec_id}/integrate",
+            json={
+                "action": "accept_and_apply",
+                "decided_by": "lead",
+                "rationale": "Aplicar na working tree.",
+                "repo_root": ids["repo_root"],
+            },
+        )
+        assert apply_res.status_code == 200
+        assert apply_res.json()["integration"]["status"] == "applied"
+        assert len(apply_res.json()["events"]) == 3
+        assert (Path(ids["repo_root"]) / "src" / "app.py").read_text(encoding="utf-8") == (
+            "print('executed_via_l3')\n"
+        )
+
+        # Reaplicação -> 409
+        dup_res = client.post(
+            f"/api/executions/{exec_id}/integrate",
+            json={
+                "action": "accept_and_apply",
+                "decided_by": "lead",
+                "rationale": "Duplicado",
+                "repo_root": ids["repo_root"],
+            },
+        )
+        assert dup_res.status_code == 409

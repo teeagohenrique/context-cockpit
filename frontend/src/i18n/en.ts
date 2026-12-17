@@ -649,5 +649,28 @@ export const en = {
       diffTitle: "Collected Diff (read-only)",
       noDiff: "No diff available.",
     },
+    integration: {
+      title: "Governed Repository Integration (Contract 4.4)",
+      disclaimer:
+        "Applying modifies the local working tree only (no commit or push) and does not represent final acceptance.",
+      statusLabels: {
+        held: "Held for review (HELD)",
+        rejected: "Rejected (REJECTED)",
+        drift_blocked: "Blocked by drift (DRIFT_BLOCKED)",
+        applying: "Applying (APPLYING)",
+        applied: "Applied to working tree (APPLIED — uncommitted)",
+        apply_failed: "Apply failed (APPLY_FAILED)",
+        outcome_unknown: "Outcome unknown (OUTCOME_UNKNOWN — locked)",
+      },
+      decidedByPlaceholder: "Human decider (e.g. lead)",
+      rationalePlaceholder: "Mandatory decision rationale",
+      repoRootPlaceholder: "Main repository path (required to apply)",
+      acceptApplyBtn: "Accept & apply patch",
+      holdBtn: "Hold for review",
+      rejectBtn: "Reject & discard",
+      reconcileIntegrationBtn: "Reconcile integration",
+      eventsTitle: "Immutable Integration Decision Ledger",
+      noEvents: "No integration decisions recorded yet.",
+    },
   },
 } as const;

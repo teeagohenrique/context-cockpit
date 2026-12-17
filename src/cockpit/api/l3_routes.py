@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from cockpit.domain.enums import LifecycleState
+from cockpit.domain.enums import IntegrationDecisionAction, LifecycleState
 from cockpit.domain.models import CommandSpec
 from cockpit.harness import (
     AclPolicyError,
@@ -36,6 +36,14 @@ from cockpit.services.mission_executor import (
     ExecutionIntegrityError,
     ExecutionPreconditionError,
     MissionExecutorService,
+)
+from cockpit.services.workspace_integration import (
+    IntegrationConflictError,
+    IntegrationDriftError,
+    IntegrationNotFoundError,
+    IntegrationValidationError,
+    WorkspaceIntegrationError,
+    WorkspaceIntegrationService,
 )
 from cockpit.services.workspace_isolation import WorkspaceIsolationError
 
@@ -79,6 +87,54 @@ class ExecuteEnvelopeRequest(BaseModel):
         return args
 
 
+class IntegrateExecutionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: IntegrationDecisionAction
+    decided_by: str = Field(min_length=1)
+    rationale: str = Field(min_length=1)
+    repo_root: str | None = None
+    decision_ref: str | None = None
+
+    @field_validator("decided_by", "rationale")
+    @classmethod
+    def _reject_blank_or_nul(cls, value: str) -> str:
+        if "\x00" in value or not value.strip():
+            raise ValueError("Campo obrigatório não pode ser vazio nem conter NUL.")
+        return value
+
+    @field_validator("repo_root", "decision_ref")
+    @classmethod
+    def _reject_nul_optional(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("Campo não pode conter byte NUL.")
+        return value
+
+
+class ReconcileIntegrationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    repo_root: str | None = None
+    actor: str = Field(default="reconciler", min_length=1)
+    rationale: str = Field(
+        default="Reconciliação após falha/interrupção na aplicação.", min_length=1
+    )
+
+    @field_validator("actor", "rationale")
+    @classmethod
+    def _reject_blank_or_nul(cls, value: str) -> str:
+        if "\x00" in value or not value.strip():
+            raise ValueError("Campo obrigatório não pode ser vazio nem conter NUL.")
+        return value
+
+    @field_validator("repo_root")
+    @classmethod
+    def _reject_nul_repo_root(cls, value: str | None) -> str | None:
+        if value is not None and "\x00" in value:
+            raise ValueError("repo_root não pode conter byte NUL.")
+        return value
+
+
 def create_l3_router(
     repo: CockpitRepository,
     *,
@@ -92,6 +148,7 @@ def create_l3_router(
     router = APIRouter()
     envelope_svc = MissionEnvelopeService(repo)
     default_executor_svc = MissionExecutorService(repo)
+    integration_svc = WorkspaceIntegrationService(repo)
 
     def _get_executor(request: Request) -> MissionExecutorService:
         custom = getattr(request.app.state, "l3_executor", None)
@@ -286,5 +343,72 @@ def create_l3_router(
             raise
 
         return rec.model_dump()
+
+    @router.get("/api/executions/{execution_id}/integration")
+    def get_execution_integration(execution_id: str) -> dict[str, Any]:
+        try:
+            rec, events = integration_svc.get_integration_state(execution_id)
+        except IntegrationNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "integration": rec.model_dump() if rec is not None else None,
+            "events": [ev.model_dump() for ev in events],
+        }
+
+    @router.post("/api/executions/{execution_id}/integrate")
+    def integrate_execution(
+        execution_id: str,
+        body: IntegrateExecutionRequest,
+    ) -> dict[str, Any]:
+        repo_path = Path(body.repo_root) if body.repo_root else None
+        try:
+            rec, events = integration_svc.decide_and_integrate(
+                execution_id,
+                action=body.action,
+                decided_by=body.decided_by,
+                rationale=body.rationale,
+                repo_root=repo_path,
+                decision_ref=body.decision_ref,
+            )
+        except IntegrationNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (IntegrationConflictError, IntegrationDriftError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except IntegrationValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except WorkspaceIntegrationError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "integration": rec.model_dump(),
+            "events": [ev.model_dump() for ev in events],
+        }
+
+    @router.post("/api/executions/{execution_id}/integration/reconcile")
+    def reconcile_execution_integration(
+        execution_id: str,
+        body: ReconcileIntegrationRequest | None = None,
+    ) -> dict[str, Any]:
+        repo_path = Path(body.repo_root) if (body is not None and body.repo_root) else None
+        actor = body.actor if body is not None else "reconciler"
+        rationale = (
+            body.rationale
+            if body is not None
+            else "Reconciliação após falha/interrupção na aplicação."
+        )
+        try:
+            rec, events = integration_svc.reconcile_integration(
+                execution_id,
+                actor=actor,
+                rationale=rationale,
+                repo_root=repo_path,
+            )
+        except IntegrationNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except IntegrationConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "integration": rec.model_dump(),
+            "events": [ev.model_dump() for ev in events],
+        }
 
     return router
