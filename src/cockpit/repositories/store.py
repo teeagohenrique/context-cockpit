@@ -1,4 +1,4 @@
-"""Repositório SQLite para todas as 12 entidades do Cockpit de Contexto."""
+﻿"""RepositÃ³rio SQLite para todas as 12 entidades do Cockpit de Contexto."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from cockpit.domain.enums import (
     EvidenceSourceType,
     GoalPlanStatus,
     IncludedLevel,
+    IntegrationStatus,
     LifecycleState,
     MemoryReviewState,
     MemoryValidityStatus,
@@ -55,25 +56,27 @@ from cockpit.domain.models import (
     SkillResourceAuthorization,
     SkillResourceRevocation,
     Stage,
+    WorkspaceIntegrationEvent,
+    WorkspaceIntegrationRecord,
     utc_now_iso,
 )
 from cockpit.repositories.database import Database
 
 
 class ConcurrentModificationError(RuntimeError):
-    """Sinaliza que o registro alvo foi alterado concorrentemente antes da gravação atômica."""
+    """Sinaliza que o registro alvo foi alterado concorrentemente antes da gravaÃ§Ã£o atÃ´mica."""
 
 
 class MissingEvidenceReferenceError(ValueError):
-    """Sinaliza que uma ou mais evidências exigidas não existem no projeto alvo."""
+    """Sinaliza que uma ou mais evidÃªncias exigidas nÃ£o existem no projeto alvo."""
 
 
 class GoalBudgetExhaustedError(RuntimeError):
-    """Sinaliza que o orçamento global de retentativas/missões do GoalPlan foi esgotado."""
+    """Sinaliza que o orÃ§amento global de retentativas/missÃµes do GoalPlan foi esgotado."""
 
 
 class CockpitRepository:
-    """Operações CRUD determinísticas sobre SQLite (sem regras de negócio do compilador)."""
+    """OperaÃ§Ãµes CRUD determinÃ­sticas sobre SQLite (sem regras de negÃ³cio do compilador)."""
 
     def __init__(self, db: Database) -> None:
         self.db = db
@@ -248,7 +251,7 @@ class CockpitRepository:
                 )
                 if cur.rowcount != 1:
                     raise ConcurrentModificationError(
-                        f"Conflito concorrente: estado do item '{item_id}' mudou antes da gravação."
+                        f"Conflito concorrente: estado do item '{item_id}' mudou antes da gravaÃ§Ã£o."
                     )
             else:
                 conn.execute(
@@ -317,7 +320,7 @@ class CockpitRepository:
         return self.get_decision(decision_id)
 
     def revoke_decision(self, decision_id: str, rationale: str, revoked_at: str) -> Decision | None:
-        """Revoga uma decisão preservando histórico, justificativa e snapshots antigos."""
+        """Revoga uma decisÃ£o preservando histÃ³rico, justificativa e snapshots antigos."""
         with self.db.transaction() as conn:
             conn.execute(
                 """
@@ -428,7 +431,7 @@ class CockpitRepository:
         expected_item_state: LifecycleState | None = None,
         expected_evidence_hashes: dict[str, tuple[str | None, str | None]] | None = None,
     ) -> ContextItem | None:
-        """Atualiza hashes/auditoria das evidências e restaura SOMENTE o item alvo em transação única (com guarda otimista)."""
+        """Atualiza hashes/auditoria das evidÃªncias e restaura SOMENTE o item alvo em transaÃ§Ã£o Ãºnica (com guarda otimista)."""
         now = utc_now_iso()
         with self.db.transaction() as conn:
             for ev_id, new_content_hash, new_excerpt_hash, prev_content_hash in evidence_updates:
@@ -471,7 +474,7 @@ class CockpitRepository:
                     )
                 if cur_ev.rowcount != 1:
                     raise ConcurrentModificationError(
-                        f"Conflito concorrente: evidência '{ev_id}' foi alterada antes da gravação."
+                        f"Conflito concorrente: evidÃªncia '{ev_id}' foi alterada antes da gravaÃ§Ã£o."
                     )
 
             if expected_item_state is not None:
@@ -494,7 +497,7 @@ class CockpitRepository:
                 )
             if cur_item.rowcount != 1:
                 raise ConcurrentModificationError(
-                    f"Conflito concorrente: estado do item '{item_id}' mudou antes da gravação."
+                    f"Conflito concorrente: estado do item '{item_id}' mudou antes da gravaÃ§Ã£o."
                 )
 
             row = conn.execute(
@@ -508,7 +511,7 @@ class CockpitRepository:
         retired_item_id: str,
         successor_item: ContextItem,
     ) -> ContextItem:
-        """Aposenta um item marcando-o como superseded e criando um sucessor explicativo em transação única."""
+        """Aposenta um item marcando-o como superseded e criando um sucessor explicativo em transaÃ§Ã£o Ãºnica."""
         now = utc_now_iso()
         with self.db.transaction() as conn:
             conn.execute(
@@ -734,7 +737,7 @@ class CockpitRepository:
         return package
 
     def get_approval_idempotency(self, idempotency_key: str) -> tuple[str, str] | None:
-        """Retorna (request_fingerprint, package_id) se a chave de idempotência já existir."""
+        """Retorna (request_fingerprint, package_id) se a chave de idempotÃªncia jÃ¡ existir."""
         with self.db.transaction() as conn:
             row = conn.execute(
                 "SELECT request_fingerprint, package_id FROM approval_idempotency WHERE idempotency_key = ?",
@@ -753,7 +756,7 @@ class CockpitRepository:
         idempotency_key: str | None = None,
         request_fingerprint: str | None = None,
     ) -> tuple[Package, Decision]:
-        """Persiste pacote, itens selecionados, mini-ADR e chave de idempotência atomicamente."""
+        """Persiste pacote, itens selecionados, mini-ADR e chave de idempotÃªncia atomicamente."""
         with self.db.transaction() as conn:
             conn.execute(
                 """
@@ -1116,10 +1119,10 @@ class CockpitRepository:
             recorded_at=row["recorded_at"],
         )
 
-    # --- Discovered Candidates (Inventário Estrutural — ADR-013/014) ---
+    # --- Discovered Candidates (InventÃ¡rio Estrutural â€” ADR-013/014) ---
 
     def upsert_discovered_candidate(self, candidate: DiscoveredCandidate) -> DiscoveredCandidate:
-        """Persiste candidato sem duplicar; dismissed/promoted só reaparecem se excerpt_hash mudar."""
+        """Persiste candidato sem duplicar; dismissed/promoted sÃ³ reaparecem se excerpt_hash mudar."""
         now = utc_now_iso()
         with self.db.transaction() as conn:
             existing = conn.execute(
@@ -1167,7 +1170,7 @@ class CockpitRepository:
                 return candidate
 
             if existing["excerpt_hash"] == candidate.excerpt_hash:
-                # Trecho idêntico: preserva status atual (inclusive dismissed/promoted) sem duplicar
+                # Trecho idÃªntico: preserva status atual (inclusive dismissed/promoted) sem duplicar
                 if existing["source_hash"] != candidate.source_hash:
                     conn.execute(
                         "UPDATE discovered_candidates SET source_hash = ?, updated_at = ? WHERE id = ?",
@@ -1299,7 +1302,7 @@ class CockpitRepository:
         payload_edited: bool,
         review_duration_seconds: float | None,
     ) -> tuple[ContextItem, Evidence]:
-        """Persiste item, supersessão, evidência, vínculo e status do candidato em uma única transação."""
+        """Persiste item, supersessÃ£o, evidÃªncia, vÃ­nculo e status do candidato em uma Ãºnica transaÃ§Ã£o."""
         now = utc_now_iso()
         with self.db.transaction() as conn:
             conn.execute(
@@ -1403,7 +1406,7 @@ class CockpitRepository:
             )
             if updated.rowcount != 1:
                 raise sqlite3.IntegrityError(
-                    f"Candidato '{candidate_id}' não está mais em estado 'suggested'."
+                    f"Candidato '{candidate_id}' nÃ£o estÃ¡ mais em estado 'suggested'."
                 )
         return item, evidence
 
@@ -1431,12 +1434,12 @@ class CockpitRepository:
             updated_at=row["updated_at"],
         )
 
-    # --- Autorização granular append-only de recursos N3 (ADR-018) ---------------------
+    # --- AutorizaÃ§Ã£o granular append-only de recursos N3 (ADR-018) ---------------------
 
     def record_skill_resource_authorization(
         self, auth: SkillResourceAuthorization
     ) -> SkillResourceAuthorization:
-        """Insere decisão humana append-only em skill_resource_authorizations."""
+        """Insere decisÃ£o humana append-only em skill_resource_authorizations."""
         with self.db.transaction() as conn:
             cur = conn.execute(
                 """
@@ -1466,7 +1469,7 @@ class CockpitRepository:
     def record_skill_resource_revocation(
         self, revocation: SkillResourceRevocation
     ) -> SkillResourceRevocation:
-        """Insere revogação append-only vinculada ao decision_id específico."""
+        """Insere revogaÃ§Ã£o append-only vinculada ao decision_id especÃ­fico."""
         with self.db.transaction() as conn:
             cur = conn.execute(
                 """
@@ -1492,7 +1495,7 @@ class CockpitRepository:
         skill_id: str,
         resource_path: str,
     ) -> list[SkillResourceAuthorization]:
-        """Retorna o histórico completo ordenado por seq ascendente."""
+        """Retorna o histÃ³rico completo ordenado por seq ascendente."""
         with self.db.transaction() as conn:
             rows = conn.execute(
                 """
@@ -1526,7 +1529,7 @@ class CockpitRepository:
         resource_path: str,
         content_hash: str,
     ) -> SkillResourceAuthorization | None:
-        """Retorna a decisão mais recente (por seq) para a identidade completa."""
+        """Retorna a decisÃ£o mais recente (por seq) para a identidade completa."""
         with self.db.transaction() as conn:
             row = conn.execute(
                 """
@@ -1554,7 +1557,7 @@ class CockpitRepository:
         )
 
     def is_skill_resource_decision_revoked(self, decision_id: str) -> bool:
-        """Verifica se o decision_id específico possui registro de revogação."""
+        """Verifica se o decision_id especÃ­fico possui registro de revogaÃ§Ã£o."""
         with self.db.transaction() as conn:
             row = conn.execute(
                 "SELECT 1 FROM skill_resource_revocations WHERE decision_id = ? LIMIT 1",
@@ -1563,7 +1566,7 @@ class CockpitRepository:
         return row is not None
 
     def has_project_skill(self, project_id: str, skill_id: str) -> bool:
-        """Verifica se a skill está vinculada ao projeto em project_skills."""
+        """Verifica se a skill estÃ¡ vinculada ao projeto em project_skills."""
         with self.db.transaction() as conn:
             row = conn.execute(
                 "SELECT 1 FROM project_skills WHERE project_id = ? AND skill_id = ? LIMIT 1",
@@ -1578,7 +1581,7 @@ class CockpitRepository:
         skill_id: str,
         revocation: SkillResourceRevocation,
     ) -> tuple[str, SkillResourceRevocation | None]:
-        """Verifica vínculo, vigência V2 (último seq) e grava revogação atomicamente."""
+        """Verifica vÃ­nculo, vigÃªncia V2 (Ãºltimo seq) e grava revogaÃ§Ã£o atomicamente."""
         try:
             with self.db.immediate_transaction() as conn:
                 target = conn.execute(
@@ -1818,7 +1821,7 @@ class CockpitRepository:
             )
             if cur.rowcount == 0:
                 raise ConcurrentModificationError(
-                    f"MissionEnvelope {envelope.id} não está em DRAFT ou foi alterado concorrentemente."
+                    f"MissionEnvelope {envelope.id} nÃ£o estÃ¡ em DRAFT ou foi alterado concorrentemente."
                 )
         return envelope
 
@@ -1861,7 +1864,7 @@ class CockpitRepository:
             )
             if cur.rowcount == 0:
                 raise ConcurrentModificationError(
-                    f"MissionEnvelope {envelope_id} não está mais em {expected_from_status.value}."
+                    f"MissionEnvelope {envelope_id} nÃ£o estÃ¡ mais em {expected_from_status.value}."
                 )
             conn.execute(
                 """
@@ -1919,7 +1922,7 @@ class CockpitRepository:
             )
             if cur.rowcount == 0:
                 raise ConcurrentModificationError(
-                    f"MissionEnvelope {old_envelope_id} não está mais em {expected_from_status.value}."
+                    f"MissionEnvelope {old_envelope_id} nÃ£o estÃ¡ mais em {expected_from_status.value}."
                 )
             conn.execute(
                 """
@@ -2202,7 +2205,7 @@ class CockpitRepository:
                 missing = [eid for eid in require_evidence_ids if eid not in found_ids]
                 if missing:
                     raise MissingEvidenceReferenceError(
-                        f"Evidências inexistentes ou de outro projeto na promoção: {missing}"
+                        f"EvidÃªncias inexistentes ou de outro projeto na promoÃ§Ã£o: {missing}"
                     )
 
             cur = conn.execute(
@@ -2268,7 +2271,7 @@ class CockpitRepository:
             )
             if cur.rowcount == 0:
                 raise ConcurrentModificationError(
-                    f"EngineeringMemory {old_memory_id} não está mais em {expected_validity.value}."
+                    f"EngineeringMemory {old_memory_id} nÃ£o estÃ¡ mais em {expected_validity.value}."
                 )
             self._insert_memory_event(conn, supersession_event)
             conn.execute(
@@ -2434,7 +2437,7 @@ class CockpitRepository:
                 used_missions = int(used_row["used"]) if used_row is not None else 0
                 if used_missions + plan.budget.missions_created_count > plan.budget.max_missions_per_goal:
                     raise GoalBudgetExhaustedError(
-                        f"Orçamento compartilhado de missões excedido para goal {plan.goal_id!r}: "
+                        f"OrÃ§amento compartilhado de missÃµes excedido para goal {plan.goal_id!r}: "
                         f"usadas={used_missions}, novas={plan.budget.missions_created_count}, "
                         f"limite={plan.budget.max_missions_per_goal}."
                     )
@@ -2549,7 +2552,7 @@ class CockpitRepository:
             )
             if cur_env.rowcount == 0:
                 raise ConcurrentModificationError(
-                    f"MissionEnvelope {old_envelope_id} não está mais em {expected_from_status.value}."
+                    f"MissionEnvelope {old_envelope_id} nÃ£o estÃ¡ mais em {expected_from_status.value}."
                 )
 
             conn.execute(
@@ -2585,7 +2588,7 @@ class CockpitRepository:
             )
             if cur_step.rowcount == 0:
                 raise ConcurrentModificationError(
-                    f"GoalPlanStep {step_id} não encontrado no plano {plan_id}."
+                    f"GoalPlanStep {step_id} nÃ£o encontrado no plano {plan_id}."
                 )
 
             plan_row = conn.execute(
@@ -2631,7 +2634,7 @@ class CockpitRepository:
         transition: MissionEnvelopeTransition,
         record: MissionExecutionRecord,
     ) -> tuple[MissionEnvelope, MissionExecutionRecord]:
-        """Executa claim ``AUTHORIZED -> DISPATCHED`` + inserção de ``mission_executions`` na mesma transação."""
+        """Executa claim ``AUTHORIZED -> DISPATCHED`` + inserÃ§Ã£o de ``mission_executions`` na mesma transaÃ§Ã£o."""
         now = transition.recorded_at
         with self.db.transaction() as conn:
             cur = conn.execute(
@@ -2649,7 +2652,7 @@ class CockpitRepository:
             )
             if cur.rowcount == 0:
                 raise ConcurrentModificationError(
-                    f"MissionEnvelope {envelope_id} não está mais em authorized."
+                    f"MissionEnvelope {envelope_id} nÃ£o estÃ¡ mais em authorized."
                 )
             conn.execute(
                 """
@@ -2784,7 +2787,7 @@ class CockpitRepository:
             )
             if cur_exec.rowcount == 0:
                 raise ConcurrentModificationError(
-                    f"MissionExecutionRecord {record.id} não encontrado."
+                    f"MissionExecutionRecord {record.id} nÃ£o encontrado."
                 )
 
             cur_env = conn.execute(
@@ -2802,7 +2805,7 @@ class CockpitRepository:
             )
             if cur_env.rowcount == 0:
                 raise ConcurrentModificationError(
-                    f"MissionEnvelope {record.envelope_id} não está mais em dispatched."
+                    f"MissionEnvelope {record.envelope_id} nÃ£o estÃ¡ mais em dispatched."
                 )
 
             conn.execute(
@@ -2900,7 +2903,7 @@ class CockpitRepository:
             )
             if cur.rowcount == 0:
                 raise ConcurrentModificationError(
-                    f"MissionExecutionRecord {record.id} não encontrado."
+                    f"MissionExecutionRecord {record.id} nÃ£o encontrado."
                 )
         return record
 
@@ -2938,6 +2941,221 @@ class CockpitRepository:
                     (project_id,),
                 ).fetchall()
             return [self._row_to_mission_execution(row) for row in rows]
+
+    # --- Workspace Integrations (L3-3 / Contrato 4.4) ---
+
+    @staticmethod
+    def _row_to_workspace_integration(row: sqlite3.Row) -> WorkspaceIntegrationRecord:
+        return WorkspaceIntegrationRecord(
+            id=row["id"],
+            execution_id=row["execution_id"],
+            project_id=row["project_id"],
+            envelope_id=row["envelope_id"],
+            status=IntegrationStatus(row["status"]),
+            patch_hash=row["patch_hash"],
+            expected_base_commit_sha=row["expected_base_commit_sha"],
+            observed_head_sha=row["observed_head_sha"],
+            target_paths=json.loads(row["target_paths_json"]),
+            decided_by=row["decided_by"],
+            decision_ref=row["decision_ref"],
+            rationale=row["rationale"],
+            error_message=row["error_message"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_workspace_integration_event(row: sqlite3.Row) -> WorkspaceIntegrationEvent:
+        return WorkspaceIntegrationEvent(
+            seq=row["seq"],
+            id=row["id"],
+            integration_id=row["integration_id"],
+            execution_id=row["execution_id"],
+            action=row["action"],
+            from_status=IntegrationStatus(row["from_status"]) if row["from_status"] else None,
+            to_status=IntegrationStatus(row["to_status"]),
+            actor=row["actor"],
+            decision_ref=row["decision_ref"],
+            rationale=row["rationale"],
+            observed_head_sha=row["observed_head_sha"],
+            recorded_at=row["recorded_at"],
+        )
+
+    @staticmethod
+    def _insert_integration_event_in_tx(
+        conn: sqlite3.Connection, event: WorkspaceIntegrationEvent
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO workspace_integration_events (
+                id, integration_id, execution_id, action, from_status, to_status,
+                actor, decision_ref, rationale, observed_head_sha, recorded_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event.id,
+                event.integration_id,
+                event.execution_id,
+                event.action,
+                event.from_status.value if event.from_status else None,
+                event.to_status.value,
+                event.actor,
+                event.decision_ref,
+                event.rationale,
+                event.observed_head_sha,
+                event.recorded_at,
+            ),
+        )
+
+    def get_workspace_integration_by_execution(
+        self, execution_id: str
+    ) -> WorkspaceIntegrationRecord | None:
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM workspace_integrations WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            return self._row_to_workspace_integration(row) if row else None
+
+    def list_workspace_integration_events(
+        self, execution_id: str
+    ) -> list[WorkspaceIntegrationEvent]:
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM workspace_integration_events
+                WHERE execution_id = ?
+                ORDER BY seq ASC
+                """,
+                (execution_id,),
+            ).fetchall()
+            return [self._row_to_workspace_integration_event(row) for row in rows]
+
+    def upsert_workspace_integration_atomic(
+        self,
+        record: WorkspaceIntegrationRecord,
+        event: WorkspaceIntegrationEvent,
+        *,
+        allowed_from_statuses: set[IntegrationStatus],
+    ) -> WorkspaceIntegrationRecord:
+        """Cria ou transiciona o estado de integraÃ§Ã£o + evento append-only em uma transaÃ§Ã£o."""
+        with self.db.transaction() as conn:
+            existing = conn.execute(
+                "SELECT id, status FROM workspace_integrations WHERE execution_id = ?",
+                (record.execution_id,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO workspace_integrations (
+                        id, execution_id, project_id, envelope_id, status, patch_hash,
+                        expected_base_commit_sha, observed_head_sha, target_paths_json,
+                        decided_by, decision_ref, rationale, error_message, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.id,
+                        record.execution_id,
+                        record.project_id,
+                        record.envelope_id,
+                        record.status.value,
+                        record.patch_hash,
+                        record.expected_base_commit_sha,
+                        record.observed_head_sha,
+                        json.dumps(record.target_paths),
+                        record.decided_by,
+                        record.decision_ref,
+                        record.rationale,
+                        record.error_message,
+                        record.created_at,
+                        record.updated_at,
+                    ),
+                )
+                self._insert_integration_event_in_tx(conn, event)
+                return record
+
+            allowed_vals = [s.value for s in allowed_from_statuses]
+            placeholders = ", ".join("?" for _ in allowed_vals)
+            cur = conn.execute(
+                f"""
+                UPDATE workspace_integrations
+                SET status = ?, observed_head_sha = ?, target_paths_json = ?,
+                    decided_by = ?, decision_ref = ?, rationale = ?, error_message = ?,
+                    updated_at = ?
+                WHERE execution_id = ? AND status IN ({placeholders})
+                """,
+                (
+                    record.status.value,
+                    record.observed_head_sha,
+                    json.dumps(record.target_paths),
+                    record.decided_by,
+                    record.decision_ref,
+                    record.rationale,
+                    record.error_message,
+                    record.updated_at,
+                    record.execution_id,
+                    *allowed_vals,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"IntegraÃ§Ã£o da execuÃ§Ã£o {record.execution_id} nÃ£o estÃ¡ em estado elegÃ­vel "
+                    f"(atual={existing['status']!r})."
+                )
+            fixed_event = event.model_copy(
+                update={
+                    "integration_id": existing["id"],
+                    "from_status": IntegrationStatus(existing["status"]),
+                }
+            )
+            self._insert_integration_event_in_tx(conn, fixed_event)
+            row = conn.execute(
+                "SELECT * FROM workspace_integrations WHERE execution_id = ?",
+                (record.execution_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_workspace_integration(row)
+
+    def finalize_workspace_integration_atomic(
+        self,
+        execution_id: str,
+        *,
+        expected_from_status: IntegrationStatus,
+        new_status: IntegrationStatus,
+        observed_head_sha: str,
+        error_message: str,
+        event: WorkspaceIntegrationEvent,
+    ) -> WorkspaceIntegrationRecord:
+        """Finaliza transiÃ§Ã£o ``APPLYING -> APPLIED|DRIFT_BLOCKED|FAILED`` atomicamente."""
+        with self.db.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE workspace_integrations
+                SET status = ?, observed_head_sha = ?, error_message = ?, updated_at = ?
+                WHERE execution_id = ? AND status = ?
+                """,
+                (
+                    new_status.value,
+                    observed_head_sha,
+                    error_message,
+                    event.recorded_at,
+                    execution_id,
+                    expected_from_status.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"IntegraÃ§Ã£o da execuÃ§Ã£o {execution_id} nÃ£o estÃ¡ mais em {expected_from_status.value}."
+                )
+            self._insert_integration_event_in_tx(conn, event)
+            row = conn.execute(
+                "SELECT * FROM workspace_integrations WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_workspace_integration(row)
 
     def list_abandoned_executions(
         self,

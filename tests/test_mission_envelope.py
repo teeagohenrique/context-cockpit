@@ -361,7 +361,7 @@ def test_migration_011_upgrades_from_user_version_10(tmp_path: Path) -> None:
 
     db = Database(db_file)
     with db.transaction() as check:
-        assert int(check.execute("PRAGMA user_version;").fetchone()[0]) == 14
+        assert int(check.execute("PRAGMA user_version;").fetchone()[0]) == 15
         tables = {
             r[0]
             for r in check.execute(

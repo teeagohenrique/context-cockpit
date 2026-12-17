@@ -20,6 +20,7 @@ from cockpit.domain.enums import (
     EvidenceSourceType,
     GoalPlanStatus,
     IncludedLevel,
+    IntegrationStatus,
     LifecycleState,
     MemoryReviewState,
     MemoryValidityStatus,
@@ -841,3 +842,44 @@ class MissionExecutionRecord(BaseModel):
     error_message: str = ""
     started_at: str = Field(default_factory=utc_now_iso)
     finished_at: str | None = None
+
+
+class WorkspaceIntegrationRecord(BaseModel):
+    """Estado governado da integração de um patch isolado no repositório principal (L3-3)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: new_id("wsi"))
+    execution_id: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    envelope_id: str = Field(min_length=1)
+    status: IntegrationStatus
+    patch_hash: str = Field(min_length=1)
+    expected_base_commit_sha: str = Field(min_length=1)
+    observed_head_sha: str = ""
+    target_paths: list[str] = Field(default_factory=list)
+    decided_by: str = Field(min_length=1)
+    decision_ref: str | None = None
+    rationale: str = Field(min_length=1)
+    error_message: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class WorkspaceIntegrationEvent(BaseModel):
+    """Registro append-only de decisão ou transição na integração de workspace."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int | None = None
+    id: str = Field(default_factory=lambda: new_id("wie"))
+    integration_id: str = Field(min_length=1)
+    execution_id: str = Field(min_length=1)
+    action: str = Field(min_length=1)
+    from_status: IntegrationStatus | None = None
+    to_status: IntegrationStatus
+    actor: str = Field(min_length=1)
+    decision_ref: str | None = None
+    rationale: str = Field(min_length=1)
+    observed_head_sha: str = ""
+    recorded_at: str = Field(default_factory=utc_now_iso)

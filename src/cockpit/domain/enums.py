@@ -219,3 +219,19 @@ class MemoryReviewState(StrEnum):
     UNREVIEWED = "unreviewed"
     APPROVED = "approved"
     REJECTED = "rejected"
+
+
+class IntegrationDecisionAction(StrEnum):
+    ACCEPT_AND_APPLY = "accept_and_apply"
+    REJECT_AND_DISCARD = "reject_and_discard"
+    HOLD_FOR_REVIEW = "hold_for_review"
+
+
+class IntegrationStatus(StrEnum):
+    HELD = "held"
+    REJECTED = "rejected"
+    DRIFT_BLOCKED = "drift_blocked"
+    APPLYING = "applying"
+    APPLIED = "applied"
+    APPLY_FAILED = "apply_failed"
+    OUTCOME_UNKNOWN = "outcome_unknown"
