@@ -144,7 +144,7 @@ describe("PlanningView", () => {
     expect(screen.getByText(/Retentativas \(usadas \/ limite\): 0\/2/i)).toBeInTheDocument();
     expect(screen.getByText(/Depende de: msn_1/i)).toBeInTheDocument();
 
-    expect(screen.getByText("[verified_fact] Rota L2 exige 404 fail-closed")).toBeInTheDocument();
+    expect(await screen.findByText("[verified_fact] Rota L2 exige 404 fail-closed")).toBeInTheDocument();
     expect(screen.getByText("[hypothesis] Cache pode reduzir latência")).toBeInTheDocument();
 
     await waitFor(() => expect(mocks.listEnvelopeTransitions).toHaveBeenCalledWith("env_1"));

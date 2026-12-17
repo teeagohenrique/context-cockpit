@@ -226,7 +226,9 @@ def create_l3_router(
         trusted_prefix = (
             trusted_root_str if trusted_root_str.endswith(_OS_SEP) else trusted_root_str + _OS_SEP
         )
-        if candidate_real != trusted_root_str and not candidate_real.startswith(trusted_prefix):
+        if candidate_real == trusted_root_str:
+            candidate_real = trusted_root_str
+        elif not candidate_real.startswith(trusted_prefix):
             raise HTTPException(
                 status_code=422,
                 detail="repo_root fora da source_root autorizada do projeto.",
@@ -239,7 +241,9 @@ def create_l3_router(
                 trusted_abs if trusted_abs.endswith(_OS_SEP) else trusted_abs + _OS_SEP
             )
             candidate_abs = os_path.abspath(raw_repo_root)
-            if candidate_abs != trusted_abs and not candidate_abs.startswith(trusted_abs_prefix):
+            if candidate_abs == trusted_abs:
+                candidate_abs = trusted_abs
+            elif not candidate_abs.startswith(trusted_abs_prefix):
                 raise HTTPException(
                     status_code=422,
                     detail="repo_root fora da source_root autorizada do projeto.",
