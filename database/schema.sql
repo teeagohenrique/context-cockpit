@@ -2,7 +2,7 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 17;
+PRAGMA user_version = 18;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -77,6 +77,10 @@ CREATE TABLE IF NOT EXISTS packages (
     approved_at TEXT NULL,
     approval_rationale TEXT NULL,
     overrides_json TEXT NOT NULL DEFAULT '[]',
+    declared_actor TEXT NULL,
+    authenticated_principal TEXT NULL,
+    auth_mechanism TEXT NULL,
+    human_confirmation_evidence TEXT NULL,
     created_at TEXT NOT NULL,
     UNIQUE (stage_id, version)
 );
@@ -274,6 +278,10 @@ CREATE TABLE IF NOT EXISTS skill_resource_authorizations (
     decided_by TEXT NOT NULL DEFAULT 'human',
     decided_at TEXT NOT NULL,
     rationale TEXT NOT NULL DEFAULT '',
+    declared_actor TEXT NULL,
+    authenticated_principal TEXT NULL,
+    auth_mechanism TEXT NULL,
+    human_confirmation_evidence TEXT NULL,
     CHECK (state != 'denied' OR length(trim(rationale)) > 0)
 );
 
@@ -351,6 +359,10 @@ CREATE TABLE IF NOT EXISTS mission_envelope_transitions (
     decision_ref TEXT,
     reason TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
+    declared_actor TEXT NULL,
+    authenticated_principal TEXT NULL,
+    auth_mechanism TEXT NULL,
+    human_confirmation_evidence TEXT NULL,
     CHECK (length(trim(actor)) > 0),
     CHECK (length(trim(reason)) > 0)
 );
@@ -490,7 +502,11 @@ CREATE TABLE IF NOT EXISTS mission_executions (
     final_status TEXT NOT NULL,
     error_message TEXT NOT NULL DEFAULT '',
     started_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT,
+    declared_actor TEXT NULL,
+    authenticated_principal TEXT NULL,
+    auth_mechanism TEXT NULL,
+    human_confirmation_evidence TEXT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_me_project ON mission_executions(project_id, started_at DESC);
@@ -536,6 +552,10 @@ CREATE TABLE IF NOT EXISTS workspace_integration_events (
     rationale TEXT NOT NULL,
     observed_head_sha TEXT NOT NULL DEFAULT '',
     recorded_at TEXT NOT NULL,
+    declared_actor TEXT NULL,
+    authenticated_principal TEXT NULL,
+    auth_mechanism TEXT NULL,
+    human_confirmation_evidence TEXT NULL,
     CHECK (length(trim(actor)) > 0),
     CHECK (length(trim(rationale)) > 0)
 );

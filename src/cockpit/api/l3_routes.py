@@ -11,9 +11,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from cockpit.api.session_auth import LocalSessionManager
 from cockpit.domain.enums import (
     EngineeringMemoryType,
     IntegrationDecisionAction,
@@ -171,9 +172,11 @@ def create_l3_router(
     is_shutting_down: Callable[[], bool],
     harness_acquire_timeout_seconds: float = 0.5,
     harness_acquire_poll_seconds: float = 0.05,
+    session_manager: LocalSessionManager | None = None,
 ) -> APIRouter:
     """Cria APIRouter dedicado à L3 (autorização, execução e reconciliação)."""
     router = APIRouter()
+    active_session_mgr = session_manager or LocalSessionManager()
     envelope_svc = MissionEnvelopeService(repo)
     default_executor_svc = MissionExecutorService(repo)
     integration_svc = WorkspaceIntegrationService(repo)
@@ -187,11 +190,16 @@ def create_l3_router(
         if repo.get_project(project_id) is None:
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
 
-    @router.post("/api/envelopes/{envelope_id}/authorize")
+    @router.post(
+        "/api/envelopes/{envelope_id}/authorize",
+        dependencies=[Depends(active_session_mgr.require_session)],
+    )
     def authorize_envelope(
         envelope_id: str,
         body: AuthorizeEnvelopeRequest,
+        request: Request,
     ) -> dict[str, Any]:
+        session_ctx = request.state.session_ctx
         auth_ref = body.authorization_ref.strip()
         if auth_ref.startswith("dec_"):
             decision = repo.get_decision(auth_ref)
@@ -206,6 +214,7 @@ def create_l3_router(
                 authorized_by=body.authorized_by,
                 authorization_ref=body.authorization_ref,
                 reason=body.rationale,
+                auth_audit=session_ctx.to_audit_dict(body.authorized_by),
             )
         except EnvelopeNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -246,12 +255,16 @@ def create_l3_router(
         reconciled = exec_svc.reconcile_abandoned_executions(project_id=project_id)
         return [r.model_dump() for r in reconciled]
 
-    @router.post("/api/envelopes/{envelope_id}/execute")
+    @router.post(
+        "/api/envelopes/{envelope_id}/execute",
+        dependencies=[Depends(active_session_mgr.require_session)],
+    )
     async def execute_envelope(
         envelope_id: str,
         body: ExecuteEnvelopeRequest,
         request: Request,
     ) -> dict[str, Any]:
+        session_ctx = request.state.session_ctx
         harness_enabled = (
             os.environ.get("COCKPIT_HARNESS_ENABLED", "").strip().lower() in {"1", "true"}
         )
@@ -334,6 +347,7 @@ def create_l3_router(
                 python_args=body.python_args,
                 actor=body.actor,
                 check_commands=body.check_commands,
+                auth_audit=session_ctx.to_audit_dict(body.actor),
             )
             cf_future.add_done_callback(_on_done)
             scheduled = True
@@ -384,11 +398,16 @@ def create_l3_router(
             "events": [ev.model_dump() for ev in events],
         }
 
-    @router.post("/api/executions/{execution_id}/integrate")
+    @router.post(
+        "/api/executions/{execution_id}/integrate",
+        dependencies=[Depends(active_session_mgr.require_session)],
+    )
     def integrate_execution(
         execution_id: str,
         body: IntegrateExecutionRequest,
+        request: Request,
     ) -> dict[str, Any]:
+        session_ctx = request.state.session_ctx
         repo_path = Path(body.repo_root) if body.repo_root else None
         try:
             rec, events = integration_svc.decide_and_integrate(
@@ -398,6 +417,7 @@ def create_l3_router(
                 rationale=body.rationale,
                 repo_root=repo_path,
                 decision_ref=body.decision_ref,
+                auth_audit=session_ctx.to_audit_dict(body.decided_by),
             )
         except IntegrationNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

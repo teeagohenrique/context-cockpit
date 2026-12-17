@@ -235,6 +235,7 @@ class WorkspaceIntegrationService:
         rationale: str,
         repo_root: Path | None = None,
         decision_ref: str | None = None,
+        auth_audit: dict[str, str | None] | None = None,
     ) -> tuple[WorkspaceIntegrationRecord, list[WorkspaceIntegrationEvent]]:
         """Executa decisão humana explícita (aplicar, rejeitar ou reter) com ledger imutável."""
         if not decided_by.strip() or not rationale.strip():
@@ -268,6 +269,7 @@ class WorkspaceIntegrationService:
                 created_at=now,
                 updated_at=now,
             )
+            audit = auth_audit or {}
             event = WorkspaceIntegrationEvent(
                 integration_id=record.id,
                 execution_id=execution.id,
@@ -278,6 +280,10 @@ class WorkspaceIntegrationService:
                 decision_ref=decision_ref,
                 rationale=rationale,
                 recorded_at=now,
+                declared_actor=audit.get("declared_actor", decided_by),
+                authenticated_principal=audit.get("authenticated_principal"),
+                auth_mechanism=audit.get("auth_mechanism"),
+                human_confirmation_evidence=audit.get("human_confirmation_evidence"),
             )
             try:
                 saved = self.repo.upsert_workspace_integration_atomic(
@@ -327,6 +333,7 @@ class WorkspaceIntegrationService:
                 created_at=now,
                 updated_at=now,
             )
+            audit = auth_audit or {}
             claim_event = WorkspaceIntegrationEvent(
                 integration_id=claim_rec.id,
                 execution_id=execution.id,
@@ -337,6 +344,10 @@ class WorkspaceIntegrationService:
                 decision_ref=decision_ref,
                 rationale=rationale,
                 recorded_at=now,
+                declared_actor=audit.get("declared_actor", decided_by),
+                authenticated_principal=audit.get("authenticated_principal"),
+                auth_mechanism=audit.get("auth_mechanism"),
+                human_confirmation_evidence=audit.get("human_confirmation_evidence"),
             )
             try:
                 claimed = self.repo.upsert_workspace_integration_atomic(
@@ -403,6 +414,10 @@ class WorkspaceIntegrationService:
                     rationale=rationale,
                     observed_head_sha=observed_head,
                     recorded_at=done_ts,
+                    declared_actor=audit.get("declared_actor", decided_by),
+                    authenticated_principal=audit.get("authenticated_principal"),
+                    auth_mechanism=audit.get("auth_mechanism"),
+                    human_confirmation_evidence=audit.get("human_confirmation_evidence"),
                 )
                 saved = self.repo.finalize_workspace_integration_atomic(
                     execution.id,

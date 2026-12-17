@@ -81,7 +81,11 @@ def _seed_api_n3_env(tmp_path: Path, files: dict[str, bytes] | None = None):
         )
     )
     store.set_project_skill(ProjectSkill(project_id=project.id, skill_id=skill.id, enabled=True))
-    client = TestClient(create_app(db_file))
+    app = create_app(db_file)
+    client = TestClient(app)
+    code = app.state.session_manager.initial_bootstrap_code
+    assert code is not None
+    client.get(f"/?bootstrap={code}", follow_redirects=False)
     return client, store, repo_dir, c1, project, stage, skill
 
 

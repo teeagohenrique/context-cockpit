@@ -28,6 +28,9 @@ def test_api_end_to_end_with_demo_seed(tmp_path: Path) -> None:
 
     app = create_app(db_file)
     client = TestClient(app)
+    _code = app.state.session_manager.initial_bootstrap_code
+    if _code:
+        client.get(f"/?bootstrap={_code}", follow_redirects=False)
 
     # Health & Projects
     assert client.get("/api/health").status_code == 200
@@ -161,6 +164,9 @@ def test_api_end_to_end_with_demo_seed(tmp_path: Path) -> None:
 def test_api_returns_404_for_missing_stage_package_and_decision(tmp_path: Path) -> None:
     app = create_app(tmp_path / "missing_entities.db")
     client = TestClient(app)
+    _code = app.state.session_manager.initial_bootstrap_code
+    if _code:
+        client.get(f"/?bootstrap={_code}", follow_redirects=False)
 
     assert client.get("/api/stages/stg_inexistente/graph").status_code == 404
     assert client.get("/api/packages/pkg_inexistente").status_code == 404
@@ -176,6 +182,9 @@ def test_api_returns_404_for_missing_stage_package_and_decision(tmp_path: Path) 
 def test_api_revoke_decision_requires_rationale_and_revokes(tmp_path: Path) -> None:
     app = create_app(tmp_path / "revoke_api.db")
     client = TestClient(app)
+    _code = app.state.session_manager.initial_bootstrap_code
+    if _code:
+        client.get(f"/?bootstrap={_code}", follow_redirects=False)
 
     prj = client.post(
         "/api/projects",
@@ -210,6 +219,9 @@ def test_api_packages_diff_between_two_versions(tmp_path: Path) -> None:
 
     app = create_app(db_file)
     client = TestClient(app)
+    _code = app.state.session_manager.initial_bootstrap_code
+    if _code:
+        client.get(f"/?bootstrap={_code}", follow_redirects=False)
 
     # Aprova v1 em Rota de Foco
     comp_v1 = client.post(f"/api/stages/{stage_id}/compile", json={"budget_limit": 1200}).json()
@@ -273,6 +285,9 @@ def test_api_packages_diff_between_two_versions(tmp_path: Path) -> None:
 def test_api_rejects_untrusted_host_header(tmp_path: Path) -> None:
     app = create_app(tmp_path / "trusted_host.db")
     client = TestClient(app)
+    _code = app.state.session_manager.initial_bootstrap_code
+    if _code:
+        client.get(f"/?bootstrap={_code}", follow_redirects=False)
 
     resp = client.get("/api/health", headers={"Host": "evil.example.com"})
     assert resp.status_code == 400
@@ -285,6 +300,9 @@ def test_api_blocks_secrets_on_project_stage_decision_and_outcome(tmp_path: Path
 
     app = create_app(db_file)
     client = TestClient(app)
+    _code = app.state.session_manager.initial_bootstrap_code
+    if _code:
+        client.get(f"/?bootstrap={_code}", follow_redirects=False)
     fake_secret = "sk-" + "Z9y8X7w6V5" * 3
 
     # 1. Projeto com segredo na Estrela Norte -> 422 e não persiste
@@ -386,6 +404,9 @@ def test_api_blocks_secrets_on_project_stage_decision_and_outcome(tmp_path: Path
 def test_api_decision_missing_project_and_cross_project_stage_validation(tmp_path: Path) -> None:
     app = create_app(tmp_path / "ownership.db")
     client = TestClient(app)
+    _code = app.state.session_manager.initial_bootstrap_code
+    if _code:
+        client.get(f"/?bootstrap={_code}", follow_redirects=False)
 
     # Projeto inexistente ao criar decisão -> 404 (nunca 500)
     missing_resp = client.post(
@@ -454,6 +475,9 @@ def test_api_bootstrap_candidates_scan_review_promote_and_dismiss(tmp_path: Path
 
     app = create_app(tmp_path / "bootstrap_api.db")
     client = TestClient(app)
+    _code = app.state.session_manager.initial_bootstrap_code
+    if _code:
+        client.get(f"/?bootstrap={_code}", follow_redirects=False)
 
     prj = client.post(
         "/api/projects",
@@ -516,6 +540,9 @@ def test_api_bootstrap_candidates_scan_review_promote_and_dismiss(tmp_path: Path
 def test_api_rejects_cross_origin_write_requests(tmp_path: Path) -> None:
     app = create_app(tmp_path / "origin_guard.db", port=8009)
     client = TestClient(app)
+    _code = app.state.session_manager.initial_bootstrap_code
+    if _code:
+        client.get(f"/?bootstrap={_code}", follow_redirects=False)
 
     # POST cross-origin externo com JSON -> 403 e não cria projeto
     bad_json = client.post(

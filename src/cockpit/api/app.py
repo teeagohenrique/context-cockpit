@@ -7,14 +7,15 @@ import concurrent.futures
 import os
 import threading
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -22,6 +23,7 @@ from cockpit import __version__
 from cockpit.api.evolution_routes import create_evolution_router
 from cockpit.api.l2_routes import create_l2_router
 from cockpit.api.l3_routes import create_l3_router
+from cockpit.api.session_auth import SESSION_COOKIE_NAME, LocalSessionManager
 from cockpit.config import resolve_db_path
 from cockpit.domain.enums import (
     CandidateStatus,
@@ -301,7 +303,16 @@ class HarnessExecutePythonRequest(BaseModel):
         return value
 
 
-def create_app(db_path: str | Path | None = None, *, port: int | None = None) -> FastAPI:
+def create_app(
+    db_path: str | Path | None = None,
+    *,
+    port: int | None = None,
+    session_secret: str | None = None,
+    bootstrap_code: str | None = None,
+    bootstrap_ttl_seconds: float = 300.0,
+    session_ttl_seconds: float = 3600.0,
+    clock: Callable[[], float] = time.monotonic,
+) -> FastAPI:
     resolved_db = resolve_db_path(db_path)
     resolved_port = port if port is not None else int(os.environ.get("COCKPIT_PORT", "8000"))
     allowed_ports = {5173, 8000, resolved_port}
@@ -339,6 +350,14 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
         description="API local-first (127.0.0.1) para o núcleo determinístico do Cockpit de Contexto.",
         lifespan=lifespan,
     )
+    session_manager = LocalSessionManager(
+        session_secret=session_secret,
+        bootstrap_code=bootstrap_code,
+        bootstrap_ttl_seconds=bootstrap_ttl_seconds,
+        session_ttl_seconds=session_ttl_seconds,
+        clock=clock,
+    )
+    app.state.session_manager = session_manager
 
     app.add_middleware(
         TrustedHostMiddleware,
@@ -364,6 +383,15 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
                         "detail": "Origem não permitida para operações de escrita na API local."
                     },
                 )
+            sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "detail": "Requisição cross-site bloqueada pela proteção CSRF local."
+                    },
+                )
+        return await call_next(request)
         return await call_next(request)
 
     @app.get("/api/health")
@@ -695,12 +723,18 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
             resources=items,
         ).model_dump()
 
-    @app.post("/api/projects/{project_id}/skills/{skill_id}/resources/authorize", status_code=201)
+    @app.post(
+        "/api/projects/{project_id}/skills/{skill_id}/resources/authorize",
+        status_code=201,
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def authorize_skill_resource(
         project_id: str,
         skill_id: str,
         body: SkillResourceAuthorizeRequest,
+        request: Request,
     ) -> dict[str, Any]:
+        audit = request.state.session_ctx.to_audit_dict(body.decided_by)
         project, skill = _require_project_skill_context(project_id, skill_id)
         root_path = Path(project.source_root or "")
         try:
@@ -750,6 +784,10 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
                     state=body.state,
                     decided_by=body.decided_by,
                     rationale=body.rationale,
+                    declared_actor=audit["declared_actor"],
+                    authenticated_principal=audit["authenticated_principal"],
+                    auth_mechanism=audit["auth_mechanism"],
+                    human_confirmation_evidence=audit["human_confirmation_evidence"],
                 )
             )
         except ForbiddenResourceOverrideError as exc:
@@ -1003,12 +1041,14 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
             "coverage": routes[RouteType.COVERAGE].model_dump(),
         }
 
-    @app.post("/api/stages/{stage_id}/approve")
+    @app.post("/api/stages/{stage_id}/approve", dependencies=[Depends(session_manager.require_session)])
     def approve_stage(
         stage_id: str,
         body: ApproveRequest,
+        request: Request,
         idempotency_key_header: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
     ) -> Any:
+        session_ctx = request.state.session_ctx
         effective_key = (idempotency_key_header or body.idempotency_key or "").strip()
         if not effective_key:
             raise HTTPException(
@@ -1033,6 +1073,7 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
                 resource_overrides=body.resource_overrides,
                 expected_compilation_fingerprint=body.expected_compilation_fingerprint,
                 idempotency_key=effective_key,
+                auth_audit=session_ctx.to_audit_dict(body.actor),
             )
         except ForbiddenResourceOverrideError as exc:
             raise HTTPException(
@@ -1304,9 +1345,59 @@ def create_app(db_path: str | Path | None = None, *, port: int | None = None) ->
             is_shutting_down=lambda: harness_shutting_down,
             harness_acquire_timeout_seconds=harness_acquire_timeout_seconds,
             harness_acquire_poll_seconds=harness_acquire_poll_seconds,
+            session_manager=session_manager,
         )
     )
     app.include_router(create_evolution_router(repo))
+
+    @app.post("/api/session/logout", dependencies=[Depends(session_manager.require_session)])
+    def logout_session(request: Request) -> JSONResponse:
+        session_ctx = request.state.session_ctx
+        session_manager.revoke_session(session_ctx.session_id)
+        resp = JSONResponse(
+            status_code=200,
+            content={"status": "logged_out"},
+            headers={"Cache-Control": "no-store"},
+        )
+        resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+        return resp
+
+    @app.get("/")
+    def root_bootstrap(request: Request, bootstrap: str | None = None) -> Any:
+        if bootstrap is not None:
+            origin = request.headers.get("origin")
+            sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+            if (origin and origin not in allowed_origins_set) or sec_fetch_site == "cross-site":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Navegação suspeita de origem externa bloqueada no bootstrap.",
+                )
+            cookie_val = session_manager.consume_bootstrap(bootstrap)
+            if cookie_val is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Código de bootstrap inválido, expirado ou já utilizado.",
+                )
+            resp = RedirectResponse(
+                url="/",
+                status_code=303,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Referrer-Policy": "no-referrer",
+                },
+            )
+            resp.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=cookie_val,
+                httponly=True,
+                samesite="strict",
+                path="/",
+            )
+            return resp
+        index_file = FRONTEND_DIST_DIR / "index.html"
+        if index_file.is_file():
+            return FileResponse(index_file)
+        return {"status": "ok"}
 
     if FRONTEND_DIST_DIR.exists():
         app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend")

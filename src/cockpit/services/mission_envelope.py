@@ -325,6 +325,7 @@ class MissionEnvelopeService:
         authorized_by: str,
         authorization_ref: str,
         reason: str = "Autorização explícita de execução.",
+        auth_audit: dict[str, str | None] | None = None,
     ) -> MissionEnvelope:
         """Autoriza um envelope já ``VALIDATED``, congelando-o para imutabilidade."""
         if not authorized_by.strip():
@@ -352,6 +353,7 @@ class MissionEnvelopeService:
             )
 
         now = utc_now_iso()
+        audit = auth_audit or {}
         transition = MissionEnvelopeTransition(
             envelope_id=current.id,
             from_status=MissionEnvelopeStatus.VALIDATED,
@@ -360,12 +362,17 @@ class MissionEnvelopeService:
             decision_ref=authorization_ref,
             reason=reason,
             recorded_at=now,
+            declared_actor=audit.get("declared_actor", authorized_by),
+            authenticated_principal=audit.get("authenticated_principal"),
+            auth_mechanism=audit.get("auth_mechanism"),
+            human_confirmation_evidence=audit.get("human_confirmation_evidence"),
         )
         return self.repo.transition_mission_envelope(
             current.id,
             expected_from_status=MissionEnvelopeStatus.VALIDATED,
             new_status=MissionEnvelopeStatus.AUTHORIZED,
             transition=transition,
+            expected_envelope_hash=current.envelope_hash,
             authorized_by=authorized_by,
             authorized_at=now,
             authorization_ref=authorization_ref,
@@ -409,6 +416,9 @@ class MissionEnvelopeService:
             expected_from_status=current.status,
             new_status=to_status,
             transition=transition,
+            expected_envelope_hash=(
+                current.envelope_hash if current.status != MissionEnvelopeStatus.DRAFT else None
+            ),
         )
 
     def replan_envelope(

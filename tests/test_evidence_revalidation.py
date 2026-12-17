@@ -235,7 +235,7 @@ def test_legacy_v7_db_migration_008_backfills_excerpt_hash_and_unblocks(tmp_path
     # Reabre Database -> roda Migration 008 (v7 -> v8) fazendo backfill de selector e excerpt_hash
     db_v8 = Database(db_file)
     with db_v8.transaction() as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 17
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 18
         ev_row = conn.execute(
             "SELECT selector, excerpt_hash FROM evidence WHERE id = ?", (ev_id,)
         ).fetchone()
@@ -524,6 +524,9 @@ def test_removed_excerpt_can_be_unblocked_via_api_retire_without_store(tmp_path:
 
     app = create_app(tmp_path / "api_retire.db")
     client = TestClient(app)
+    code = app.state.session_manager.initial_bootstrap_code
+    assert code is not None
+    client.get(f"/?bootstrap={code}", follow_redirects=False)
 
     prj = client.post(
         "/api/projects",

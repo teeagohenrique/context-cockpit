@@ -266,7 +266,7 @@ def test_denied_and_revoked_require_rationale_and_migration_009_upgrades_v8(tmp_
                 "SELECT name FROM sqlite_master WHERE type='table';"
             ).fetchall()
         }
-    assert ver == 17
+    assert ver == 18
     assert "skill_resource_authorizations" in tables
     assert "skill_resource_revocations" in tables
 

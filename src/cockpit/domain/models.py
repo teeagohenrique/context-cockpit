@@ -286,6 +286,10 @@ class Package(BaseModel):
     approved_at: str | None = None
     approval_rationale: str | None = None
     overrides: list[dict[str, Any]] = Field(default_factory=list)
+    declared_actor: str | None = None
+    authenticated_principal: str | None = None
+    auth_mechanism: str | None = None
+    human_confirmation_evidence: str | None = None
     created_at: str = Field(default_factory=utc_now_iso)
 
 
@@ -429,6 +433,10 @@ class SkillResourceAuthorization(BaseModel):
     decided_by: str = "human"
     decided_at: str = Field(default_factory=utc_now_iso)
     rationale: str = ""
+    declared_actor: str | None = None
+    authenticated_principal: str | None = None
+    auth_mechanism: str | None = None
+    human_confirmation_evidence: str | None = None
 
     @model_validator(mode="after")
     def _validate_policy(self) -> SkillResourceAuthorization:
@@ -631,6 +639,10 @@ class MissionEnvelopeTransition(BaseModel):
     decision_ref: str | None = None
     reason: str = Field(min_length=1)
     recorded_at: str = Field(default_factory=utc_now_iso)
+    declared_actor: str | None = None
+    authenticated_principal: str | None = None
+    auth_mechanism: str | None = None
+    human_confirmation_evidence: str | None = None
 
 
 class EngineeringMemoryEntry(BaseModel):
@@ -847,6 +859,10 @@ class MissionExecutionRecord(BaseModel):
     error_message: str = ""
     started_at: str = Field(default_factory=utc_now_iso)
     finished_at: str | None = None
+    declared_actor: str | None = None
+    authenticated_principal: str | None = None
+    auth_mechanism: str | None = None
+    human_confirmation_evidence: str | None = None
 
 
 class WorkspaceIntegrationRecord(BaseModel):
@@ -888,6 +904,10 @@ class WorkspaceIntegrationEvent(BaseModel):
     rationale: str = Field(min_length=1)
     observed_head_sha: str = ""
     recorded_at: str = Field(default_factory=utc_now_iso)
+    declared_actor: str | None = None
+    authenticated_principal: str | None = None
+    auth_mechanism: str | None = None
+    human_confirmation_evidence: str | None = None
 
 
 class EvolutionSnapshot(BaseModel):

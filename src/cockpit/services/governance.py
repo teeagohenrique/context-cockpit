@@ -645,6 +645,7 @@ class GovernanceService:
         resource_overrides: dict[str, dict[str, SelectionDecision]] | None = None,
         expected_compilation_fingerprint: str | None = None,
         idempotency_key: str | None = None,
+        auth_audit: dict[str, str | None] | None = None,
     ) -> ServiceResult[Package]:
         """Revalida fontes, confere fingerprint/idempotência e congela snapshot + mini-ADR atomicamente."""
         if not rationale.strip():
@@ -760,6 +761,7 @@ class GovernanceService:
             {"entity_id": k, "decision": v.value} for k, v in (optional_overrides or {}).items()
         ]
         version = self.repo.next_package_version(stage_id)
+        audit = auth_audit or {}
         package = Package(
             stage_id=stage_id,
             version=version,
@@ -780,6 +782,10 @@ class GovernanceService:
             approved_at=approved_at,
             approval_rationale=rationale,
             overrides=overrides_list,
+            declared_actor=audit.get("declared_actor", actor),
+            authenticated_principal=audit.get("authenticated_principal"),
+            auth_mechanism=audit.get("auth_mechanism"),
+            human_confirmation_evidence=audit.get("human_confirmation_evidence"),
         )
         pkg_items = [
             PackageItem(

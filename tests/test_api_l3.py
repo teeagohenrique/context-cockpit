@@ -180,10 +180,19 @@ def _fake_runner(tmp_path: Path):
     return _runner
 
 
+def _auth_client(app: object) -> TestClient:
+    client = TestClient(app)
+    code = app.state.session_manager.initial_bootstrap_code
+    assert code is not None
+    resp = client.get(f"/?bootstrap={code}", follow_redirects=False)
+    assert resp.status_code == 303
+    return client
+
+
 def test_l3_authorize_happy_path_and_negative_cases(tmp_path: Path) -> None:
     ids = _seed_l3_fixture(tmp_path)
 
-    with TestClient(create_app(ids["db_path"])) as client:
+    with _auth_client(create_app(ids["db_path"])) as client:
         # 422 extra="forbid"
         assert (
             client.post(
@@ -253,7 +262,7 @@ def test_l3_execute_disabled_503_happy_path_and_failures(
     monkeypatch.delenv("COCKPIT_HARNESS_ENABLED", raising=False)
 
     app = create_app(ids["db_path"])
-    with TestClient(app) as client:
+    with _auth_client(app) as client:
         # 503 quando COCKPIT_HARNESS_ENABLED está desligado
         res_off = client.post(
             f"/api/envelopes/{ids['env_val_id']}/execute",
@@ -331,7 +340,7 @@ def test_l3_execute_returns_503_on_non_windows(
     monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
     monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="posix", environ=os.environ))
 
-    with TestClient(create_app(ids["db_path"])) as client:
+    with _auth_client(create_app(ids["db_path"])) as client:
         res = client.post(
             f"/api/envelopes/{ids['env_val_id']}/execute",
             json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
@@ -353,7 +362,7 @@ def test_l3_list_get_and_reconcile_executions(tmp_path: Path) -> None:
         )
     )
 
-    with TestClient(create_app(ids["db_path"])) as client:
+    with _auth_client(create_app(ids["db_path"])) as client:
         # 404 para IDs inexistentes
         assert client.get("/api/projects/prj_missing/executions").status_code == 404
         assert client.get("/api/executions/exe_missing").status_code == 404
@@ -389,7 +398,7 @@ def test_l3_workspace_integration_routes(tmp_path: Path, monkeypatch: pytest.Mon
     repo = CockpitRepository(Database(ids["db_path"]))
     app.state.l3_executor = MissionExecutorService(repo, harness_runner=_fake_runner(tmp_path))
 
-    with TestClient(app) as client:
+    with _auth_client(app) as client:
         assert (
             client.post(
                 f"/api/envelopes/{ids['env_val_id']}/authorize",

@@ -689,9 +689,10 @@ class CockpitRepository:
                     budget_limit, fixed_tokens, required_tokens, estimated_tokens,
                     estimator, precision, status, snapshot_json, markdown_render,
                     content_hash, approved_by, approved_at, approval_rationale,
-                    overrides_json, created_at
+                    overrides_json, declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     package.id,
@@ -714,6 +715,10 @@ class CockpitRepository:
                     package.approved_at,
                     package.approval_rationale,
                     json.dumps(package.overrides, ensure_ascii=False),
+                    package.declared_actor,
+                    package.authenticated_principal,
+                    package.auth_mechanism,
+                    package.human_confirmation_evidence,
                     package.created_at,
                 ),
             )
@@ -769,9 +774,10 @@ class CockpitRepository:
                     budget_limit, fixed_tokens, required_tokens, estimated_tokens,
                     estimator, precision, status, snapshot_json, markdown_render,
                     content_hash, approved_by, approved_at, approval_rationale,
-                    overrides_json, created_at
+                    overrides_json, declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     package.id,
@@ -794,6 +800,10 @@ class CockpitRepository:
                     package.approved_at,
                     package.approval_rationale,
                     json.dumps(package.overrides, ensure_ascii=False),
+                    package.declared_actor,
+                    package.authenticated_principal,
+                    package.auth_mechanism,
+                    package.human_confirmation_evidence,
                     package.created_at,
                 ),
             )
@@ -1084,6 +1094,10 @@ class CockpitRepository:
             approved_at=row["approved_at"],
             approval_rationale=row["approval_rationale"],
             overrides=json.loads(row["overrides_json"]),
+            declared_actor=row["declared_actor"],
+            authenticated_principal=row["authenticated_principal"],
+            auth_mechanism=row["auth_mechanism"],
+            human_confirmation_evidence=row["human_confirmation_evidence"],
             created_at=row["created_at"],
         )
 
@@ -1450,9 +1464,11 @@ class CockpitRepository:
                 INSERT INTO skill_resource_authorizations (
                     id, project_id, skill_id, resource_path,
                     authorized_skill_commit_sha, content_hash, state,
-                    decided_by, decided_at, rationale
+                    decided_by, decided_at, rationale,
+                    declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     auth.id,
@@ -1465,6 +1481,10 @@ class CockpitRepository:
                     auth.decided_by,
                     auth.decided_at,
                     auth.rationale,
+                    auth.declared_actor,
+                    auth.authenticated_principal,
+                    auth.auth_mechanism,
+                    auth.human_confirmation_evidence,
                 ),
             )
             seq = cur.lastrowid
@@ -1522,6 +1542,10 @@ class CockpitRepository:
                 decided_by=row["decided_by"],
                 decided_at=row["decided_at"],
                 rationale=row["rationale"],
+                declared_actor=row["declared_actor"],
+                authenticated_principal=row["authenticated_principal"],
+                auth_mechanism=row["auth_mechanism"],
+                human_confirmation_evidence=row["human_confirmation_evidence"],
             )
             for row in rows
         ]
@@ -1558,6 +1582,10 @@ class CockpitRepository:
             decided_by=row["decided_by"],
             decided_at=row["decided_at"],
             rationale=row["rationale"],
+            declared_actor=row["declared_actor"],
+            authenticated_principal=row["authenticated_principal"],
+            auth_mechanism=row["auth_mechanism"],
+            human_confirmation_evidence=row["human_confirmation_evidence"],
         )
 
     def is_skill_resource_decision_revoked(self, decision_id: str) -> bool:
@@ -1683,6 +1711,10 @@ class CockpitRepository:
             decision_ref=row["decision_ref"],
             reason=row["reason"],
             recorded_at=row["recorded_at"],
+            declared_actor=row["declared_actor"],
+            authenticated_principal=row["authenticated_principal"],
+            auth_mechanism=row["auth_mechanism"],
+            human_confirmation_evidence=row["human_confirmation_evidence"],
         )
 
     def create_mission_envelope(
@@ -1836,36 +1868,70 @@ class CockpitRepository:
         expected_from_status: MissionEnvelopeStatus,
         new_status: MissionEnvelopeStatus,
         transition: MissionEnvelopeTransition,
+        expected_envelope_hash: str | None = None,
         envelope_hash: str | None = None,
         authorized_by: str | None = None,
         authorized_at: str | None = None,
         authorization_ref: str | None = None,
         updated_at: str | None = None,
     ) -> MissionEnvelope:
+        if expected_from_status != MissionEnvelopeStatus.DRAFT and not (
+            expected_envelope_hash or ""
+        ).strip():
+            raise ValueError(
+                "expected_envelope_hash é obrigatório ao transitar envelope fora de DRAFT."
+            )
         now = updated_at or utc_now_iso()
         with self.db.transaction() as conn:
-            cur = conn.execute(
-                """
-                UPDATE mission_envelopes
-                SET status = ?,
-                    envelope_hash = COALESCE(?, envelope_hash),
-                    authorized_by = COALESCE(?, authorized_by),
-                    authorized_at = COALESCE(?, authorized_at),
-                    authorization_ref = COALESCE(?, authorization_ref),
-                    updated_at = ?
-                WHERE id = ? AND status = ?
-                """,
-                (
-                    new_status.value,
-                    envelope_hash,
-                    authorized_by,
-                    authorized_at,
-                    authorization_ref,
-                    now,
-                    envelope_id,
-                    expected_from_status.value,
-                ),
-            )
+            if expected_from_status == MissionEnvelopeStatus.DRAFT and not (
+                expected_envelope_hash or ""
+            ).strip():
+                cur = conn.execute(
+                    """
+                    UPDATE mission_envelopes
+                    SET status = ?,
+                        envelope_hash = COALESCE(?, envelope_hash),
+                        authorized_by = COALESCE(?, authorized_by),
+                        authorized_at = COALESCE(?, authorized_at),
+                        authorization_ref = COALESCE(?, authorization_ref),
+                        updated_at = ?
+                    WHERE id = ? AND status = ?
+                    """,
+                    (
+                        new_status.value,
+                        envelope_hash,
+                        authorized_by,
+                        authorized_at,
+                        authorization_ref,
+                        now,
+                        envelope_id,
+                        expected_from_status.value,
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE mission_envelopes
+                    SET status = ?,
+                        envelope_hash = COALESCE(?, envelope_hash),
+                        authorized_by = COALESCE(?, authorized_by),
+                        authorized_at = COALESCE(?, authorized_at),
+                        authorization_ref = COALESCE(?, authorization_ref),
+                        updated_at = ?
+                    WHERE id = ? AND status = ? AND envelope_hash = ?
+                    """,
+                    (
+                        new_status.value,
+                        envelope_hash,
+                        authorized_by,
+                        authorized_at,
+                        authorization_ref,
+                        now,
+                        envelope_id,
+                        expected_from_status.value,
+                        expected_envelope_hash,
+                    ),
+                )
             if cur.rowcount == 0:
                 raise ConcurrentModificationError(
                     f"MissionEnvelope {envelope_id} nÃ£o estÃ¡ mais em {expected_from_status.value}."
@@ -1874,9 +1940,11 @@ class CockpitRepository:
                 """
                 INSERT INTO mission_envelope_transitions (
                     id, envelope_id, from_status, to_status, actor,
-                    decision_ref, reason, recorded_at
+                    decision_ref, reason, recorded_at,
+                    declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     transition.id,
@@ -1889,6 +1957,10 @@ class CockpitRepository:
                     transition.decision_ref,
                     transition.reason,
                     transition.recorded_at,
+                    transition.declared_actor,
+                    transition.authenticated_principal,
+                    transition.auth_mechanism,
+                    transition.human_confirmation_evidence,
                 ),
             )
             row = conn.execute(
@@ -2637,29 +2709,36 @@ class CockpitRepository:
             error_message=row["error_message"],
             started_at=row["started_at"],
             finished_at=row["finished_at"],
+            declared_actor=row["declared_actor"],
+            authenticated_principal=row["authenticated_principal"],
+            auth_mechanism=row["auth_mechanism"],
+            human_confirmation_evidence=row["human_confirmation_evidence"],
         )
 
     def claim_mission_execution_atomic(
         self,
         envelope_id: str,
         *,
+        expected_envelope_hash: str,
         transition: MissionEnvelopeTransition,
         record: MissionExecutionRecord,
     ) -> tuple[MissionEnvelope, MissionExecutionRecord]:
-        """Executa claim ``AUTHORIZED -> DISPATCHED`` + inserÃ§Ã£o de ``mission_executions`` na mesma transaÃ§Ã£o."""
+        if not expected_envelope_hash.strip():
+            raise ValueError("expected_envelope_hash é obrigatório para claim atômico.")
         now = transition.recorded_at
         with self.db.transaction() as conn:
             cur = conn.execute(
                 """
                 UPDATE mission_envelopes
                 SET status = ?, updated_at = ?
-                WHERE id = ? AND status = ?
+                WHERE id = ? AND status = ? AND envelope_hash = ?
                 """,
                 (
                     MissionEnvelopeStatus.DISPATCHED.value,
                     now,
                     envelope_id,
                     MissionEnvelopeStatus.AUTHORIZED.value,
+                    expected_envelope_hash,
                 ),
             )
             if cur.rowcount == 0:
@@ -2670,9 +2749,11 @@ class CockpitRepository:
                 """
                 INSERT INTO mission_envelope_transitions (
                     id, envelope_id, from_status, to_status, actor,
-                    decision_ref, reason, recorded_at
+                    decision_ref, reason, recorded_at,
+                    declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     transition.id,
@@ -2683,6 +2764,10 @@ class CockpitRepository:
                     transition.decision_ref,
                     transition.reason,
                     transition.recorded_at,
+                    transition.declared_actor,
+                    transition.authenticated_principal,
+                    transition.auth_mechanism,
+                    transition.human_confirmation_evidence,
                 ),
             )
             conn.execute(
@@ -2692,9 +2777,11 @@ class CockpitRepository:
                     result_state_hash, termination_state, exit_code, stdout, stderr,
                     output_truncated, timed_out, scope_allowed, patch_discarded,
                     diff_text, violations_json, check_results_json, evidence_ids_json,
-                    final_status, error_message, started_at, finished_at
+                    final_status, error_message, started_at, finished_at,
+                    declared_actor, authenticated_principal,
+                    auth_mechanism, human_confirmation_evidence
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.id,
@@ -2719,6 +2806,10 @@ class CockpitRepository:
                     record.error_message,
                     record.started_at,
                     record.finished_at,
+                    record.declared_actor,
+                    record.authenticated_principal,
+                    record.auth_mechanism,
+                    record.human_confirmation_evidence,
                 ),
             )
             row = conn.execute(
@@ -2991,6 +3082,10 @@ class CockpitRepository:
             rationale=row["rationale"],
             observed_head_sha=row["observed_head_sha"],
             recorded_at=row["recorded_at"],
+            declared_actor=row["declared_actor"],
+            authenticated_principal=row["authenticated_principal"],
+            auth_mechanism=row["auth_mechanism"],
+            human_confirmation_evidence=row["human_confirmation_evidence"],
         )
 
     @staticmethod
@@ -3001,9 +3096,11 @@ class CockpitRepository:
             """
             INSERT INTO workspace_integration_events (
                 id, integration_id, execution_id, action, from_status, to_status,
-                actor, decision_ref, rationale, observed_head_sha, recorded_at
+                actor, decision_ref, rationale, observed_head_sha, recorded_at,
+                declared_actor, authenticated_principal,
+                auth_mechanism, human_confirmation_evidence
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 event.id,
@@ -3017,6 +3114,10 @@ class CockpitRepository:
                 event.rationale,
                 event.observed_head_sha,
                 event.recorded_at,
+                event.declared_actor,
+                event.authenticated_principal,
+                event.auth_mechanism,
+                event.human_confirmation_evidence,
             ),
         )
 

@@ -194,6 +194,7 @@ class MissionExecutorService:
         python_args: Sequence[str],
         actor: str = "executor",
         check_commands: Sequence[CommandSpec] = (),
+        auth_audit: dict[str, str | None] | None = None,
     ) -> MissionExecutionRecord:
         """Executa missão autorizada em workspace isolado + AppContainer, falhando fechado."""
         if not actor.strip():
@@ -207,6 +208,7 @@ class MissionExecutorService:
             self._validate_check_command(cmd)
 
         now = utc_now_iso()
+        audit = auth_audit or {}
         claim_transition = MissionEnvelopeTransition(
             envelope_id=envelope.id,
             from_status=MissionEnvelopeStatus.AUTHORIZED,
@@ -215,6 +217,10 @@ class MissionExecutorService:
             decision_ref=envelope.authorization_ref,
             reason="Despacho atômico para execução isolada (Entrega 3B).",
             recorded_at=now,
+            declared_actor=audit.get("declared_actor", actor),
+            authenticated_principal=audit.get("authenticated_principal"),
+            auth_mechanism=audit.get("auth_mechanism"),
+            human_confirmation_evidence=audit.get("human_confirmation_evidence"),
         )
         initial_record = MissionExecutionRecord(
             project_id=envelope.project_id,
@@ -223,12 +229,17 @@ class MissionExecutorService:
             base_commit_sha=base_commit_sha,
             final_status=MissionEnvelopeStatus.DISPATCHED,
             started_at=now,
+            declared_actor=audit.get("declared_actor", actor),
+            authenticated_principal=audit.get("authenticated_principal"),
+            auth_mechanism=audit.get("auth_mechanism"),
+            human_confirmation_evidence=audit.get("human_confirmation_evidence"),
         )
 
         # Claim atômico AUTHORIZED -> DISPATCHED + criação do registro em uma única transação.
         try:
             dispatched_env, record = self.repo.claim_mission_execution_atomic(
                 envelope.id,
+                expected_envelope_hash=envelope.envelope_hash,
                 transition=claim_transition,
                 record=initial_record,
             )
