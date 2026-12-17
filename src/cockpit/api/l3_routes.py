@@ -30,6 +30,7 @@ from cockpit.harness import (
     resolve_harness_paths_from_env,
 )
 from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
+from cockpit.services.agent_proposal import AgentProposalService
 from cockpit.services.mission_envelope import (
     EnvelopeIntegrityError,
     EnvelopeNotFoundError,
@@ -72,6 +73,15 @@ class AuthorizeEnvelopeRequest(BaseModel):
         if "\x00" in value or not value.strip():
             raise ValueError("Campo obrigatório não pode ser vazio nem conter NUL.")
         return value
+
+
+class ProposeEnvelopeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = Field(min_length=1)
+    compiled_context: str | None = None
+    repo_root: str | None = None
+    timeout_seconds: int = Field(default=60, ge=1, le=300)
 
 
 class ExecuteEnvelopeRequest(BaseModel):
@@ -189,6 +199,39 @@ def create_l3_router(
     def _require_project(project_id: str) -> None:
         if repo.get_project(project_id) is None:
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+    @router.post(
+        "/api/envelopes/{envelope_id}/propose",
+        dependencies=[Depends(active_session_mgr.require_session)],
+    )
+    def propose_envelope(
+        envelope_id: str,
+        body: ProposeEnvelopeRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        adapter = getattr(request.app.state, "agent_adapter", None)
+        if adapter is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Nenhum ExternalAgentAdapter configurado na aplicação.",
+            )
+        repo_path = Path(body.repo_root) if body.repo_root else None
+        svc = AgentProposalService(repo, adapter)
+        try:
+            res = svc.generate_and_evaluate_proposal(
+                envelope_id,
+                model=body.model,
+                compiled_context=body.compiled_context,
+                repo_root=repo_path,
+                timeout_seconds=body.timeout_seconds,
+            )
+        except EnvelopeNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (EnvelopeStateError, EnvelopeIntegrityError, ConcurrentModificationError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (EnvelopeValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return res.model_dump(mode="json")
 
     @router.post(
         "/api/envelopes/{envelope_id}/authorize",
