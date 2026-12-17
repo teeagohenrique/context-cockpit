@@ -982,3 +982,20 @@ A consolidação atualiza o projeto e orienta sua continuidade.
 O humano permanece no comando sem precisar administrar cada detalhe.
 
 **O objetivo não é construir um painel melhor para acompanhar agentes. É construir um ambiente no qual os agentes possam desenvolver projetos sob uma inteligência de engenharia e uma governança confiável.**
+
+---
+
+## 19. Matriz de maturidade — Estado pós-merge do Marco 6.2 (`main` `6811bb8`)
+
+| Capacidade / Etapa | Estado atual | Evidência / Observação |
+| --- | --- | --- |
+| Núcleo SQLite + Migrations (`001–018`), Memória de Engenharia e Compilador Determinístico | **Integrado na `main`** | Coberto por suíte backend (`398 passed, 1 skipped`, `83,83%` cobertura) e frontend (`67` testes) |
+| Planejamento Controlado (`GoalPlan`), `MissionEnvelope` e Isolamento/Integração de Workspace | **Integrado na `main`** | Fluxo governado em `l2_routes.py`, `l3_routes.py` e serviços L3 |
+| Runtime Windows (`AppContainer`, `win_acl`, Win32 Job Objects) | **Integrado na `main` (Windows-only)** | Plataformas não-Windows retornam HTTP `503` intencional na rota de execução |
+| Governança N3 de Recursos e Skills | **Integrado na `main`** | `ADR-018`, validação por segmento/handle seguro e catálogo O1(a) |
+| Snapshots de Evolução e Sinais Operacionais | **Integrado na `main`** | `evolution_routes.py` e views correspondentes |
+| Marco 6.2 — `Agent Gateway` neutro, sessão local efêmera, `AgentProposalService` e guarda de `repo_root` | **Integrado na `main` (`6811bb8`)** | Fluxo `proposal_only` com autoverificação, `human_confirmation_evidence = None` na sessão local e contenção contra `project.source_root` |
+| Endurecimento `FILE_ATTRIBUTE_REPARSE_POINT` em `repo_root_guard.py` | **Em revisão (PR #20)** | Branch separada `fix/repo-root-reparse-point-guard`, aguardando autorização de merge |
+| Entrega 5C — Validação Comparativa Local | **Pausado / Inconclusivo** | Pausado por limitação do ambiente local e ausência de resultados conclusivos |
+| Etapa 6.3 — Governança de Egresso para Modelos em Nuvem | **Futuro (não implementado)** | Política `local_only` vs. `cloud_allowlisted`, classificação pré-egresso, exclusão física pré-exposição de `forbidden_paths` e auditoria `egress_authorization_ref` |
+| Segundo harness (`Claude Code` / `Codex`), Grafo mínimo no SQLite e RAG | **Futuro / Condicional** | Condicionados à validação empírica em 5 tarefas reais após fechamento da segurança |
