@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import os
-import os.path as os_path
 import threading
 import time
 from collections.abc import Callable
-from os import sep as _OS_SEP
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +48,10 @@ from cockpit.services.operational_feedback import (
     FeedbackNotFoundError,
     FeedbackValidationError,
     OperationalFeedbackService,
+)
+from cockpit.services.repo_root_guard import (
+    RepoRootValidationError,
+    resolve_trusted_repo_root,
 )
 from cockpit.services.workspace_integration import (
     IntegrationConflictError,
@@ -204,86 +206,12 @@ def create_l3_router(
 
     def _resolve_trusted_repo_root(project_id: str, raw_repo_root: str) -> Path:
         """Valida e resolve repo_root contra a source_root confiável do projeto."""
-        if "\x00" in raw_repo_root or not raw_repo_root.strip():
-            raise HTTPException(status_code=422, detail="repo_root inválido.")
-
         project = repo.get_project(project_id)
-        if project is None or not project.source_root:
-            raise HTTPException(
-                status_code=422,
-                detail="Projeto sem source_root confiável configurada para validar repo_root.",
-            )
-
-        trusted_root_str = os_path.realpath(project.source_root)
-        trusted_root = Path(trusted_root_str)
-        if not trusted_root.is_dir():
-            raise HTTPException(
-                status_code=422,
-                detail="source_root do projeto é inválida ou inexistente.",
-            )
-
-        candidate_real = os_path.realpath(raw_repo_root)
-        trusted_prefix = (
-            trusted_root_str if trusted_root_str.endswith(_OS_SEP) else trusted_root_str + _OS_SEP
-        )
-        if candidate_real == trusted_root_str:
-            candidate_real = trusted_root_str
-        elif not candidate_real.startswith(trusted_prefix):
-            raise HTTPException(
-                status_code=422,
-                detail="repo_root fora da source_root autorizada do projeto.",
-            )
-
-        # Rejeita symlinks/reparse points no caminho informado pelo cliente
+        trusted_source_root = project.source_root if project is not None else None
         try:
-            trusted_abs = os_path.abspath(project.source_root)
-            trusted_abs_prefix = (
-                trusted_abs if trusted_abs.endswith(_OS_SEP) else trusted_abs + _OS_SEP
-            )
-            candidate_abs = os_path.abspath(raw_repo_root)
-            if candidate_abs == trusted_abs:
-                candidate_abs = trusted_abs
-            elif not candidate_abs.startswith(trusted_abs_prefix):
-                raise HTTPException(
-                    status_code=422,
-                    detail="repo_root fora da source_root autorizada do projeto.",
-                )
-            rel_from_abs = Path(os_path.relpath(candidate_abs, trusted_abs))
-            cur_str = trusted_root_str
-            if Path(cur_str).is_symlink():
-                raise HTTPException(
-                    status_code=422,
-                    detail="source_root não pode ser symlink.",
-                )
-            for part in rel_from_abs.parts:
-                if part in ("", "."):
-                    continue
-                next_str = os_path.abspath(os_path.join(cur_str, part))
-                if not next_str.startswith(trusted_prefix):
-                    raise HTTPException(
-                        status_code=422,
-                        detail="repo_root fora da source_root autorizada do projeto.",
-                    )
-                if Path(next_str).is_symlink():
-                    raise HTTPException(
-                        status_code=422,
-                        detail="repo_root não pode conter symlinks ou reparse points.",
-                    )
-                cur_str = next_str
-        except HTTPException:
-            raise
-        except (OSError, ValueError) as exc:
-            raise HTTPException(
-                status_code=422,
-                detail="repo_root inválido ou inacessível.",
-            ) from exc
-
-        resolved_path = Path(candidate_real)
-        if not resolved_path.is_dir():
-            raise HTTPException(
-                status_code=422, detail="repo_root inválido ou inexistente no host."
-            )
-        return resolved_path
+            return resolve_trusted_repo_root(trusted_source_root, raw_repo_root)
+        except RepoRootValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post(
         "/api/envelopes/{envelope_id}/propose",
