@@ -33,10 +33,6 @@ def resolve_trusted_repo_root(
     )
 
     candidate_real = os.path.normpath(os.path.realpath(raw_repo_root))
-    if candidate_real == trusted_root_str:
-        candidate_real = trusted_root_str
-    elif not candidate_real.startswith(trusted_prefix):
-        raise RepoRootValidationError("repo_root fora da source_root autorizada do projeto.")
 
     # Rejeita symlinks/reparse points no caminho informado pelo cliente
     try:
@@ -45,9 +41,7 @@ def resolve_trusted_repo_root(
             trusted_abs if trusted_abs.endswith(os.sep) else trusted_abs + os.sep
         )
         candidate_abs = os.path.normpath(os.path.abspath(raw_repo_root))
-        if candidate_abs == trusted_abs:
-            candidate_abs = trusted_abs
-        elif not candidate_abs.startswith(trusted_abs_prefix):
+        if candidate_abs != trusted_abs and not candidate_abs.startswith(trusted_abs_prefix):
             raise RepoRootValidationError("repo_root fora da source_root autorizada do projeto.")
 
         rel_from_abs = Path(os.path.relpath(candidate_abs, trusted_abs))
@@ -71,6 +65,12 @@ def resolve_trusted_repo_root(
         raise
     except (OSError, ValueError) as exc:
         raise RepoRootValidationError("repo_root inválido ou inacessível.") from exc
+
+    if candidate_real == trusted_root_str:
+        return trusted_root
+
+    if not candidate_real.startswith(trusted_prefix):
+        raise RepoRootValidationError("repo_root fora da source_root autorizada do projeto.")
 
     resolved_path = Path(candidate_real)
     if not resolved_path.is_dir():
