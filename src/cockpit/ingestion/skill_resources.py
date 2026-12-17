@@ -191,15 +191,23 @@ def _read_regular_file_secure(root: Path, rel_segments: list[str], max_bytes: in
     raise UnsupportedPlatformError(f"Plataforma sem abertura segura comprovada: {sys.platform}")
 
 
+def _assert_safe_posix_segment(seg: str) -> str:
+    if not seg or seg in {".", ".."} or "/" in seg or "\\" in seg or "\x00" in seg:
+        raise UnsafeFileHandleError(f"Segmento de caminho inválido: {seg!r}")
+    return seg
+
+
 def _read_posix_secure(root: Path, rel_segments: list[str], max_bytes: int) -> bytes:
     dir_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
     cur_fd = os.open(root, dir_flags)
     try:
         for seg in rel_segments[:-1]:
-            next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            safe_seg = _assert_safe_posix_segment(seg)
+            next_fd = os.open(safe_seg, dir_flags, dir_fd=cur_fd)
             os.close(cur_fd)
             cur_fd = next_fd
-        file_fd = os.open(rel_segments[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=cur_fd)
+        safe_leaf = _assert_safe_posix_segment(rel_segments[-1])
+        file_fd = os.open(safe_leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=cur_fd)
     except OSError as exc:
         raise UnsafeFileHandleError(f"Falha ao abrir caminho seguro: {exc}") from exc
     finally:

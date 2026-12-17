@@ -115,6 +115,7 @@ def _seed_l3_fixture(tmp_path: Path) -> dict[str, str]:
 
     repo_root = tmp_path / "repo"
     _init_git_repo(repo_root)
+    repo.update_project_source_root(project.id, str(repo_root))
 
     return {
         "db_path": str(db_path),
@@ -510,3 +511,153 @@ def test_l3_workspace_integration_routes(tmp_path: Path, monkeypatch: pytest.Mon
             json={"author": "lead"},
         )
         assert dup_fb.status_code == 409
+
+
+def test_l3_repo_root_validation_rejects_escape_outside_root_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cockpit.services.agent_gateway import AgentProposalResult, AgentProposalStatus
+
+    ids = _seed_l3_fixture(tmp_path)
+    outside_dir = tmp_path / "outside_repo"
+    _init_git_repo(outside_dir)
+    repo_path = Path(ids["repo_root"])
+    valid_subdir = repo_path / "src"
+
+    monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+    monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+
+    app = create_app(ids["db_path"])
+    repo = CockpitRepository(Database(ids["db_path"]))
+    app.state.l3_executor = MissionExecutorService(repo, harness_runner=_fake_runner(tmp_path))
+
+    class _FakeAdapter:
+        def propose(self, req):
+            return AgentProposalResult(
+                status=AgentProposalStatus.PROPOSAL_READY,
+                proposal_kind="draft_plan",
+                proposed_plan={"steps": ["ok"]},
+                sanitized_stdout="ok",
+                adapter_name="fake",
+                model=req.model,
+                request_hash="sha256:req",
+                output_hash="sha256:out",
+                started_at="2026-12-17T00:00:00+00:00",
+                finished_at="2026-12-17T00:00:01+00:00",
+            )
+
+    app.state.agent_adapter = _FakeAdapter()
+
+    with _auth_client(app) as client:
+        # Caminho válido dentro de project.source_root (subdiretório real) é aceito em /propose
+        prop_ok = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/propose",
+            json={"model": "ollama/qwen2.5-coder:3b", "repo_root": str(valid_subdir)},
+        )
+        assert prop_ok.status_code == 200
+
+        # Autoriza e executa no repo_root válido para obter execution_id
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+            ).status_code
+            == 200
+        )
+        exec_res = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/execute",
+            json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+        )
+        assert exec_res.status_code == 200
+        exec_id = exec_res.json()["id"]
+
+        # Traversal (..) e caminho fora da raiz são rejeitados com 422 em /propose, /execute e /integrate
+        traversal_path = str(repo_path / ".." / "outside_repo")
+        for bad_path in (traversal_path, str(outside_dir)):
+            assert (
+                client.post(
+                    f"/api/envelopes/{ids['env_val_id']}/propose",
+                    json={"model": "ollama/qwen2.5-coder:3b", "repo_root": bad_path},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    f"/api/envelopes/{ids['env_val_id']}/execute",
+                    json={"repo_root": bad_path, "python_args": ["-c", "pass"]},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    f"/api/executions/{exec_id}/integrate",
+                    json={
+                        "action": "accept_and_apply",
+                        "decided_by": "lead",
+                        "rationale": "Teste fora da raiz",
+                        "repo_root": bad_path,
+                    },
+                ).status_code
+                == 422
+            )
+
+        # Symlink (real se o SO permitir, ou simulado via is_symlink no Windows sem privilégio)
+        link_path = repo_path / "src_link"
+        created_real_symlink = False
+        try:
+            os.symlink(valid_subdir, link_path, target_is_directory=True)
+            created_real_symlink = True
+        except OSError:
+            link_path.mkdir(exist_ok=True)
+            orig_is_symlink = Path.is_symlink
+            monkeypatch.setattr(
+                Path,
+                "is_symlink",
+                lambda self: True if self.name == "src_link" else orig_is_symlink(self),
+            )
+
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/propose",
+                json={"model": "ollama/qwen2.5-coder:3b", "repo_root": str(link_path)},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/execute",
+                json={"repo_root": str(link_path), "python_args": ["-c", "pass"]},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                f"/api/executions/{exec_id}/integrate",
+                json={
+                    "action": "accept_and_apply",
+                    "decided_by": "lead",
+                    "rationale": "Teste symlink",
+                    "repo_root": str(link_path),
+                },
+            ).status_code
+            == 422
+        )
+        if not created_real_symlink:
+            monkeypatch.undo()
+
+        # Projeto sem source_root configurada falha fechado (422)
+        with repo.db.connect() as conn:
+            conn.execute(
+                "UPDATE projects SET source_root = NULL WHERE id = ?",
+                (ids["project_id"],),
+            )
+            conn.commit()
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/propose",
+                json={"model": "ollama/qwen2.5-coder:3b", "repo_root": ids["repo_root"]},
+            ).status_code
+            == 422
+        )

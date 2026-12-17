@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import os
+import os.path as os_path
 import threading
 import time
 from collections.abc import Callable
+from os import sep as _OS_SEP
 from pathlib import Path
 from typing import Any
 
@@ -200,6 +202,80 @@ def create_l3_router(
         if repo.get_project(project_id) is None:
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
 
+    def _resolve_trusted_repo_root(project_id: str, raw_repo_root: str) -> Path:
+        """Valida e resolve repo_root contra a source_root confiável do projeto."""
+        if "\x00" in raw_repo_root or not raw_repo_root.strip():
+            raise HTTPException(status_code=422, detail="repo_root inválido.")
+
+        project = repo.get_project(project_id)
+        if project is None or not project.source_root:
+            raise HTTPException(
+                status_code=422,
+                detail="Projeto sem source_root confiável configurada para validar repo_root.",
+            )
+
+        trusted_root_str = os_path.realpath(project.source_root)
+        trusted_root = Path(trusted_root_str)
+        if not trusted_root.is_dir():
+            raise HTTPException(
+                status_code=422,
+                detail="source_root do projeto é inválida ou inexistente.",
+            )
+
+        candidate_real = os_path.realpath(raw_repo_root)
+        trusted_prefix = (
+            trusted_root_str if trusted_root_str.endswith(_OS_SEP) else trusted_root_str + _OS_SEP
+        )
+        if os_path.normcase(candidate_real) != os_path.normcase(trusted_root_str) and not (
+            os_path.normcase(candidate_real).startswith(os_path.normcase(trusted_prefix))
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="repo_root fora da source_root autorizada do projeto.",
+            )
+
+        # Rejeita symlinks/reparse points no caminho informado pelo cliente
+        try:
+            trusted_abs = os_path.abspath(project.source_root)
+            candidate_abs = os_path.abspath(raw_repo_root)
+            if os_path.commonpath(
+                [os_path.normcase(trusted_abs), os_path.normcase(candidate_abs)]
+            ) != os_path.normcase(trusted_abs):
+                raise HTTPException(
+                    status_code=422,
+                    detail="repo_root fora da source_root autorizada do projeto.",
+                )
+            rel_from_abs = Path(os_path.relpath(candidate_abs, trusted_abs))
+            cur = trusted_root
+            if cur.is_symlink():
+                raise HTTPException(
+                    status_code=422,
+                    detail="source_root não pode ser symlink.",
+                )
+            for part in rel_from_abs.parts:
+                if part in ("", "."):
+                    continue
+                cur = cur / part
+                if cur.is_symlink():
+                    raise HTTPException(
+                        status_code=422,
+                        detail="repo_root não pode conter symlinks ou reparse points.",
+                    )
+        except HTTPException:
+            raise
+        except (OSError, ValueError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="repo_root inválido ou inacessível.",
+            ) from exc
+
+        resolved_path = Path(candidate_real)
+        if not resolved_path.is_dir():
+            raise HTTPException(
+                status_code=422, detail="repo_root inválido ou inexistente no host."
+            )
+        return resolved_path
+
     @router.post(
         "/api/envelopes/{envelope_id}/propose",
         dependencies=[Depends(active_session_mgr.require_session)],
@@ -215,7 +291,14 @@ def create_l3_router(
                 status_code=503,
                 detail="Nenhum ExternalAgentAdapter configurado na aplicação.",
             )
-        repo_path = Path(body.repo_root) if body.repo_root else None
+        envelope = repo.get_mission_envelope(envelope_id)
+        if envelope is None:
+            raise HTTPException(status_code=404, detail="MissionEnvelope não encontrado.")
+        repo_path = (
+            _resolve_trusted_repo_root(envelope.project_id, body.repo_root)
+            if body.repo_root
+            else None
+        )
         svc = AgentProposalService(repo, adapter)
         try:
             res = svc.generate_and_evaluate_proposal(
@@ -328,14 +411,11 @@ def create_l3_router(
         if is_shutting_down():
             raise HTTPException(status_code=503, detail="AppContainer harness is shutting down")
 
-        if repo.get_mission_envelope(envelope_id) is None:
+        envelope = repo.get_mission_envelope(envelope_id)
+        if envelope is None:
             raise HTTPException(status_code=404, detail="MissionEnvelope não encontrado.")
 
-        repo_path = Path(body.repo_root)
-        if not repo_path.is_dir():
-            raise HTTPException(
-                status_code=422, detail="repo_root inválido ou inexistente no host."
-            )
+        repo_path = _resolve_trusted_repo_root(envelope.project_id, body.repo_root)
 
         deadline = time.monotonic() + harness_acquire_timeout_seconds
         acquired = harness_semaphore.acquire(blocking=False)
@@ -451,7 +531,15 @@ def create_l3_router(
         request: Request,
     ) -> dict[str, Any]:
         session_ctx = request.state.session_ctx
-        repo_path = Path(body.repo_root) if body.repo_root else None
+        repo_path: Path | None = None
+        if body.repo_root:
+            execution = repo.get_mission_execution(execution_id)
+            if execution is None:
+                raise HTTPException(status_code=404, detail="Execução não encontrada.")
+            envelope = repo.get_mission_envelope(execution.envelope_id)
+            if envelope is None:
+                raise HTTPException(status_code=404, detail="MissionEnvelope não encontrado.")
+            repo_path = _resolve_trusted_repo_root(envelope.project_id, body.repo_root)
         try:
             rec, events = integration_svc.decide_and_integrate(
                 execution_id,
