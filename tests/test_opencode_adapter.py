@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from cockpit.domain.security import compute_content_hash
 from cockpit.services.opencode_adapter import (
     AgentProposalRequest,
     AgentProposalStatus,
@@ -376,3 +377,296 @@ def test_cleanup_persistent_failure_preserves_result_with_cleanup_verified_false
     assert res.status == AgentProposalStatus.PROPOSAL_READY
     assert res.cleanup_verified is False
     assert "PermissionError" in res.cleanup_error
+
+
+def test_ndjson_v230_real_fixture_returns_proposal_ready() -> None:
+    ndjson_stdout = "\r\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "step_start",
+                    "timestamp": 1797476569034,
+                    "sessionID": "ses_d7e0cae72ffe84gCUhiYwSyH5P",
+                    "part": {
+                        "id": "prt_281f3cfca001Sfd39AIxy1shHj",
+                        "sessionID": "ses_d7e0cae72ffe84gCUhiYwSyH5P",
+                        "messageID": "msg_281f35920001Rg9Xpb2hif0Pur",
+                        "type": "step-start",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "text",
+                    "timestamp": 1797476582409,
+                    "sessionID": "ses_d7e0cae72ffe84gCUhiYwSyH5P",
+                    "part": {
+                        "id": "prt_281f3cfd8001WNooIpZBMZo6D8",
+                        "sessionID": "ses_d7e0cae72ffe84gCUhiYwSyH5P",
+                        "messageID": "msg_281f35920001Rg9Xpb2hif0Pur",
+                        "type": "text",
+                        "text": (
+                            '```json\n{\n  "proposal_kind": "draft_plan",\n'
+                            '  "proposed_plan": {\n    "goal": "add sub",\n'
+                            '    "steps": [\n      {\n        "title": "add sub"\n      }\n    ]\n  },\n'
+                            '  "proposed_files": [\n    "calc.py",\n    "test_calc.py"\n  ]\n}\n```'
+                        ),
+                        "time": {"start": 1797476569048, "end": 1797476582409},
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "step_finish",
+                    "timestamp": 1797476582424,
+                    "sessionID": "ses_d7e0cae72ffe84gCUhiYwSyH5P",
+                    "part": {
+                        "id": "prt_281f40418001FcNa3oFJMyQ9UL",
+                        "sessionID": "ses_d7e0cae72ffe84gCUhiYwSyH5P",
+                        "messageID": "msg_281f35920001Rg9Xpb2hif0Pur",
+                        "type": "step-finish",
+                        "reason": "stop",
+                        "cost": 0,
+                        "tokens": {"input": 747, "output": 72, "reasoning": 0, "cache": {"read": 4, "write": 0}},
+                    },
+                }
+            ),
+        ]
+    ) + "\r\n"
+
+    adapter = OpenCodeAdapter(
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        runner=lambda _inv: OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=ndjson_stdout.encode("utf-8"),
+            stderr_bytes=b"",
+            output_truncated=False,
+        ),
+    )
+    res = adapter.generate_proposal(_base_request())
+    assert res.status == AgentProposalStatus.PROPOSAL_READY
+    assert res.proposal_kind == "draft_plan"
+    assert res.proposed_plan == {"goal": "add sub", "steps": [{"title": "add sub"}]}
+    assert res.proposed_files == ["calc.py", "test_calc.py"]
+    assert res.output_hash == compute_content_hash(ndjson_stdout)
+    assert res.mission_completed is False
+    assert res.patch_integrated is False
+
+
+def test_ndjson_secret_inside_part_text_returns_secret_blocked() -> None:
+    secret_tok = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"
+    ndjson_stdout = "\n".join(
+        [
+            json.dumps({"type": "step_start", "part": {"type": "step-start"}}),
+            json.dumps(
+                {
+                    "type": "text",
+                    "part": {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "proposal_kind": "patch_proposal",
+                                "proposed_patch_summary": f"token={secret_tok}",
+                                "proposed_files": ["calc.py"],
+                            }
+                        ),
+                    },
+                }
+            ),
+            json.dumps({"type": "step_finish", "part": {"type": "step-finish", "reason": "stop"}}),
+        ]
+    )
+    adapter = OpenCodeAdapter(
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        runner=lambda _inv: OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=ndjson_stdout.encode("utf-8"),
+            stderr_bytes=b"",
+            output_truncated=False,
+        ),
+    )
+    res = adapter.generate_proposal(_base_request())
+    assert res.status == AgentProposalStatus.SECRET_BLOCKED
+    assert res.proposed_plan is None
+    assert res.proposed_patch_summary is None
+    assert res.proposed_files == []
+    assert secret_tok not in res.model_dump_json()
+
+
+def test_ndjson_malformed_or_invalid_part_text_returns_invalid_output() -> None:
+    cases = [
+        # Linha NDJSON malformada
+        '{"type":"step_start"}\n{not-valid-json}\n',
+        # Evento error explícito
+        "\n".join(
+            [
+                json.dumps({"type": "error", "error": {"message": "boom"}}),
+                json.dumps(
+                    {
+                        "type": "text",
+                        "part": {
+                            "type": "text",
+                            "text": '{"proposal_kind":"draft_plan","proposed_plan":{"goal":"x"}}',
+                        },
+                    }
+                ),
+            ]
+        ),
+        # part.text sem JSON válido
+        "\n".join(
+            [
+                json.dumps({"type": "step_start", "part": {"type": "step-start"}}),
+                json.dumps({"type": "text", "part": {"type": "text", "text": "just plain text"}}),
+            ]
+        ),
+        # Dois blocos JSON concatenados
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "text",
+                        "part": {
+                            "type": "text",
+                            "text": '{"proposal_kind":"draft_plan","proposed_plan":{"goal":"a"}}{"proposal_kind":"draft_plan","proposed_plan":{"goal":"b"}}',
+                        },
+                    }
+                ),
+            ]
+        ),
+    ]
+    for stdout in cases:
+        adapter = OpenCodeAdapter(
+            opencode_exe="opencode",
+            env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+            runner=lambda _inv, s=stdout: OpenCodeRawProcessResult(
+                exit_code=0,
+                stdout_bytes=s.encode("utf-8"),
+                stderr_bytes=b"",
+                output_truncated=False,
+            ),
+        )
+        res = adapter.generate_proposal(_base_request())
+        assert res.status == AgentProposalStatus.INVALID_OUTPUT
+        assert res.output_hash == ""
+
+
+def test_job_object_teardown_terminates_surviving_child_and_confirms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+
+    import cockpit.services.opencode_adapter as mod
+
+    events: list[str] = []
+    now = [0.0]
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _fake_sleep(seconds: float) -> None:
+        events.append(f"sleep:{seconds:.3f}")
+        now[0] += seconds
+
+    monkeypatch.setattr(mod.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(mod.time, "sleep", _fake_sleep)
+
+    class _FakeKernel32:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.query_calls = 0
+
+        def QueryInformationJobObject(
+            self, _job: object, _info_class: int, buf: object, _size: int, _ret: object
+        ) -> int:
+            self.query_calls += 1
+            acct = ctypes.cast(
+                buf, ctypes.POINTER(mod._JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)
+            ).contents
+            if not self.terminated or self.query_calls <= 5:
+                acct.ActiveProcesses = 1
+                events.append(f"query:{self.query_calls}:active=1")
+            else:
+                acct.ActiveProcesses = 0
+                events.append(f"query:{self.query_calls}:active=0")
+            return 1
+
+        def TerminateJobObject(self, _job: object, exit_code: int) -> int:
+            self.terminated = True
+            events.append(f"terminate:{exit_code}")
+            return 1
+
+    k32 = _FakeKernel32()
+    state = mod._confirm_or_terminate_job_object(
+        k32,
+        object(),
+        timed_out=False,
+        grace_seconds=0.10,
+        poll_interval=0.05,
+        terminate_timeout_seconds=1.0,
+    )
+    assert state == "termination_confirmed"
+    assert k32.terminated is True
+    # Garante que houve espera graciosa antes do TerminateJobObject e confirmação pós-término
+    term_idx = events.index("terminate:0")
+    assert any(e.startswith("sleep:") for e in events[:term_idx])
+    assert events[-1].endswith(":active=0")
+
+    # Fail-closed: se ActiveProcesses permanecer > 0 após timeout, retorna termination_unconfirmed
+    now[0] = 0.0
+
+    class _StuckKernel32(_FakeKernel32):
+        def QueryInformationJobObject(
+            self, _job: object, _info_class: int, buf: object, _size: int, _ret: object
+        ) -> int:
+            acct = ctypes.cast(
+                buf, ctypes.POINTER(mod._JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)
+            ).contents
+            acct.ActiveProcesses = 1
+            return 1
+
+    stuck_state = mod._confirm_or_terminate_job_object(
+        _StuckKernel32(),
+        object(),
+        timed_out=False,
+        grace_seconds=0.10,
+        poll_interval=0.05,
+        terminate_timeout_seconds=0.20,
+    )
+    assert stuck_state == "termination_unconfirmed"
+
+
+def test_termination_unconfirmed_rejects_proposal_but_preserves_hash_and_repo_integrity(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    raw_stdout = json.dumps(
+        {
+            "proposal_kind": "draft_plan",
+            "proposed_plan": {"goal": "add sub", "steps": [{"title": "add sub"}]},
+            "proposed_files": ["calc.py"],
+        }
+    )
+    adapter = OpenCodeAdapter(
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        runner=lambda _inv: OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=raw_stdout.encode("utf-8"),
+            stderr_bytes=b"",
+            output_truncated=False,
+            termination_state="termination_unconfirmed",
+        ),
+    )
+    res = adapter.generate_proposal(_base_request(repo_root=str(repo)))
+    assert res.status == AgentProposalStatus.TERMINATION_UNCONFIRMED
+    assert res.termination_state == "termination_unconfirmed"
+    assert res.proposal_kind == "none"
+    assert res.proposed_plan is None
+    assert res.proposed_files == []
+    assert res.output_hash == compute_content_hash(raw_stdout)
+    assert res.observable_repo_integrity_verified is True
+    assert res.mission_completed is False
+    assert res.patch_integrated is False

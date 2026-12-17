@@ -28,6 +28,7 @@ from cockpit.domain.models import utc_now_iso
 from cockpit.domain.security import compute_content_hash, detect_secrets, redact_secrets
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@#\-]+$")
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?[ \t]*\r?\n(.*?)\r?\n```$", re.DOTALL | re.IGNORECASE)
 
 _SAFE_ENV_KEYS = (
     "ComSpec",
@@ -308,6 +309,84 @@ _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _PROCESS_ALL_ACCESS = 0x001F0FFF
 _THREAD_SUSPEND_RESUME = 0x0002
+_JOB_GRACE_WAIT_SECONDS = 0.15
+_JOB_POLL_INTERVAL_SECONDS = 0.05
+_JOB_TERMINATE_TIMEOUT_SECONDS = 2.0
+
+
+class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
+def _confirm_or_terminate_job_object(
+    kernel32: Any,
+    job: Any,
+    *,
+    timed_out: bool,
+    grace_seconds: float = _JOB_GRACE_WAIT_SECONDS,
+    poll_interval: float = _JOB_POLL_INTERVAL_SECONDS,
+    terminate_timeout_seconds: float = _JOB_TERMINATE_TIMEOUT_SECONDS,
+) -> Literal["termination_confirmed", "termination_unconfirmed"]:
+    """Confirma encerramento da árvore no Job Object ou força TerminateJobObject com polling."""
+
+    def _query_active() -> int | None:
+        acct = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+        ok = kernel32.QueryInformationJobObject(
+            job,
+            _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+            ctypes.byref(acct),
+            ctypes.sizeof(acct),
+            None,
+        )
+        if not ok:
+            return None
+        return int(acct.ActiveProcesses)
+
+    if not timed_out:
+        active = _query_active()
+        if active is None:
+            return "termination_unconfirmed"
+        if active == 0:
+            return "termination_confirmed"
+
+        # Espera graciosa curta e limitada para descendentes encerrarem naturalmente
+        grace_deadline = time.monotonic() + grace_seconds
+        while active is not None and active > 0:
+            remaining = grace_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(poll_interval, remaining))
+            active = _query_active()
+
+        if active is None:
+            return "termination_unconfirmed"
+        if active == 0:
+            return "termination_confirmed"
+
+        # Descendentes ainda ativos: encerramento explícito da árvore do Job Object
+        kernel32.TerminateJobObject(job, 0)
+
+    # Polling limitado pós-TerminateJobObject para confirmar ActiveProcesses == 0
+    term_deadline = time.monotonic() + terminate_timeout_seconds
+    while True:
+        active = _query_active()
+        if active == 0:
+            return "termination_confirmed"
+        if active is None:
+            return "termination_unconfirmed"
+        remaining = term_deadline - time.monotonic()
+        if remaining <= 0:
+            return "termination_unconfirmed"
+        time.sleep(min(poll_interval, remaining))
 
 
 def _default_subprocess_runner(invocation: OpenCodeInvocation) -> OpenCodeRawProcessResult:
@@ -324,18 +403,6 @@ def _default_subprocess_runner(invocation: OpenCodeInvocation) -> OpenCodeRawPro
             ("ReadTransferCount", ctypes.c_uint64),
             ("WriteTransferCount", ctypes.c_uint64),
             ("OtherTransferCount", ctypes.c_uint64),
-        ]
-
-    class _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("TotalUserTime", ctypes.c_int64),
-            ("TotalKernelTime", ctypes.c_int64),
-            ("ThisPeriodTotalUserTime", ctypes.c_int64),
-            ("ThisPeriodTotalKernelTime", ctypes.c_int64),
-            ("TotalPageFaultCount", wintypes.DWORD),
-            ("TotalProcesses", wintypes.DWORD),
-            ("ActiveProcesses", wintypes.DWORD),
-            ("TotalTerminatedProcesses", wintypes.DWORD),
         ]
 
     class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
@@ -468,15 +535,11 @@ def _default_subprocess_runner(invocation: OpenCodeInvocation) -> OpenCodeRawPro
             kernel32.CloseHandle(proc_handle)
             proc_handle = None
 
-        acct = _JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
-        if not kernel32.QueryInformationJobObject(
+        termination_state = _confirm_or_terminate_job_object(
+            kernel32,
             job,
-            _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
-            ctypes.byref(acct),
-            ctypes.sizeof(acct),
-            None,
-        ) or acct.ActiveProcesses != 0:
-            termination_state = "termination_unconfirmed"
+            timed_out=timed_out,
+        )
 
         t_out.join(timeout=2)
         t_err.join(timeout=2)
@@ -547,22 +610,14 @@ def _posix_subprocess_runner(invocation: OpenCodeInvocation) -> OpenCodeRawProce
     )
 
 
-def _parse_opencode_proposal(
-    raw_stdout: str,
+def _validate_proposal_dict(
+    parsed: Any,
 ) -> tuple[
     Literal["draft_plan", "patch_proposal", "none"],
     dict[str, Any] | None,
     str | None,
     list[str],
 ] | None:
-    stripped = raw_stdout.strip()
-    if not stripped:
-        return None
-    try:
-        parsed = json.loads(stripped)
-    except json.JSONDecodeError:
-        return None
-
     if not isinstance(parsed, dict):
         return None
 
@@ -588,6 +643,80 @@ def _parse_opencode_proposal(
         return None
 
     return proposal_kind, proposed_plan, patch_summary, list(raw_files)
+
+
+def _strip_single_code_fence(text: str) -> str:
+    stripped = text.strip()
+    match = _CODE_FENCE_RE.match(stripped)
+    if match:
+        return match.group(1).strip()
+    return stripped
+
+
+def _extract_ndjson_proposal_text(lines: list[str]) -> str | None:
+    text_chunks: list[str] = []
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(event, dict):
+            return None
+        event_type = event.get("type")
+        if event_type == "error":
+            return None
+        if event_type == "text":
+            part = event.get("part")
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                text_chunks.append(part["text"])
+    if not text_chunks:
+        return None
+    return _strip_single_code_fence("".join(text_chunks))
+
+
+def _parse_opencode_proposal(
+    raw_stdout: str,
+) -> tuple[
+    Literal["draft_plan", "patch_proposal", "none"],
+    dict[str, Any] | None,
+    str | None,
+    list[str],
+] | None:
+    stripped = raw_stdout.strip()
+    if not stripped:
+        return None
+
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+        if len(lines) <= 1:
+            return None
+        candidate = _extract_ndjson_proposal_text(lines)
+        if not candidate:
+            return None
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            return None
+        return _validate_proposal_dict(parsed)
+
+    validated = _validate_proposal_dict(parsed)
+    if validated is not None:
+        return validated
+
+    # Suporte também a NDJSON de uma única linha (ex.: evento único type=="text")
+    if isinstance(parsed, dict) and parsed.get("type") == "text":
+        candidate = _extract_ndjson_proposal_text([stripped])
+        if not candidate:
+            return None
+        try:
+            inner = json.loads(candidate)
+        except json.JSONDecodeError:
+            return None
+        return _validate_proposal_dict(inner)
+
+    return None
 
 
 class OpenCodeAdapter:
@@ -759,14 +888,8 @@ class OpenCodeAdapter:
                 finished_at=finished_at,
             )
 
-        # 3. Verificação de término e snapshot Git observável pós-execução
-        if raw_res.termination_state == "termination_unconfirmed":
-            return _make_result(
-                status=AgentProposalStatus.TERMINATION_UNCONFIRMED,
-                integrity=False,
-                termination="termination_unconfirmed",
-            )
-
+        # 3. Snapshot Git observável pós-execução e verificação de término (fail-closed)
+        raw_output_hash = compute_content_hash(raw_stdout) if raw_stdout else ""
         integrity_verified = False
         if request.repo_root is not None and pre_snap is not None:
             post_snap = _capture_git_snapshot(request.repo_root)
@@ -774,8 +897,17 @@ class OpenCodeAdapter:
                 return _make_result(
                     status=AgentProposalStatus.PROJECT_MUTATION_DETECTED,
                     integrity=False,
+                    output_hash=raw_output_hash,
                 )
             integrity_verified = True
+
+        if raw_res.termination_state != "termination_confirmed":
+            return _make_result(
+                status=AgentProposalStatus.TERMINATION_UNCONFIRMED,
+                integrity=integrity_verified,
+                termination="termination_unconfirmed",
+                output_hash=raw_output_hash,
+            )
 
         # 4. Bloqueio de segredos na saída bruta antes de aceitar qualquer proposta
         out_findings = detect_secrets(
@@ -814,14 +946,7 @@ class OpenCodeAdapter:
             )
 
         proposal_kind, proposed_plan, proposed_patch_summary, proposed_files = parsed
-        output_hash = compute_content_hash(
-            {
-                "proposal_kind": proposal_kind,
-                "proposed_plan": proposed_plan,
-                "proposed_patch_summary": proposed_patch_summary,
-                "proposed_files": proposed_files,
-            }
-        )
+        output_hash = compute_content_hash(raw_stdout)
         return _make_result(
             status=AgentProposalStatus.PROPOSAL_READY,
             integrity=integrity_verified,
