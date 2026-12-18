@@ -361,7 +361,7 @@ def test_reset_removes_db_wal_shm_and_recreates_schema_v10(tmp_path: Path) -> No
     db = Database(pg)
     with db.transaction() as conn:
         ver = conn.execute("PRAGMA user_version;").fetchone()[0]
-    assert ver == 19
+    assert ver == 20
     assert CockpitRepository(db).list_projects() == []
 
 

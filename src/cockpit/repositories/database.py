@@ -10,7 +10,7 @@ from pathlib import Path
 
 DEFAULT_SCHEMA_PATH = Path(__file__).resolve().parents[3] / "database" / "schema.sql"
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "database" / "migrations"
-EXPECTED_USER_VERSION = 19
+EXPECTED_USER_VERSION = 20
 _MIGRATION_FILE_RE = re.compile(r"^(\d+)_.*\.sql$")
 
 
@@ -62,6 +62,25 @@ class Database:
 
             for ver, mig_path in sorted(pending, key=lambda pair: pair[0]):
                 sql = mig_path.read_text(encoding="utf-8")
+                if ver == 20:
+                    me_cols = {
+                        r[1]
+                        for r in conn.execute("PRAGMA table_info(mission_executions);").fetchall()
+                    }
+                    if "proposal_attempt_id" in me_cols:
+                        sql = re.sub(
+                            r"ALTER\s+TABLE\s+mission_executions\s+ADD\s+COLUMN\s+proposal_attempt_id\b[^;]*;",
+                            "",
+                            sql,
+                            flags=re.IGNORECASE | re.DOTALL,
+                        )
+                    if "trace_id" in me_cols:
+                        sql = re.sub(
+                            r"ALTER\s+TABLE\s+mission_executions\s+ADD\s+COLUMN\s+trace_id\b[^;]*;",
+                            "",
+                            sql,
+                            flags=re.IGNORECASE | re.DOTALL,
+                        )
                 if ver == 18:
                     audit_tables = (
                         "mission_envelope_transitions",

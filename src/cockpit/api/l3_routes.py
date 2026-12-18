@@ -47,6 +47,7 @@ from cockpit.services.mission_executor import (
     ExecutionPreconditionError,
     MissionExecutorService,
 )
+from cockpit.services.observability_correlation import ObservabilityCorrelationError
 from cockpit.services.operational_feedback import (
     FeedbackDuplicateError,
     FeedbackNotFoundError,
@@ -97,6 +98,7 @@ class ProposeEnvelopeRequest(BaseModel):
     authorization_ref: str = ""
     expected_package_hash: str = ""
     materialize_workspace: bool = False
+    trace_id: str | None = None
 
 
 class ExecuteEnvelopeRequest(BaseModel):
@@ -106,6 +108,8 @@ class ExecuteEnvelopeRequest(BaseModel):
     python_args: list[str] = Field(min_length=1)
     actor: str = Field(default="executor", min_length=1)
     check_commands: list[CommandSpec] = Field(default_factory=list)
+    proposal_attempt_id: str | None = None
+    trace_id: str | None = None
 
     @field_validator("repo_root", "actor")
     @classmethod
@@ -277,6 +281,7 @@ def create_l3_router(
                 expected_package_hash=body.expected_package_hash,
                 authenticated_principal=principal,
                 materialize_workspace=body.materialize_workspace,
+                trace_id=body.trace_id,
             )
         except EgressBlockedError as exc:
             status_code = (
@@ -294,6 +299,11 @@ def create_l3_router(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (EnvelopeStateError, EnvelopeIntegrityError, ConcurrentModificationError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ObservabilityCorrelationError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Erro interno ao persistir registro da tentativa.",
+            ) from exc
         except (EnvelopeValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return res.model_dump(mode="json")
@@ -453,6 +463,8 @@ def create_l3_router(
                 actor=body.actor,
                 check_commands=body.check_commands,
                 auth_audit=session_ctx.to_audit_dict(body.actor),
+                proposal_attempt_id=body.proposal_attempt_id,
+                trace_id=body.trace_id,
             )
             cf_future.add_done_callback(_on_done)
             scheduled = True

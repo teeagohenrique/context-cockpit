@@ -195,12 +195,52 @@ class MissionExecutorService:
         actor: str = "executor",
         check_commands: Sequence[CommandSpec] = (),
         auth_audit: dict[str, str | None] | None = None,
+        proposal_attempt_id: str | None = None,
+        trace_id: str | None = None,
     ) -> MissionExecutionRecord:
         """Executa missão autorizada em workspace isolado + AppContainer, falhando fechado."""
         if not actor.strip():
             raise ExecutionPreconditionError("actor não pode ser vazio.")
 
         envelope, base_commit_sha = self._validate_preconditions(envelope_id, repo_root)
+
+        clean_attempt_id = (
+            proposal_attempt_id.strip() if isinstance(proposal_attempt_id, str) else None
+        )
+        if proposal_attempt_id is not None and not clean_attempt_id:
+            raise ExecutionPreconditionError("proposal_attempt_id não pode ser vazio.")
+        clean_trace_id = trace_id.strip() if isinstance(trace_id, str) and trace_id.strip() else None
+        if trace_id is not None and not clean_trace_id:
+            raise ExecutionPreconditionError("trace_id informado não pode ser vazio.")
+
+        effective_trace_id = clean_trace_id
+        if clean_attempt_id is not None:
+            with self.repo.db.connect() as conn:
+                att_row = conn.execute(
+                    """
+                    SELECT attempt_id, envelope_id, trace_id, proposal_valid
+                    FROM proposal_attempts
+                    WHERE attempt_id = ?;
+                    """,
+                    (clean_attempt_id,),
+                ).fetchone()
+            if att_row is None:
+                raise ExecutionPreconditionError(
+                    f"proposal_attempt_id inexistente: {clean_attempt_id!r}"
+                )
+            if att_row["envelope_id"] != envelope.id:
+                raise ExecutionPreconditionError(
+                    f"proposal_attempt_id {clean_attempt_id!r} pertence a outro envelope."
+                )
+            if att_row["proposal_valid"] != 1:
+                raise ExecutionPreconditionError(
+                    f"proposal_attempt_id {clean_attempt_id!r} não possui proposal_valid=1."
+                )
+            if clean_trace_id is not None and clean_trace_id != att_row["trace_id"]:
+                raise ExecutionPreconditionError(
+                    f"trace_id {clean_trace_id!r} diverge do trace_id da tentativa."
+                )
+            effective_trace_id = att_row["trace_id"]
         clamped_cfg = build_clamped_appcontainer_config(
             appcontainer_config, envelope.resource_budget
         )
@@ -233,6 +273,8 @@ class MissionExecutorService:
             authenticated_principal=audit.get("authenticated_principal"),
             auth_mechanism=audit.get("auth_mechanism"),
             human_confirmation_evidence=audit.get("human_confirmation_evidence"),
+            proposal_attempt_id=clean_attempt_id,
+            trace_id=effective_trace_id,
         )
 
         # Claim atômico AUTHORIZED -> DISPATCHED + criação do registro em uma única transação.

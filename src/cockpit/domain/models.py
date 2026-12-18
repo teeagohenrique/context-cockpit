@@ -863,6 +863,8 @@ class MissionExecutionRecord(BaseModel):
     authenticated_principal: str | None = None
     auth_mechanism: str | None = None
     human_confirmation_evidence: str | None = None
+    proposal_attempt_id: str | None = None
+    trace_id: str | None = None
 
 
 class WorkspaceIntegrationRecord(BaseModel):
@@ -956,6 +958,7 @@ class EvolutionComparison(BaseModel):
     from_version: int
     to_version: int
     summary_deltas: dict[str, int] = Field(default_factory=dict)
+    uncomparable_metric_keys: list[str] = Field(default_factory=list)
     dimensions: dict[str, dict[str, list[Any]]] = Field(default_factory=dict)
     improvements: list[str] = Field(default_factory=list)
     regressions: list[str] = Field(default_factory=list)
