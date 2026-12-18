@@ -2,7 +2,7 @@
 
 > **Documento de referência conceitual e técnica (pré-implementação).**  
 > **Base de referência verificada:** `main` @ `7287373` (`728737359bb37e5e445bd0da0090e3435bead77c`), Release `v0.6.2`.  
-> **Princípio-guia:** O Reino é a organização institucional e a experiência observável; o Context Cockpit continua sendo o motor de engenharia verificável que sustenta tudo sem simulação.
+> **Princípio-guia:** **O Reino da Inteligência é a camada visual e institucional da interface (UI), não uma mudança na arquitetura interna do Context Cockpit.** Primeiro existe a capacidade técnica real; depois encontramos a forma de apresentá-la no Reino.
 
 ---
 
@@ -19,9 +19,21 @@ Antes de propor novas capacidades, os seguintes fatos foram verificados diretame
 
 ---
 
-## 1. Visão e Dupla Lente
+## 1. Visão, Escopo de Apresentação e Dupla Lente
 
-**Context Cockpit — Reino da Inteligência** é uma sociedade híbrida de **serviços determinísticos locais** (0 LLM) e **agentes de IA em nuvem (`ON`)**, governada por uma autoridade humana soberana.
+**Context Cockpit — Reino da Inteligência** organiza na interface uma sociedade híbrida de **serviços determinísticos locais** (0 LLM) e **agentes de IA em nuvem (`ON`)**, governada por uma autoridade humana soberana.
+
+### Separação entre Motor Técnico e Camada do Reino
+
+- **No backend, banco SQLite, APIs e contratos Pydantic:** permanecem exclusivamente nomes e conceitos de engenharia (`MissionEnvelope`, `AgentGateway`, `AgentRunEvent`, `ConstitutionPolicy`). Não se introduzem nomes monárquicos em tabelas ou contratos técnicos.
+- **Na interface (UI) e fichas `agents/`:** o Reino apresenta os mesmos dados reais de forma intuitiva:
+  - *Primeiro-Ministro* = representação visual do orquestrador;
+  - *Ministérios* = agrupamentos de responsabilidades na UI;
+  - *Habitantes* = representação visual de serviços ou agentes reais;
+  - *Censo* = registro técnico de serviços e agentes;
+  - *Diário do Reino* = linha do tempo de eventos reais;
+  - *Gabinete do Soberano* = fila de decisões que exigem autorização humana.
+- **Regra de ouro:** nunca construir funcionalidades só para embelezar a metáfora.
 
 ### Cinco Princípios de Concepção
 
@@ -33,8 +45,6 @@ Antes de propor novas capacidades, os seguintes fatos foram verificados diretame
 
 ### Dupla Lente na Interface (sem duplicar código ou dados)
 
-Os mesmos registros em SQLite alimentam duas apresentações na UI, alternáveis pelo usuário:
-
 | Conceito | Modo Reino (uso diário) | Modo Engenharia (apresentação técnica) |
 |---|---|---|
 | Painel principal | Observatório Real | Execution Observatory |
@@ -44,8 +54,6 @@ Os mesmos registros em SQLite alimentam duas apresentações na UI, alternáveis
 | Fila de decisões humanas | Gabinete do Soberano | Approval Gate |
 | Modelos, recursos e custos | Infraestrutura do Reino | Runtime & Provider Infrastructure |
 | Seleção de perfil / provedor `ON` | Central de Despacho | Execution Router |
-
-**Regra de higiene arquitetural:** no código Python, nas tabelas SQLite, nos endpoints da API e nos contratos Pydantic, mantêm-se nomes técnicos limpos (`MissionEnvelope`, `AgentGateway`, `AgentRunEvent`, `ConstitutionPolicy`). A metáfora institucional vive na camada de apresentação e nas fichas em `agents/`.
 
 ---
 
@@ -60,9 +68,7 @@ Nem todo habitante é um LLM. Na v1 do Reino, descartamos LLMs locais e operamos
 
 ### Separação entre Identidade e Execução
 
-Um mesmo papel institucional pode ser atendido por um serviço determinístico ou por um agente `ON` (com diferentes provedores/modelos `ON` autorizados), mantendo uma única identidade no Censo:
-
-- **Habitante:** identidade institucional permanente (nome, cargo, ministério, equipe).
+- **Habitante:** identidade institucional na UI (nome, cargo, ministério, equipe).
 - **Implementação:** serviço determinístico ou adaptador de agente `ON` associado à identidade.
 - **Perfil de execução:** configuração operacional (`deterministic`, `cloud_allowlisted`), provedor/modelo (quando `ON`) e limites de recursos.
 - **Execução:** ocorrência concreta e auditável de trabalho, registrando qual implementação e modelo atuaram.
@@ -80,29 +86,29 @@ Um mesmo papel institucional pode ser atendido por um serviço determinístico o
 
 ---
 
-## 3. Governo e Instituições (6 Ativas + 2 Postos Planejados)
+## 3. Governo e Organograma
+
+A **Casa Real** representa a autoridade soberana, a Constituição e os mecanismos de confirmação humana. As pastas técnicas ficam subordinadas à coordenação do **Primeiro-Ministro**, evitando confundir autoridade política com execução técnica:
 
 ```
-SOBERANO (Você — autoridade humana suprema; sem figura fictícia separada na Coroa)
-  └── PRIMEIRO-MINISTRO (Coordenação geral e despacho; sem autoridade soberana)
-        ├── ATIVAS (operando via serviços determinísticos; nenhuma possui agentes ON residentes ainda)
-        │     ├── 01. Casa Real (Constituição e Selo Real — sessão e confirmação humana)
-        │     ├── 02. Governo e Coordenação (planejamento, envelope de missão e gateway)
-        │     ├── 04. Conhecimento e Contexto (memória de engenharia e compilação)
-        │     ├── 05. Segurança e Defesa (fronteiras, isolamento e recursos de skills)
-        │     ├── 06. Justiça e Fiscalização (propostas, decisões, sinais e evolução)
-        │     └── 07. Operações e Desenvolvimento (execução e integração — separados)
+SOBERANO (Você — autoridade humana suprema)
+  ├── CASA REAL (Autoridade soberana, Constituição e Selo Real — sessão e confirmação humana)
+  └── PRIMEIRO-MINISTRO (Representação visual do orquestrador; coordenação técnica sem autoridade soberana)
+        ├── PASTAS TÉCNICAS ATIVAS (operando via serviços determinísticos; sem agentes ON residentes ainda)
+        │     ├── Governo e Coordenação (planejamento, envelope de missão e gateway)
+        │     ├── Conhecimento e Contexto (memória de engenharia e compilação)
+        │     ├── Segurança e Defesa (fronteiras, isolamento e proteção de recursos/skills)
+        │     ├── Justiça e Fiscalização (verificação de propostas, sinais e evolução)
+        │     └── Operações e Desenvolvimento (execução e integração — separados)
         └── POSTOS PLANEJADOS ("vagos" no organograma até existir implementação)
-              ├── 03. Inteligência (função definida antes de criar especialistas: exploração, pesquisa arquitetural e diagnóstico em modo consultivo)
-              └── 08. Infraestrutura e Recursos (vago; hoje só há banco, falta medidor de provedores/tokens/cota)
+              ├── Inteligência (função definida antes de criar especialistas: exploração, pesquisa arquitetural e diagnóstico em modo consultivo)
+              └── Infraestrutura e Recursos (vago; hoje só há banco, falta medidor de provedores/tokens/cota)
 ```
 
 ### Separação entre Hierarquia Institucional e Hierarquia Operacional
 
-1. **Hierarquia Institucional:** define lotação administrativa permanente (ministério → departamento → equipe → superior institucional).
+1. **Hierarquia Institucional:** define lotação na UI (ministério → equipe → superior institucional).
 2. **Hierarquia Operacional:** define quem delegou uma tarefa a quem durante uma missão específica (`parent_event_id` / árvore de delegação).
-
-Um especialista pode receber uma delegação operacional sem alterar sua lotação institucional.
 
 ---
 
@@ -168,52 +174,55 @@ A classificação deve ser aplicada **antes da coleta, da compilação de contex
 
 ---
 
-## 6. Censo Inicial do Reino (13 Habitantes Determinísticos na `main` `7287373`)
+## 6. Censo Inicial do Reino (11 Habitantes Determinísticos na `main` `7287373`)
 
 Natureza de todos abaixo: **Determinístico (local, 0 tokens)**.
 
 | # | Habitante | Módulo real (`src/cockpit/`) | Instituição |
 |---|---|---|---|
-| 1 | **Chanceler da Sessão** | `api/session_auth.py` | 01. Casa Real |
-| 2 | **Planejador do Gabinete** | `services/planner.py` + `services/mission_envelope.py` | 02. Governo e Coordenação |
-| 3 | **Porteiro dos Agentes** | `services/agent_gateway.py` | 02. Governo e Coordenação |
-| 4 | **Arquivista de Memória** | `services/engineering_memory.py` | 04. Conhecimento e Contexto |
-| 5 | **Compilador Real** | `services/compiler.py` | 04. Conhecimento e Contexto |
-| 6 | **Guardião das Fronteiras** | `services/repo_root_guard.py` | 05. Segurança e Defesa |
-| 7 | **Construtor de Isolamento** | `services/workspace_isolation.py` | 05. Segurança e Defesa |
-| 8 | **Curador de Recursos** | `services/skill_resource_governance.py` | 05. Segurança e Defesa |
-| 9 | **Escrivão de Decisões** | `services/governance.py` | 06. Justiça e Fiscalização |
-| 10 | **Verificador de Propostas** | `services/agent_proposal.py` | 06. Justiça e Fiscalização |
-| 11 | **Auditor de Sinais** | `services/operational_signals.py` + `services/evolution_snapshots.py` | 06. Justiça e Fiscalização |
-| 12 | **Executor** | `services/mission_executor.py` | 07. Operações e Desenvolvimento |
-| 13 | **Integrador** | `services/workspace_integration.py` | 07. Operações e Desenvolvimento |
+| 1 | **Chanceler da Sessão** | `api/session_auth.py` | Casa Real |
+| 2 | **Planejador do Gabinete** | `services/planner.py` + `services/mission_envelope.py` | Governo e Coordenação |
+| 3 | **Porteiro dos Agentes** | `services/agent_gateway.py` | Governo e Coordenação |
+| 4 | **Arquivista de Memória** | `services/engineering_memory.py` | Conhecimento e Contexto |
+| 5 | **Compilador Real** | `services/compiler.py` | Conhecimento e Contexto |
+| 6 | **Guardião das Fronteiras** | `services/repo_root_guard.py` | Segurança e Defesa |
+| 7 | **Construtor de Isolamento** | `services/workspace_isolation.py` | Segurança e Defesa |
+| 8 | **Verificador de Propostas** | `services/agent_proposal.py` | Justiça e Fiscalização |
+| 9 | **Auditor de Sinais** | `services/operational_signals.py` + `services/evolution_snapshots.py` | Justiça e Fiscalização |
+| 10 | **Executor** | `services/mission_executor.py` | Operações e Desenvolvimento |
+| 11 | **Integrador** | `services/workspace_integration.py` | Operações e Desenvolvimento |
 
-*(Executor e Integrador permanecem separados em obediência ao Art. III e às rotas distintas da API. Antes de instrumentar eventos na Fase 3, confirmar se cada um dos 13 módulos merece identidade individual ou se algum conjunto atua melhor como um único habitante funcional, evitando divisão artificial.)*
+- **Incorporado:** `services/skill_resource_governance.py` atua como capacidade interna de **Segurança e Defesa**, sem identidade independente no Censo.
+- **Componente compartilhado:** `services/governance.py` permanece como biblioteca compartilhada de regras (aprovação, desambiguação, diff, hashes e segredos), sem ocupar posição artificial no Censo.
+- **Separação preservada:** `Arquivista de Memória` e `Compilador Real` permanecem distintos (guardar memória ≠ compilar contexto para uma missão), assim como `Executor` e `Integrador` (Art. III).
 
 ### Postos Planejados (sem implementação ativa ainda)
-- **03. Inteligência:** função institucional definida antes da criação de qualquer especialista: exploração de código, pesquisa arquitetural, diagnóstico de riscos e recomendações técnicas em modo consultivo (`read-only` / `proposal_only`). Permanece vago até existir a primeira ficha `agents/` e adaptador `ON` correspondente.
-- **08. Infraestrutura e Recursos:** vago até existir o medidor de cota diária por harness, provedores `ON` e consumo registrado (hoje existem apenas `repositories/database.py` e `repositories/store.py`).
+- **Inteligência:** função institucional definida antes da criação de qualquer especialista: exploração de código, pesquisa arquitetural, diagnóstico de riscos e recomendações técnicas em modo consultivo (`read-only` / `proposal_only`). Permanece vago até existir a primeira ficha `agents/` e adaptador `ON` correspondente.
+- **Infraestrutura e Recursos:** vago até existir o medidor de cota diária por harness, provedores `ON` e consumo registrado (hoje existem apenas `repositories/database.py` e `repositories/store.py`).
 
 ---
 
-## 7. Observabilidade Real e Registro à Prova de Adulteração
+## 7. Observabilidade Real, Trajetória-Alvo e Registro de Eventos
 
-Hoje **nenhum** habitante emite `AgentRunEvent` (essa tabela/contrato ainda não existe no código). Proposta de contrato e garantias:
+Hoje **nenhum** habitante emite `AgentRunEvent` (essa tabela/contrato ainda não existe no código).
 
-### Eventos previstos por habitante
-- **Chanceler da Sessão:** `session.opened`, `session.revoked`, `seal.requested`, `seal.granted`, `seal.expired`
-- **Planejador do Gabinete:** `plan.created`, `envelope.sealed`, `envelope.validated`
-- **Porteiro dos Agentes:** `agent.invoked`, `agent.refused`, `egress.checked`
-- **Arquivista de Memória:** `memory.recorded`, `memory.reviewed`, `memory.retired`
-- **Compilador Real:** `context.compiled` (com hash)
-- **Guardião das Fronteiras:** `boundary.checked`, `boundary.rejected`
-- **Construtor de Isolamento:** `workspace.materialized`, `scope.validated`
-- **Curador de Recursos:** `resource.authorized`, `resource.revoked`
-- **Escrivão de Decisões:** `decision.approved`, `decision.disambiguated`, `secret.scanned`
-- **Verificador de Propostas:** `proposal.verified`, `proposal.rejected` (motivo: hash, segredo, escopo)
-- **Auditor de Sinais:** `signal.raised`, `snapshot.recorded`
-- **Executor:** `execution.started`, `execution.finished`, `execution.failed`
-- **Integrador:** `integration.requested`, `integration.done`, `integration.rejected`
+### Trajetória completa de 1 missão — **Fluxo-Alvo Futuro**
+
+> **Aviso de escopo:** o traçado abaixo é um **cenário de referência (fluxo-alvo)** para a arquitetura futura. **Não** representa uma missão que o sistema execute integralmente hoje, pois a Etapa 6.3, a instrumentação de `AgentRunEvent` e o Selo Real endurecido ainda serão implementados.
+
+1. `session.opened` → `mission.received` (Chanceler da Sessão → Orquestrador / Primeiro-Ministro)
+2. `boundary.checked` → `envelope.sealed` (Guardião das Fronteiras → Planejador do Gabinete)
+3. `context.compiled` → `egress.checked` (Compilador Real → barreira pré-egresso da Etapa 6.3)
+4. `agent.invoked` → `proposal.created` (Porteiro dos Agentes → Especialista `ON` em `proposal_only`)
+5. `proposal.verified` *(ou `proposal.rejected`)* (Verificador de Propostas)
+6. `seal.requested` → `seal.granted` *(ou `seal.expired`)* (Casa Real / Gabinete do Soberano)
+7. `workspace.materialized` → `execution.started` → `execution.finished` → `integration.done` (Construtor de Isolamento → Executor → Integrador)
+8. `snapshot.recorded` → `mission.completed` (Auditor de Sinais → fechamento formal)
+
+### Eventos de arco e regra de conclusão
+
+- **Eventos de arco da missão:** `mission.received`, `proposal.created`, `mission.completed`, `mission.failed`, além de eventos específicos para desfechos distintos (`mission.rejected`, `mission.cancelled`, `mission.intervention_required`) — sem mascarar rejeição ou cancelamento como `mission.failed`.
+- **Regra de `mission.completed`:** `mission.completed` **não** significa que o agente terminou de responder; só ocorre quando o resultado real da missão foi atingido conforme os critérios (ex.: patch integrado e verificações concluídas). Proposta não aprovada ou integração rejeitada encerra como missão **não integrada**, não como `mission.completed`.
 
 ### Garantias de integridade e métricas
 - **Atomicidade transacional:** cada evento é gravado **na mesma transação SQLite** da mudança de estado que descreve. Se a mudança falha, o evento não existe; se o evento falha, a mudança não acontece.
@@ -229,19 +238,19 @@ Hoje **nenhum** habitante emite `AgentRunEvent` (essa tabela/contrato ainda não
 
 ---
 
-## 8. Critérios de Rigor e Percurso de Execução
+## 8. Critérios de Rigor e Sequência de Trabalho
 
 ### Regras de rigor
 - Não usar `4×`/`15×` de tokens, `36,94%` de falhas ou `30%` de janela como constantes universais.
 - Não citar referências bibliográficas sem conferência direta de URL/DOI.
 - Não apresentar como ativo o que é posto planejado, nem confundir decodificação estruturada com correção semântica.
 
-### Ordem de Execução Recomendada
+### Sequência de Trabalho (seguindo as etapas técnicas do Cockpit)
 
 | Fase | Foco | Critério de conclusão |
 |---|---|---|
-| **Fase 0–1 (atual)** | Base `7287373` verificada + revisão e aprovação deste documento (`PROJETO_INSTITUCIONAL_REINO.md`) | Visão, Constituição, Censo Real (13 determinísticos + 2 postos vagos) e lacunas alinhados |
-| **Fase 2 — Segurança `ON` (Etapa 6.3)** | Câmaras de Sigilo (*fail-closed*: não classificado = Restrita), exclusão física de `forbidden_paths` e inspeção pré-egresso | Arquivo sem classificação nunca aparece em payload enviado a agente `ON` |
-| **Fase 3 — Eventos e Selo Real** | `AgentRunEvent` atômico com cadeia de hashes, instrumentação dos 13 habitantes determinísticos e Selo Real (TTL, uso único, digitação do prefixo do hash) | Todos os testes de aceite de atomicidade, cadeia de hashes e Selo Real passando no `pytest` |
-| **Fase 4 — Experiência do Reino (UI)** | Observatório Real, Censo, Organograma, Diário, Gabinete, Infraestrutura (com cota diária por harness) e Dupla Lente lendo apenas registros reais | Cada tela respondendo a uma pergunta clara sobre dados reais, sem duplicidade |
+| **Fase 0–1 (atual)** | Base `7287373` verificada + consolidação deste documento (`PROJETO_INSTITUCIONAL_REINO.md`, PR #22) | Visão UI-only, Constituição, Censo de 11 habitantes e fluxo-alvo alinhados |
+| **Fase 2 — Segurança `ON` (Etapa 6.3)** | Câmaras de Sigilo (*fail-closed*: não classificado = Restrita, aplicadas antes da coleta, compilação e envio), exclusão física de `forbidden_paths` e inspeção pré-egresso | Arquivo sem classificação nunca aparece em payload enviado a agente `ON` |
+| **Fase 3 — Eventos e Selo Real** | `AgentRunEvent` atômico com cadeia de hashes (e política contra truncamento/reescrita/backup antigo), instrumentação dos 11 habitantes e Selo Real (TTL, uso único, prefixo do hash) | Todos os testes de aceite de atomicidade, cadeia de hashes e Selo Real passando no `pytest` |
+| **Fase 4 — Experiência do Reino (UI)** | Organizar o frontend em Observatório Real, Censo, Organograma, Diário, Gabinete, Infraestrutura (cota diária por harness) e Dupla Lente lendo apenas registros reais | Cada tela respondendo a uma pergunta clara sobre dados reais, sem antecipar agentes fictícios |
 | **Fase 5 — Primeiros Agentes `ON` + Piloto Pareado** | Primeiras fichas `agents/` em modo `ON` + **piloto pareado (6 pares)** comparando agente único vs. delegação (tokens, retrabalho, sucesso), com metas/limiares pré-registrados e resultado possível `"inconclusivo"` | Piloto exploratório para estimar resultados e orientar experimentos maiores (não tratado como evidência estatística definitiva) |
