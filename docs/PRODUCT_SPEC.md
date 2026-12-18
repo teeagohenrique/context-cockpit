@@ -2,9 +2,9 @@
 
 ## Documentação Mestre de Produto e Engenharia — v1.1
 
-- **Baseline:** Produto e engenharia para orientar decisões e a implementação do MVP
+- **Baseline:** **Especificação Histórica do MVP / v1** (preservada para rastreabilidade das fases L1–L4)
 - **Data de referência:** 11 de dezembro de 2026
-- **Status:** Baseline v1.1 aprovada para iniciar a engenharia (atualizada a partir da v1.0 com revisão do ADR-002, unificação de `decisions` vs `context_items` e regra determinística de rotas)
+- **Status:** **Documento Histórico do MVP / v1** — delimitado ao escopo inicial L1–L4; a visão vigente e o roadmap atualizados (incluindo Etapas 6.2–6.4 implementadas e horizonte 6.5–7.0) constam em [`docs/VISION.md`](VISION.md) e [`docs/ROADMAP.md`](ROADMAP.md).
 - **Natureza:** Aplicação local-first, visual, independente de harness e com aprovação humana
 - **Documento-fonte:** Esta versão Markdown deve ser mantida no repositório em `docs/PRODUCT_SPEC.md` e atualizada junto com decisões arquiteturais relevantes.
 - **Estrela Guia:** *Antes de gastar tokens, decidir o que a IA precisa saber e mostrar ao humano, em um mapa vivo, o caminho que ele pode escolher.*
@@ -53,7 +53,7 @@ Se não atender aos critérios, registrar no backlog ou rejeitar. Não ampliar o
 ### 1.1. Definição do produto
 O **Cockpit de Contexto** é uma camada local de governança do conhecimento de um projeto de software. Ele organiza informações estruturadas e narrativas, relaciona-as a uma etapa de desenvolvimento, verifica sua elegibilidade e proveniência, compara alternativas de seleção sob um orçamento comum, solicita aprovação humana e exporta um pacote de contexto para um harness de IA.
 
-Depois da execução, permite registrar resultado, consumo informado, lacunas e retrabalho. Assim, conecta preparação, decisão, entrega e avaliação sem se tornar um agente de programação ou um orquestrador de modelos.
+Depois da execução, permite registrar resultado, consumo informado, lacunas e retrabalho. Assim, no escopo histórico do MVP v1, conecta preparação, decisão, entrega e avaliação sem se tornar um agente de programação ou um orquestrador de modelos *(escopo expandido posteriormente na `VISION.md` v2.0 com coordenação governada)*.
 
 ### 1.2. Problema
 No desenvolvimento assistido por IA, contexto relevante costuma ficar disperso entre arquivos, documentos, instruções, decisões, skills, conversas e registros do harness. Isso favorece repetição, inclusão de conteúdo periférico, perda de decisões, uso de skills inadequadas e dificuldade de compreender por que determinada informação foi fornecida ao agente.
@@ -139,7 +139,7 @@ Após o MVP, continuar investindo somente se testes com tarefas reais mostrarem 
 - Um substituto de Codex, Claude Code, Cursor ou outros harnesses.
 - Um roteador de modelos ou gateway de inferência.
 - Um scanner completo de arquitetura de código (a inspeção read-only de manifestos e evidências locais é delimitada por `ADR-013` e `ADR-014`, sem competir com analisadores estáticos especializados).
-- Um orquestrador multiagente.
+- Um orquestrador multiagente *(delimitação histórica do MVP v1; a coordenação governada de agentes especializados na evolução pós-6.4 segue `VISION.md` v2.0 e `ROADMAP.md`)*.
 - Um banco de grafos distribuído.
 - Um instalador automático e irrestrito de skills.
 - Um sistema capaz de conhecer o contexto total do harness sem telemetria específica.

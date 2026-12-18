@@ -1,8 +1,8 @@
 # Princípios e Hipóteses do Produto — Cockpit de Contexto
 
-**Status:** Documento estratégico de referência  
-**Natureza:** Princípios, hipóteses e critérios de evolução do produto  
-**Escopo:** Orientação estratégica; não constitui autorização de implementação nem decisão técnica.
+**Status:** Documento estratégico vigente (reconciliado com `VISION.md` v2.0 e `main` pós-6.4, `user_version = 20`)
+**Natureza:** Princípios, hipóteses, invariantes de governança e critérios de evolução do produto
+**Escopo:** Orientação estratégica; integra os 5 papéis, 5 invariantes, *autocorreção antes da escalada*, *autoaperfeiçoamento ≠ autogovernança* e modos **Modo Normal ↔ Modo Fantasia (*Reino da Inteligência*)** apenas na UI. Não constitui autorização automática de implementação de itens experimentais.
 
 ---
 
@@ -33,7 +33,7 @@ O Cockpit não é, em sua essência:
 
 - um agente de programação;
 - um roteador de modelos;
-- um orquestrador obrigatório de agentes;
+- um orquestrador genérico sem governança (coordenação governada de agentes especializados dentro de limites autorizados integra a evolução do produto, sem transferir autoridade humana);
 - um simples gerador de prompts;
 - um substituto para documentação ou ferramentas de desenvolvimento.
 

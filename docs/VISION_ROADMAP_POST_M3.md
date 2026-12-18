@@ -2,7 +2,7 @@
 
 - **Repositório:** `teeagohenrique/context-cockpit`
 - **Data:** 12 de dezembro de 2026
-- **Status:** Proposta Conceitual / RFC em Espera (**não aprovada para implementação**)
+- **Status:** **Documento Histórico — Parcialmente Absorvido / Substituído** por [`docs/VISION.md`](VISION.md) (v2.0) e pelas entregas `6.2`–`6.4` na `main` (`user_version = 20`). Preservado apenas para rastreabilidade conceitual pós-Marco 3.
 - **Pré-requisito obrigatório:** Conclusão da validação do Marco 3 em `docs/evaluacao-marco-3.md` (10–15 tarefas reais + 7 Perguntas de Análise Pós-Coleta + Regra de Decisão Pré-Registrada).
 - **Restrição ativa:** Durante o Marco 3, `COMPILER_VERSION = "0.2.0"`, `docs/PRODUCT_SPEC.md` (baseline v1.1), o núcleo em `src/cockpit/` e o banco `data/cockpit.db` permanecem congelados quanto a novas funcionalidades.
 

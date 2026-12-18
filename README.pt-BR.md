@@ -14,11 +14,9 @@
 
 > **Estrela Guia:** Antes de gastar tokens, decidir o que a IA precisa saber, impor fronteiras explícitas e manter cada decisão, proposta e resultado rastreável.
 
-O **Context Cockpit** não é mais um agente de código nem um wrapper genérico de RAG. Ele é uma **camada local-first de inteligência de engenharia e governança** que organiza memória técnica versionada, decisões arquiteturais (ADRs), compilação determinística de contexto, limites de missão, autoverificação *fail-closed* de propostas e isolamento de execução no sistema operacional.
+O **Context Cockpit** é um **ambiente local-first de inteligência de engenharia e governança** orientado a projetos. Ele conecta **Intenção → Conhecimento e Epistemologia → Decisão → Autorização → Execução → Evidência e Resultado**, organizando memória técnica versionada, decisões arquiteturais (ADRs), compilação determinística de contexto, limites de missão, governança pré-egresso *fail-closed* (Etapa 6.3), observabilidade e métricas (Etapa 6.4) e execução isolada. Cada etapa possui significado próprio e nenhuma implica automaticamente a seguinte: intenção não concede autoridade; conhecimento não aprova decisões; decisão não concede autorização; autorização não comprova execução; execução não comprova resultado.
 
-> **Princípio Central:** *Autonomia por padrão. Governança contínua. Autocorreção antes da escalada. Intervenção humana por exceção.*
-
-![Context Cockpit — Memória de Engenharia e Decisões](docs/assets/01-memory-and-decisions.png)
+> **Princípio Central:** *Autonomia por padrão. Governança contínua. Autocorreção antes da escalada. Intervenção humana por exceção. Autoaperfeiçoamento nunca equivale a autogovernança.*
 
 ---
 
@@ -80,19 +78,30 @@ flowchart TB
 
 | Papel | Responsabilidade |
 |---|---|
-| **Control Plane (Cockpit)** | Estabelece objetivos, contexto determinístico, memória versionada, validade de decisões, políticas, escopo e rastreabilidade. |
+| **Control Plane (Cockpit)** | Estabelece objetivos, contexto determinístico, memória versionada, epistemologia, validade de decisões, políticas, governança de egresso, escopo e rastreabilidade. |
 | **Agent Gateway** | Fornece contratos neutros (`ExternalAgentAdapter`) para integrar agentes externos sem transferir autoridade para ampliar permissões ou aprovar a própria entrega. |
 | **Harness / Agente** | Conduz o ciclo operacional de desenvolvimento, escolhe estratégias/ferramentas, verifica resultados e corrige falhas técnicas dentro dos limites delegados. |
 | **Execution Runtime** | Aplica controles técnicos de acesso a arquivos, processos, recursos e rede conforme o perfil autorizado. |
 | **Operador Humano** | Define intenção, critérios de aceitação e fronteiras de risco; é acionado apenas diante de decisões genuinamente humanas, exceções à política ou operações fora da autoridade delegada. |
 
-### Invariantes Obrigatórios
+### Cinco Invariantes Arquiteturais
 
-1. **Autonomia operacional não equivale a aprovação implícita.**
-2. `intervention_required = False` não implica `execution_authorized = True`.
-3. `proposal_valid = True` não implica `patch_integrated = True`.
-4. Relevância, descoberta ou recomendação não concedem autoridade.
-5. Problemas técnicos corrigíveis dentro da política devem ser tratados autonomamente antes de uma escalada.
+1. `intervention_required = False` não implica `execution_authorized = True`.
+2. `proposal_valid = True` não implica `patch_integrated = True`.
+3. Descoberta ou relevância de informação não concede autoridade.
+4. Autonomia operacional não significa permissão irrestrita.
+5. Proposta válida não significa execução aprovada.
+
+### Princípios Complementares de Governança
+
+- **Autocorreção antes da escalada**, exclusivamente dentro das permissões previamente autorizadas.
+- **Autoaperfeiçoamento não significa autogovernança.**
+- O Cockpit pode identificar falhas e propor melhorias, mas não redefinir autonomamente políticas, permissões ou autoridade.
+
+### Conhecimento, Epistemologia e Modos de Apresentação na UI
+
+- **Epistemologia e Memória Governada:** Distingue fatos observados, inferências, hipóteses, normas estabelecidas, decisões aprovadas e evidências. Conceitualmente, a **Memória Governada** é o núcleo versionado do conhecimento e o **Mapa Vivo** é uma projeção do estado do projeto (não uma fonte primária de verdade).
+- **Modos Normal e Fantasia (Planejados para a Etapa 7.0):** A interface oferecerá **Modo Normal** (nomenclatura técnica) e **Modo Fantasia — Reino da Inteligência** (camada narrativa) sobre **100% o mesmo backend neutro, APIs e banco SQLite**.
 
 ---
 
@@ -100,7 +109,7 @@ flowchart TB
 
 | Área | Escolha no Context Cockpit | Motivação e Trade-off Assumido |
 |---|---|---|
-| **Persistência** | SQLite local + `BEGIN IMMEDIATE` + `PRAGMA user_version` | Operação local-first sem infraestrutura externa; garante transições atômicas (`409 Conflict` em corrida ou divergência de hash) sem manter transação aberta durante chamadas lentas a agentes externos. |
+| **Persistência** | SQLite local (`PRAGMA user_version = 20`) + `BEGIN IMMEDIATE` | Infraestrutura central de continuidade, memória, auditoria e governança a custo operacional zero (`LOCAL_ONLY`); garante transições atômicas (`409 Conflict` em corrida ou divergência de hash) sem manter transação aberta durante chamadas lentas a agentes externos. |
 | **Autenticação Local** | `bootstrap_code` único em memória → cookie `HttpOnly; SameSite=Strict` | Bloqueia processos locais não autenticados em `127.0.0.1` sem gravar segredos em disco; registra `human_confirmation_evidence = None` enquanto não houver canal independente de confirmação humana. |
 | **Integração de Agentes** | Contrato neutro `ExternalAgentAdapter` em `proposal_only` + `resolution_kind` tipado | Separa verificação de proposta de autoridade de execução e substitui aprovações manuais repetitivas por escalada por exceção (`CONTINUE_AUTONOMOUSLY`, `RETRY_AUTONOMOUSLY`, `BLOCK_EFFECT`, `REQUEST_HUMAN_DECISION`, `STOP_MISSION`). |
 | **Contenção de Filesystem e Processos** | `repo_root_guard` canônico (`FILE_ATTRIBUTE_REPARSE_POINT` / `is_junction` no Windows) + `dir_fd` / `O_NOFOLLOW` (POSIX) + Win32 Job Objects | Bloqueia directory junctions NTFS, symlinks, path traversal e processos filhos órfãos na camada do SO, sem confiar em instruções textuais no prompt. |
@@ -116,42 +125,34 @@ flowchart TB
 |---|---|---|
 | **Processo local se autoautorizando via API em loopback** | Bind restrito a `127.0.0.1`; `bootstrap_code` único e atômico (`threading.Lock` + `hmac.compare_digest` + TTL); sessão em memória via cookie `HttpOnly; SameSite=Strict` + proteção CSRF + `POST /api/session/logout`; auditoria server-side (`human_confirmation_evidence = None`). | Processos sob a mesma conta de usuário do SO compartilham a fronteira de confiança do usuário; isolamento pleno exige executar agentes externos sob AppContainer ou conta padrão separada. |
 | **Escape via path traversal, symlink ou junction NTFS** | `repo_root_guard` impõe contenção estrita sob `project.source_root` (`os.path.realpath`, prefixo canônico, `Path.is_symlink()`, além de `Path.is_junction()` e `FILE_ATTRIBUTE_REPARSE_POINT` no Windows). Separadamente, a leitura POSIX de recursos em `skill_resources.py` usa `dir_fd` + `O_NOFOLLOW` + `O_DIRECTORY` + `fstat`/`S_ISREG` (e `workspace_isolation.py` usa `O_NOFOLLOW` + `S_ISREG`). | `repo_root_guard` valida caminhos `repo_root` contra `project.source_root`; as guardas POSIX com `dir_fd`/`O_NOFOLLOW` aplicam-se às operações de leitura de arquivos em `skill_resources.py` e `workspace_isolation.py`. |
-| **Saída malformada ou processos órfãos do agente** | `AgentProposalService` aplica verificação *fail-closed* (hashes determinísticos de requisição/contexto/saída, `detect_secrets`, escopo de caminhos); `OpenCodeAdapter` aplica parser NDJSON *fail-closed* e teardown determinístico via Win32 Job Objects. | `OpenCodeAdapter` opera estritamente em modo `proposal_only` (`patch_integrated = False`). |
-| **Vazamento de dados sensíveis para modelos em nuvem** | Planejado na Etapa 6.3 (política pré-egresso, classificação independente de dados, exclusão física de `forbidden_paths` na materialização do workspace e controles efetivos de rede no Runtime). | Ainda não implementado como garantia concluída para nuvem. O núcleo do Cockpit roda localmente sem exigir nenhuma API key de LLM. |
-
----
-
-## Visão da Interface
-
-Todas as capturas abaixo foram produzidas na aplicação local em execução usando dados sintéticos de demonstração.
-
-| Mission Envelope e Governança de Escopo (L3) | Sinais Operacionais e Evolução (L4) |
-|---|---|
-| ![Mission Envelope](docs/assets/02-mission-envelope.png) | ![Sinais Operacionais e Evolução](docs/assets/03-signals-evolution.png) |
+| **Saída malformada ou processos órfãos do agente** | `AgentProposalService` aplica verificação *fail-closed* (hashes determinísticos de requisição/contexto/saída, `detect_secrets`, escopo de caminhos); `OpenCodeAdapter` aplica parser NDJSON *fail-closed* e teardown via Win32 Job Objects. O Execution Runtime no Windows usa AppContainer, ACLs Win32 e Job Objects (`503` fora do Windows). | `OpenCodeAdapter` opera em `proposal_only` (`patch_integrated = False`) e possui riscos residuais documentados na Etapa 6.3: executa sem AppContainer, token restrito ou bloqueio de rede em nível de SO (apoiado em `opencode.json` `deny_all`, `_oc_work` vazio, `_build_minimal_env` e Win32 Job Object). |
+| **Vazamento de dados sensíveis para modelos em nuvem** | **Implementado na Etapa 6.3 (`main`):** política pré-egresso *fail-closed* (`LOCAL_ONLY` vs. `CLOUD_ALLOWLISTED`), tabelas append-only `egress_authorizations`/`egress_decisions`, exclusão física de `forbidden_paths` antes da exposição do workspace e selo de uso único (`package_hash` + `human_confirmation_evidence`). | O núcleo roda 100% local em `LOCAL_ONLY` com custo zero e sem exigir API key de LLM. Provedores externos adicionais seguem condicionados à validação prática atrás das barreiras da Etapa 6.3. |
 
 ---
 
 ## Maturidade Atual e Roadmap
 
-> Nenhum marco é declarado concluído apenas pela existência de código — a conclusão exige testes automatizados, fronteiras de segurança verificadas e evidências registradas.
+> Nenhum marco é declarado concluído apenas pela existência de código — a conclusão exige testes automatizados, fronteiras de segurança verificadas e evidências registradas. Capturas de tela da interface foram omitidas intencionalmente até a estabilização do novo layout da Etapa 7.0.
 
 | Marco / Capacidade | Escopo | Estado Atual |
 |---|---|---|
-| **L1–L4 + N3 (ADR-018)** | Memória de Engenharia versionada, ADRs, compilador determinístico de contexto, Planejamento Controlado, `MissionEnvelope`, Sinais Operacionais, Snapshots de Evolução e UI React | Integrado na `main` |
-| **5B — Runtime e OpenCode Adapter** | `MissionExecutorService`, `WorkspaceIsolation`, `WorkspaceIntegration`, isolamento Windows (AppContainer, ACL, Job Objects), `OpenCodeAdapter` (`proposal_only`) | Integrado (Runtime nativo Windows; ambientes não-Windows retornam `503` intencionalmente na rota de execução) |
-| **5C — Validação Comparativa Local** | Protocolo experimental A/B cego v1.0 e baselines (`init-t1`–`init-t4`) | Pausado / Inconclusivo (limitações do ambiente local; sem resultado comparativo conclusivo) |
-| **6.2 — Gateway, Fronteira HTTP e Contenção de Caminhos** | Contrato neutro `agent_gateway.py`, sessão `HttpOnly` com bootstrap único, CSRF, autorização atômica em SQLite, `AgentProposalService` (`resolution_kind`), `repo_root_guard` canônico com detecção de junctions/reparse points no Windows (PR #20) | Integrado na `main` (`405` itens de teste backend, `67` testes frontend, piso de cobertura `>= 80%` no CI, CI e CodeQL aprovados, OpenSSF Scorecard `7.1/10`) |
-| **6.3 — Governança de Egresso para Nuvem** | Política pré-delegada de egresso, classificação de dados, inspeção pré-egresso, exclusão física de `forbidden_paths` antes da exposição do workspace e controles efetivos de rede no Runtime | Próxima etapa |
-| **Validação Prática** | Avaliação em tarefas reais comparando o fluxo governado contra o fluxo nativo simples (`AGENTS.md` + `git worktree`) | Planejada após a Etapa 6.3 |
-| **6.4+ — Evolução Condicional** | Segundo harness externo, grafo leve de conhecimento e impacto no SQLite (somente leitura para agentes), busca semântica/RAG apenas se justificada por lacunas mensuráveis | Planejado (condicionado a evidências) |
+| **L1–L4 + N3 (ADR-018)** | Memória de Engenharia versionada, ADRs, compilador determinístico de contexto, Planejamento Controlado, `MissionEnvelope`, Sinais Operacionais, Snapshots de Evolução e UI React | **Implementado na `main`** |
+| **5B — Runtime e OpenCode Adapter** | `MissionExecutorService`, `WorkspaceIsolation`, `WorkspaceIntegration`, Runtime Windows (AppContainer, ACL, Job Objects), `OpenCodeAdapter` (`proposal_only`) | **Implementado na `main`** (Runtime nativo Windows; não-Windows retorna `503` na rota de execução) |
+| **5C — Validação Comparativa Local** | Protocolo experimental A/B cego v1.0 e baselines (`init-t1`–`init-t4`) | **Pausado / Inconclusivo** (limitações do ambiente local) |
+| **6.2 — Gateway, Fronteira HTTP e Contenção de Caminhos** | Contrato neutro `agent_gateway.py`, sessão `HttpOnly` com bootstrap único, CSRF, autorização atômica em SQLite, `AgentProposalService`, `repo_root_guard` canônico (PR #20) | **Implementado na `main`** |
+| **6.3 — Governança de Egresso para Nuvem** | Política *fail-closed* `LOCAL_ONLY` / `CLOUD_ALLOWLISTED`, classificação de dados, exclusão física de `forbidden_paths`, selo de uso único e auditoria append-only (`user_version = 19`) | **Implementado na `main`** (com riscos residuais documentados no `OpenCodeAdapter`) |
+| **6.4 (6.4A–D) — Observabilidade, Correlação e Métricas** | `proposal_attempts`, `run_skill_usages`, correlação `/propose` ↔ `/execute`, parser NDJSON *fail-closed*, `ObservabilitySummary` puro, `/observability`, sinais e snapshots sem delta falso (`user_version = 20`) | **Implementado na `main`** (`2cdd5ff`; suíte completa `485 passed, 2 skipped, 0 failed` validada em `8c902bd` / CI do PR #33; `487` itens coletados e `14` testes direcionados confirmados pós-merge em `2cdd5ff`; `67` testes frontend) |
+| **6.5–6.6 — Experimentação e Destilação Determinística** | Experimentação condicionada a evidências, evolução governada, eficiência e destilação determinística | **Planejado** |
+| **7.0 — Observatório Real e Modos Normal / Fantasia** | Interface unificada **Modo Normal ↔ Modo Fantasia (*Reino da Inteligência*)** sobre o mesmo backend neutro | **Planejado** |
+| **Horizonte Experimental / Condicional** | Grafo mínimo de conhecimento e impacto em SQLite (somente leitura; nunca concede autoridade), especialização progressiva estilo Swarm, segundo harness externo, RAG e provedores cloud adicionais atrás da 6.3 | **Experimental / Condicional** (condicionado a evidências) |
 
 ---
 
 ## Stack Tecnológica
 
-- **Backend:** Python 3.11+ (validado em 3.12 no CI), FastAPI, Pydantic, SQLite (migrações via `PRAGMA user_version`)
+- **Backend:** Python 3.11+ (validado em 3.12 no CI), FastAPI, Pydantic, SQLite (migrações via `PRAGMA user_version = 20`)
 - **Frontend:** React, TypeScript, Vite, Vitest
-- **Qualidade e Segurança:** Pytest (`405` itens, piso de cobertura `>= 80%` no CI), Ruff, Vitest (`17` suítes / `67` testes), GitHub Actions CI, CodeQL (Python + JS/TS), OpenSSF Scorecard (`7.1/10`)
+- **Qualidade e Segurança:** Pytest (`487` itens coletados em `2cdd5ff`; suíte completa `485 passed, 2 skipped, 0 failed` validada em `8c902bd` / CI do PR #33, piso de cobertura `>= 80%` no CI), Ruff, Vitest (`17` suítes / `67` testes), GitHub Actions CI, CodeQL (Python + JS/TS), OpenSSF Scorecard (`7.1/10`)
 - **Isolamento no Runtime Windows:** AppContainer, Win32 ACLs (`win_acl`), Job Objects, `FILE_ATTRIBUTE_REPARSE_POINT`
 
 ---
@@ -215,7 +216,8 @@ As especificações técnicas e registros históricos ficam organizados em `docs
 - [Visão do Produto](docs/VISION.md)
 - [Princípios e Hipóteses do Produto](docs/PRINCIPIOS_HIPOTESES_PRODUTO.md)
 - [Roadmap do Produto](docs/ROADMAP.md)
-- [Especificação de Produto e Engenharia](docs/PRODUCT_SPEC.md)
+- [Especificação de Produto e Engenharia (Baseline Histórica do MVP)](docs/PRODUCT_SPEC.md)
+- [Projeto Institucional — Reino da Inteligência (Modos Normal / Fantasia)](docs/PROJETO_INSTITUCIONAL_REINO.md)
 - [Modelo de Domínio](docs/DOMAIN_MODEL.md)
 - [Contratos de Arquitetura](docs/architecture/CONTRACTS.md)
 - [Architecture Decision Records (ADRs)](docs/ADR/)

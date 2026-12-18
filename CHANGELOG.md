@@ -1,8 +1,40 @@
 # Changelog
 
-Todas as mudanças notáveis do **Cockpit de Contexto** (`context-cockpit`) são documentadas neste arquivo.
+Todas as mudanças notáveis do **Cockpit de Contexto** (`context-cockpit`) são documentadas neste arquivo com base no histórico real da `main`.
 
-## [v0.4.2] — Em preparação (Hardening Local e Critérios do Marco 5)
+## [Etapa 6.4 (6.4A–D)] — 2026-12-18 (Observabilidade, Correlação e Métricas)
+
+Integrado na `main` em `2cdd5ff` (PR #33, `PRAGMA user_version = 20`):
+
+- **6.4A — Correlação e Infraestrutura (`ef3a4bf`):** migration `020_observability_correlation.sql`, tabelas append-only `proposal_attempts` e `run_skill_usages`, alocação transacional de `attempt_number`, `classify_execution_correlation` e handoff `/execute` com `proposal_attempt_id`/`trace_id`.
+- **6.4B — Persistência de Tentativas (`ef3a4bf`):** contrato em `docs/architecture/CONTRATO_6_4B_PERSISTENCIA_TENTATIVAS.md`, persistência dos 6 outcomes em `AgentProposalService` + `/propose` com `duration_ms` monotônico e `decision_id`s reais, sem retry automático.
+- **6.4C — Parser NDJSON (`dc244ee`):** `parse_opencode_ndjson_metrics` puro e *fail-closed* exigindo stream completo e `termination_confirmed`.
+- **6.4D — Indicadores, Sinais e Snapshots (`8c902bd`):** calculador puro `ObservabilitySummary`, leituras read-only em `CockpitRepository`, `GET /api/projects/{project_id}/observability`, novos sinais em `OperationalSignalService` sem falsos positivos e comparação anti-delta-falso em `EvolutionSnapshotService`.
+- **Proveniência dos testes:** no commit `8c902bd` (integrado pelo PR #33), a suíte completa apresentou `485 passed, 2 skipped, 0 failed` na validação/CI do PR; na `main` pós-merge (`2cdd5ff`), foram confirmados `487` itens coletados e `14` testes direcionados aprovados (sem reexecução integral local pós-merge).
+
+## [Etapa 6.3] — 2026-12-18 (Governança de Egresso Cloud)
+
+Integrado na `main` em `e2a5659` (PR #23, `PRAGMA user_version = 19`):
+
+- **Barreira pré-egresso *fail-closed*:** modos `LOCAL_ONLY` vs. `CLOUD_ALLOWLISTED`, classificação pré-egresso, exclusão física de `forbidden_paths` na materialização do workspace, selo de uso único (`package_hash` + `human_confirmation_evidence`) e tabelas append-only `egress_authorizations` / `egress_decisions`.
+- **Limitações documentadas:** `OpenCodeAdapter` executa sem AppContainer nem bloqueio de rede em nível de SO (apoiado em `opencode.json` `deny_all`, `_oc_work` vazio, `_build_minimal_env` e Win32 Job Object).
+
+## [v0.6.2 / Etapas 6.1–6.2] — 2026-12-16 a 2026-12-17 (Adapter, Gateway Neutro e Contenção)
+
+Integrado na `main` em `6811bb8` (PR #19), `5765369` (PR #20), `7287373` (PR #21) e `aaace12` (PR #22):
+
+- **Marco 6.1 (`72c7f43`, `774e940`, `c87efe3`):** `OpenCodeAdapter` em modo `proposal_only`, suporte ao stream NDJSON e teardown determinístico via Win32 Job Object.
+- **Marco 6.2 (PR #19 — `88e4f1e`, `4b2cd99`, `2fb8d05`, `6811bb8`):** extração do contrato neutro `ExternalAgentAdapter` (`agent_gateway.py`), sessão local via `bootstrap_code` + cookie `HttpOnly; SameSite=Strict` + CSRF, `AgentProposalService` (`resolution_kind`) e contenção de `project.source_root`.
+- **Hardening de caminhos (PR #20 — `678c946`, `5765369`):** detecção de NTFS junctions/reparse points em `repo_root_guard.py`.
+- **Documentação e censo inicial (PR #21 — `7287373`, PR #22 — `aaace12`):** `README.md` / `README.pt-BR.md` bilíngues e `docs/PROJETO_INSTITUCIONAL_REINO.md`.
+
+## [Etapas L1–L4, N3 (ADR-018) e 5B] — 2026-12-14 a 2026-12-16
+
+- **N3 / `ADR-018` (`dbeec22`, `251e6ad`, `fa2e53a`, `2026-12-14`):** governança N3 de recursos e skills, revogação atômica (`migration 010`) e interface de autorização.
+- **5B — Execution Runtime Windows (`4c5a2f6`, `0210a6b`, `d3097d0`, `80ac5af`, `0b6e081`, `40692b0`, `2eb38ea`, `2026-12-16`):** harness Windows (`AppContainer`, `win_acl`, Win32 Job Objects, `503` fora do Windows), `WorkspaceIsolation`, `WorkspaceIntegration` (`migrations 014–015`) e `MissionExecutorService`.
+- **L1–L4 (`a985637`, `d01e711`, `51c501d`, `d60aba8`, `777ceb4`, `2f421e1`, `4b6476e`, `2026-12-16`):** `MissionEnvelope` (`migration 011`), `EngineeringMemory` (`migration 012`), `ControlledPlannerService` (`migration 013`), `EvolutionSnapshotService`, `OperationalSignalService` e UI em 7 áreas.
+
+## [v0.4.2] — Marco 5 e Hardening Local
 
 ### Corrigido e Endurecido
 - **Validação estrita de `Origin` e CORS na API local:** middleware explícito e `CORSMiddleware` aceitam apenas origens locais nas portas `5173`, `8000` e a porta definida em `--port` (`COCKPIT_PORT`), além de requisições sem `Origin`; origens externas (com ou sem `Content-Type`) e outras portas locais recebem `403`.
