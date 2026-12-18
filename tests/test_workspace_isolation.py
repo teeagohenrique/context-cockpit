@@ -422,3 +422,115 @@ def test_verify_workspace_bytes_integrity_detects_tampering_and_extra_files(
     assert verify_workspace_bytes_integrity(manifest) is True
     (ws / "extra.txt").write_text("injected", encoding="utf-8")
     assert verify_workspace_bytes_integrity(manifest) is False
+
+
+def test_materialize_excludes_nested_forbidden_dir_and_updates_manifest_hash(
+    tmp_path: Path,
+) -> None:
+    repo = _init_sample_repo(tmp_path)
+    (repo / "vault" / "nested" / "deep").mkdir(parents=True)
+    (repo / "vault" / "nested" / "deep" / "key.txt").write_text("secret\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "add nested vault"], check=True)
+
+    env_with_vault = _authorized_envelope(
+        allowed_write_paths=["src/pkg"],
+        forbidden_paths=["vault"],
+    )
+    ws1 = tmp_path / "ws_nested"
+    m1 = materialize_isolated_workspace(repo, "HEAD", ws1, envelope=env_with_vault)
+    assert not (ws1 / "vault").exists()
+    assert "vault/nested/deep/key.txt" in m1.excluded_paths
+
+    # Alterar excluded_paths modifica manifest_hash e invalida verify_workspace_bytes_integrity
+    tampered_excluded = WorkspaceManifest(
+        repo_root=m1.repo_root,
+        base_commit_sha=m1.base_commit_sha,
+        workspace_dir=m1.workspace_dir,
+        files=m1.files,
+        manifest_hash=m1.manifest_hash,
+        project_id=m1.project_id,
+        mission_id=m1.mission_id,
+        envelope_id=m1.envelope_id,
+        excluded_paths=(),
+    )
+    assert verify_workspace_bytes_integrity(tampered_excluded) is False
+
+
+def test_materialize_binary_and_utf16_files_fail_closed(tmp_path: Path) -> None:
+    # 1. Binário sob inspect_secrets=True bloqueia fail-closed e limpa o workspace
+    bin_base = tmp_path / "bin_repo"
+    bin_base.mkdir()
+    repo_bin = _init_sample_repo(bin_base)
+    (repo_bin / "blob.bin").write_bytes(b"\x00\x01\x02\xff\xfe")
+    subprocess.run(["git", "-C", str(repo_bin), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo_bin), "commit", "-m", "add binary"], check=True)
+
+    ws_bin = tmp_path / "ws_bin"
+    with pytest.raises(WorkspaceMaterializationError, match="Conteúdo binário"):
+        materialize_isolated_workspace(repo_bin, "HEAD", ws_bin, inspect_secrets=True)
+    assert not ws_bin.exists()
+
+    # 2. UTF-16 com segredo é decodificado e bloqueado (não mascarado por replace)
+    u16_base = tmp_path / "u16_repo"
+    u16_base.mkdir()
+    repo_u16 = _init_sample_repo(u16_base)
+    fake_secret = "sk-" + ("M1n2O3p4Q5" * 3)
+    (repo_u16 / "cfg.txt").write_bytes(f"TOKEN={fake_secret}\n".encode("utf-16"))
+    subprocess.run(["git", "-C", str(repo_u16), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo_u16), "commit", "-m", "add utf16 secret"], check=True)
+
+    ws_u16 = tmp_path / "ws_u16"
+    with pytest.raises(WorkspaceMaterializationError, match="Segredo detectado") as exc_info:
+        materialize_isolated_workspace(repo_u16, "HEAD", ws_u16, inspect_secrets=True)
+    assert fake_secret not in str(exc_info.value)
+    assert not ws_u16.exists()
+
+    # 3. UTF-16 limpo é inspecionado e permitido
+    u16_ok_base = tmp_path / "u16_ok_repo"
+    u16_ok_base.mkdir()
+    repo_u16_ok = _init_sample_repo(u16_ok_base)
+    (repo_u16_ok / "notes.txt").write_bytes("documentação limpa\n".encode("utf-16"))
+    subprocess.run(["git", "-C", str(repo_u16_ok), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo_u16_ok), "commit", "-m", "add clean utf16"], check=True)
+
+    ws_u16_ok = tmp_path / "ws_u16_ok"
+    m_ok = materialize_isolated_workspace(repo_u16_ok, "HEAD", ws_u16_ok, inspect_secrets=True)
+    assert verify_workspace_bytes_integrity(m_ok) is True
+
+
+def test_verify_workspace_bytes_integrity_rejects_injected_junction_or_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_sample_repo(tmp_path)
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "host.txt").write_text("host", encoding="utf-8")
+
+    ws = tmp_path / "ws_link"
+    manifest = materialize_isolated_workspace(repo, "HEAD", ws)
+    assert verify_workspace_bytes_integrity(manifest) is True
+
+    link_path = ws / "linked_dir"
+    created_real_link = False
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(link_path), str(outside)],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            os.symlink(outside, link_path)
+        created_real_link = True
+    except (OSError, subprocess.CalledProcessError):
+        link_path.mkdir()
+        real_islink = os.path.islink
+        monkeypatch.setattr(
+            os.path,
+            "islink",
+            lambda p: True if Path(p) == link_path else real_islink(p),
+        )
+
+    assert created_real_link or os.path.islink(link_path)
+    assert verify_workspace_bytes_integrity(manifest) is False

@@ -289,6 +289,46 @@ def _read_regular_file_no_follow(path: Path, max_bytes: int) -> bytes:
         os.close(fd)
 
 
+def _decode_for_secret_scan(content: bytes, rel_path: str) -> str:
+    """Decodifica bytes estritamente (UTF-8 ou UTF-16 com BOM); falha fechado em binário."""
+    if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return content.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise WorkspaceMaterializationError(
+                f"Conteúdo UTF-16 inválido bloqueado na inspeção de segredos: {rel_path!r}"
+            ) from exc
+
+    if _is_binary_bytes(content):
+        raise WorkspaceMaterializationError(
+            f"Conteúdo binário ou não inspecionável bloqueado na inspeção de segredos: {rel_path!r}"
+        )
+
+    try:
+        return content.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise WorkspaceMaterializationError(
+            f"Codificação não suportada bloqueada na inspeção de segredos: {rel_path!r}"
+        ) from exc
+
+
+def _cleanup_workspace_dir(workspace_dir: Path) -> None:
+    """Remove ``workspace_dir`` tratando arquivos somente leitura; nunca silencia falhas."""
+    if not workspace_dir.exists():
+        return
+
+    def _on_exc(func: Any, path: str, exc: BaseException) -> None:
+        if isinstance(exc, PermissionError):
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+            return
+        raise exc
+
+    shutil.rmtree(workspace_dir, onexc=_on_exc)
+    if workspace_dir.exists():
+        raise OSError(f"Diretório temporário permaneceu após tentativa de remoção: {workspace_dir}")
+
+
 def _assert_envelope_ready_for_workspace(envelope: MissionEnvelope) -> None:
     if envelope.status not in {
         MissionEnvelopeStatus.AUTHORIZED,
@@ -452,7 +492,7 @@ def materialize_isolated_workspace(
                     )
 
                 if should_scan_secrets:
-                    text = content.decode("utf-8", errors="replace")
+                    text = _decode_for_secret_scan(content, norm_rel)
                     try:
                         findings = secret_scanner(text, f"workspace_file:{norm_rel}")
                     except Exception as exc:
@@ -474,23 +514,29 @@ def materialize_isolated_workspace(
                     size=len(content),
                     sha256=digest,
                 )
-    except Exception:
-        shutil.rmtree(workspace_dir, ignore_errors=True)
+
+        manifest_project_id = envelope.project_id if envelope is not None else None
+        manifest_mission_id = envelope.mission_id if envelope is not None else None
+        manifest_envelope_id = envelope.id if envelope is not None else None
+        excluded_sorted = tuple(sorted(set(excluded_paths)))
+
+        manifest_hash = _compute_manifest_hash(
+            base_commit_sha=commit_sha,
+            files=manifest_files,
+            project_id=manifest_project_id,
+            mission_id=manifest_mission_id,
+            envelope_id=manifest_envelope_id,
+            excluded_paths=excluded_sorted,
+        )
+    except Exception as orig_exc:
+        try:
+            _cleanup_workspace_dir(workspace_dir)
+        except Exception as cleanup_exc:
+            raise WorkspaceMaterializationError(
+                f"{orig_exc} [cleanup_failed: {type(cleanup_exc).__name__}: {cleanup_exc}]"
+            ) from orig_exc
         raise
 
-    manifest_project_id = envelope.project_id if envelope is not None else None
-    manifest_mission_id = envelope.mission_id if envelope is not None else None
-    manifest_envelope_id = envelope.id if envelope is not None else None
-    excluded_sorted = tuple(sorted(set(excluded_paths)))
-
-    manifest_hash = _compute_manifest_hash(
-        base_commit_sha=commit_sha,
-        files=manifest_files,
-        project_id=manifest_project_id,
-        mission_id=manifest_mission_id,
-        envelope_id=manifest_envelope_id,
-        excluded_paths=excluded_sorted,
-    )
     return WorkspaceManifest(
         repo_root=str(repo_root),
         base_commit_sha=commit_sha,
@@ -593,7 +639,14 @@ def _collect_workspace_files(
 
 
 def verify_workspace_bytes_integrity(manifest: WorkspaceManifest) -> bool:
-    """Revalida os bytes efetivos no disco contra ``manifest`` (anti-TOCTOU pós-inspeção)."""
+    """Revalida os bytes efetivos no disco contra ``manifest`` antes do consumo.
+
+    Limites explícitos:
+    - Esta verificação reduz, mas NÃO elimina, a janela TOCTOU entre a checagem e
+      a leitura/uso posterior no disco, nem isola o workspace contra outros processos
+      sob o mesmo usuário do sistema operacional.
+    - No Micro-commit 3, o consumidor deve revalidar imediatamente antes do despacho.
+    """
     if not verify_manifest_integrity(manifest):
         return False
     ws_dir = Path(manifest.workspace_dir)
