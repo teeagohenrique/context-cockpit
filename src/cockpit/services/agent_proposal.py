@@ -749,6 +749,7 @@ class AgentProposalService:
             termination_state=(
                 adapter_result.termination_state if adapter_result is not None else None
             ),
+            stop_reason=(adapter_result.stop_reason if adapter_result is not None else None),
             error_code=(
                 adapter_result.status.value
                 if adapter_result is not None and not proposal_valid
@@ -759,9 +760,31 @@ class AgentProposalService:
             finished_at=finished_at,
             duration_ms=duration_ms,
             duration_source=DurationSource.MEASURED,
-            tokens_source=MetricSource.UNAVAILABLE,
-            cost_source=MetricSource.UNAVAILABLE,
-            ndjson_step_count=0,
+            tokens_in=(adapter_result.tokens_in if adapter_result is not None else None),
+            tokens_out=(adapter_result.tokens_out if adapter_result is not None else None),
+            tokens_reasoning=(
+                adapter_result.tokens_reasoning if adapter_result is not None else None
+            ),
+            tokens_cache_read=(
+                adapter_result.tokens_cache_read if adapter_result is not None else None
+            ),
+            tokens_cache_write=(
+                adapter_result.tokens_cache_write if adapter_result is not None else None
+            ),
+            tokens_source=(
+                MetricSource(adapter_result.tokens_source)
+                if adapter_result is not None
+                else MetricSource.UNAVAILABLE
+            ),
+            cost_usd=(adapter_result.cost_usd if adapter_result is not None else None),
+            cost_source=(
+                MetricSource(adapter_result.cost_source)
+                if adapter_result is not None
+                else MetricSource.UNAVAILABLE
+            ),
+            ndjson_step_count=(
+                adapter_result.ndjson_step_count if adapter_result is not None else 0
+            ),
         )
 
         # Revalida estado e versão do envelope antes de persistir Evidence (sem transação longa)

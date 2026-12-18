@@ -7,6 +7,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -561,6 +562,170 @@ def _validate_proposal_dict(
     return proposal_kind, proposed_plan, patch_summary, list(raw_files)
 
 
+@dataclass(frozen=True)
+class NdjsonMetricsResult:
+    """Métricas extraídas deterministicamente de eventos NDJSON ``step_finish``."""
+
+    tokens_in: int | None = None
+    tokens_out: int | None = None
+    tokens_reasoning: int | None = None
+    tokens_cache_read: int | None = None
+    tokens_cache_write: int | None = None
+    tokens_source: Literal["PROVIDER_REPORTED", "ESTIMATED", "MANUAL", "UNAVAILABLE"] = "UNAVAILABLE"
+    cost_usd: float | None = None
+    cost_source: Literal["PROVIDER_REPORTED", "ESTIMATED", "MANUAL", "UNAVAILABLE"] = "UNAVAILABLE"
+    ndjson_step_count: int = 0
+    stop_reason: str | None = None
+
+
+def _parse_nonneg_int(val: Any) -> tuple[bool, int | None]:
+    if val is None:
+        return True, None
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return False, None
+    return True, val
+
+
+def _extract_tokens_block(
+    part: dict[str, Any],
+) -> tuple[int | None, int | None, int | None, int | None, int | None, Literal["PROVIDER_REPORTED", "UNAVAILABLE"]]:
+    raw_tokens = part.get("tokens")
+    if not isinstance(raw_tokens, dict):
+        return None, None, None, None, None, "UNAVAILABLE"
+
+    ok_in, t_in = _parse_nonneg_int(raw_tokens.get("input"))
+    ok_out, t_out = _parse_nonneg_int(raw_tokens.get("output"))
+    ok_reas, t_reas = _parse_nonneg_int(raw_tokens.get("reasoning"))
+    if not (ok_in and ok_out and ok_reas):
+        return None, None, None, None, None, "UNAVAILABLE"
+
+    raw_cache = raw_tokens.get("cache")
+    if raw_cache is None:
+        t_cr, t_cw = None, None
+    elif isinstance(raw_cache, dict):
+        ok_cr, t_cr = _parse_nonneg_int(raw_cache.get("read"))
+        ok_cw, t_cw = _parse_nonneg_int(raw_cache.get("write"))
+        if not (ok_cr and ok_cw):
+            return None, None, None, None, None, "UNAVAILABLE"
+    else:
+        return None, None, None, None, None, "UNAVAILABLE"
+
+    if all(v is None for v in (t_in, t_out, t_reas, t_cr, t_cw)):
+        return None, None, None, None, None, "UNAVAILABLE"
+    return t_in, t_out, t_reas, t_cr, t_cw, "PROVIDER_REPORTED"
+
+
+def parse_opencode_ndjson_metrics(
+    raw_stdout: str,
+    *,
+    stream_complete: bool,
+) -> NdjsonMetricsResult:
+    """Extrai métricas reais de ``step_finish`` em NDJSON de forma estritamente fail-closed."""
+    lines = [line.strip() for line in raw_stdout.splitlines() if line.strip()]
+    if not lines:
+        return NdjsonMetricsResult()
+
+    corrupted = False
+    session_conflict = False
+    part_conflict = False
+    expected_session_id: str | None = None
+    seen_parts: dict[str, tuple[str | None, dict[str, Any]]] = {}
+    step_parts: list[dict[str, Any]] = []
+    steps_without_id = 0
+
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            corrupted = True
+            continue
+        if not isinstance(event, dict):
+            corrupted = True
+            continue
+
+        top_sid = event.get("sessionID")
+        part = event.get("part")
+        part_sid = part.get("sessionID") if isinstance(part, dict) else None
+
+        for sid in (top_sid, part_sid):
+            if isinstance(sid, str) and sid.strip():
+                if expected_session_id is None:
+                    expected_session_id = sid
+                elif sid != expected_session_id:
+                    session_conflict = True
+
+        if event.get("type") != "step_finish":
+            continue
+        if not isinstance(part, dict):
+            corrupted = True
+            continue
+
+        raw_pid = part.get("id")
+        part_id = raw_pid.strip() if isinstance(raw_pid, str) and raw_pid.strip() else None
+        raw_mid = part.get("messageID")
+        msg_id = raw_mid.strip() if isinstance(raw_mid, str) and raw_mid.strip() else None
+
+        if part_id is not None:
+            if part_id in seen_parts:
+                prev_mid, prev_part = seen_parts[part_id]
+                if prev_mid != msg_id or prev_part != part:
+                    part_conflict = True
+                continue
+            seen_parts[part_id] = (msg_id, part)
+            step_parts.append(part)
+        else:
+            steps_without_id += 1
+            step_parts.append(part)
+
+    step_count = len(step_parts)
+    if (
+        stream_complete is not True
+        or corrupted
+        or session_conflict
+        or part_conflict
+        or steps_without_id > 1
+        or step_count != 1
+    ):
+        return NdjsonMetricsResult(ndjson_step_count=step_count)
+
+    part0 = step_parts[0]
+    t_in, t_out, t_reas, t_cr, t_cw, tokens_src = _extract_tokens_block(part0)
+
+    raw_cost = part0.get("cost")
+    if (
+        raw_cost is not None
+        and not isinstance(raw_cost, bool)
+        and isinstance(raw_cost, (int, float))
+        and math.isfinite(raw_cost)
+        and raw_cost >= 0
+    ):
+        cost_usd: float | None = float(raw_cost)
+        cost_src: Literal["PROVIDER_REPORTED", "UNAVAILABLE"] = "PROVIDER_REPORTED"
+    else:
+        cost_usd = None
+        cost_src = "UNAVAILABLE"
+
+    raw_reason = part0.get("reason")
+    stop_reason = (
+        redact_secrets(raw_reason.strip())[:128]
+        if isinstance(raw_reason, str) and raw_reason.strip()
+        else None
+    )
+
+    return NdjsonMetricsResult(
+        tokens_in=t_in,
+        tokens_out=t_out,
+        tokens_reasoning=t_reas,
+        tokens_cache_read=t_cr,
+        tokens_cache_write=t_cw,
+        tokens_source=tokens_src,
+        cost_usd=cost_usd,
+        cost_source=cost_src,
+        ndjson_step_count=step_count,
+        stop_reason=stop_reason,
+    )
+
+
 def _strip_single_code_fence(text: str) -> str:
     stripped = text.strip()
     match = _CODE_FENCE_RE.match(stripped)
@@ -798,6 +963,15 @@ class OpenCodeAdapter:
         raw_stderr = raw_res.stderr_bytes.decode("utf-8", errors="replace")
         sanitized_stdout = redact_secrets(raw_stdout)
         sanitized_stderr = redact_secrets(raw_stderr)
+        stream_complete = (
+            raw_res.output_truncated is False
+            and raw_res.timed_out is False
+            and raw_res.termination_state == "termination_confirmed"
+        )
+        ndjson_metrics = parse_opencode_ndjson_metrics(
+            raw_stdout,
+            stream_complete=stream_complete,
+        )
 
         def _make_result(
             *,
@@ -834,6 +1008,16 @@ class OpenCodeAdapter:
                 output_hash=output_hash,
                 started_at=started_at,
                 finished_at=finished_at,
+                tokens_in=ndjson_metrics.tokens_in,
+                tokens_out=ndjson_metrics.tokens_out,
+                tokens_reasoning=ndjson_metrics.tokens_reasoning,
+                tokens_cache_read=ndjson_metrics.tokens_cache_read,
+                tokens_cache_write=ndjson_metrics.tokens_cache_write,
+                tokens_source=ndjson_metrics.tokens_source,
+                cost_usd=ndjson_metrics.cost_usd,
+                cost_source=ndjson_metrics.cost_source,
+                ndjson_step_count=ndjson_metrics.ndjson_step_count,
+                stop_reason=ndjson_metrics.stop_reason,
             )
 
         # 3. Snapshot Git observável pós-execução e verificação de término (fail-closed)

@@ -101,6 +101,17 @@ class AgentProposalResult(BaseModel):
     started_at: str
     finished_at: str
 
+    tokens_in: int | None = None
+    tokens_out: int | None = None
+    tokens_reasoning: int | None = None
+    tokens_cache_read: int | None = None
+    tokens_cache_write: int | None = None
+    tokens_source: Literal["PROVIDER_REPORTED", "ESTIMATED", "MANUAL", "UNAVAILABLE"] = "UNAVAILABLE"
+    cost_usd: float | None = None
+    cost_source: Literal["PROVIDER_REPORTED", "ESTIMATED", "MANUAL", "UNAVAILABLE"] = "UNAVAILABLE"
+    ndjson_step_count: int = 0
+    stop_reason: str | None = None
+
 
 class ExternalAgentAdapter(Protocol):
     """Protocolo desacoplado e reutilizável para adaptadores de agentes externos."""
