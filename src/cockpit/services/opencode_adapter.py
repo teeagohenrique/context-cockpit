@@ -57,6 +57,10 @@ class OpenCodeBinaryNotFoundError(OpenCodeAdapterError):
     """Executável ``opencode`` não encontrado."""
 
 
+class OpenCodeEgressUnverifiedError(OpenCodeAdapterError):
+    """Bloqueia despacho quando ``OpenCodeAdapter`` está sem ``egress_verifier`` em produção."""
+
+
 @dataclass(frozen=True)
 class OpenCodeInvocation:
     cmd: list[str]
@@ -642,10 +646,25 @@ class OpenCodeAdapter:
         opencode_exe: str | None = None,
         runner: RunnerFn | None = None,
         env_source: Mapping[str, str] | None = None,
+        provider: str = "",
+        endpoint: str = "",
+        egress_verifier: Callable[[AgentProposalRequest, dict[str, Any]], None] | None = None,
     ) -> None:
         self._opencode_exe = opencode_exe
         self._runner = runner or _default_subprocess_runner
         self._env_source = env_source
+        self._provider = provider.strip()
+        self._endpoint = endpoint.strip()
+        self._egress_verifier = egress_verifier
+
+    def effective_egress_metadata(self, request: AgentProposalRequest) -> dict[str, Any]:
+        """Retorna destino e configuração efetivos que serão usados por ``opencode run``."""
+        return {
+            "provider": self._provider or request.provider.strip(),
+            "model": request.model.strip(),
+            "endpoint": self._endpoint or request.endpoint.strip(),
+            "opencode_config_json": _build_restrictive_opencode_config(request.model),
+        }
 
     def _get_env_source(self) -> Mapping[str, str]:
         return os.environ if self._env_source is None else self._env_source
@@ -671,6 +690,23 @@ class OpenCodeAdapter:
         request_hash = compute_content_hash(
             request.model_dump(mode="json", exclude={"repo_root"})
         )
+
+        # 0. Bloqueio de divergência entre destino configurado e efetivo + verificador pré-egresso
+        config_dict = _build_restrictive_opencode_config(request.model)
+        if (
+            (self._provider and request.provider.strip() and request.provider.strip() != self._provider)
+            or (
+                self._endpoint
+                and request.endpoint.strip()
+                and request.endpoint.strip() != self._endpoint
+            )
+        ):
+            raise OpenCodeAdapterError("Divergência entre destino solicitado e destino efetivo do adaptador.")
+        if self._egress_verifier is None:
+            raise OpenCodeEgressUnverifiedError(
+                "OpenCodeAdapter exige egress_verifier explícito antes de qualquer chamada externa."
+            )
+        self._egress_verifier(request, config_dict)
 
         # 1. Bloqueio de segredos na entrada antes de qualquer subprocesso
         in_findings = detect_secrets(

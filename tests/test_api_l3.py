@@ -549,6 +549,7 @@ def test_l3_repo_root_validation_rejects_escape_outside_root_and_symlinks(
             )
 
     app.state.agent_adapter = _FakeAdapter()
+    app.state.allow_unverified_test_adapter = True
 
     with _auth_client(app) as client:
         # Caminho válido dentro de project.source_root (subdiretório real) é aceito em /propose

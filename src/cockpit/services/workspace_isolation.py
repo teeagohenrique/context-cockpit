@@ -21,16 +21,24 @@ import difflib
 import hashlib
 import io
 import os
+import shutil
 import stat
 import subprocess
 import tarfile
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from cockpit.domain.enums import MissionEnvelopeStatus
 from cockpit.domain.models import MissionEnvelope
 from cockpit.domain.security import SecretFinding, compute_content_hash, detect_secrets
+from cockpit.services.egress_governance import (
+    EgressMode,
+    EgressPolicy,
+    PathClassification,
+    classify_path,
+)
 from cockpit.services.mission_envelope import (
     EnvelopeValidationError,
     normalize_workspace_relpath,
@@ -105,6 +113,7 @@ class WorkspaceManifest:
     project_id: str | None = None
     mission_id: str | None = None
     envelope_id: str | None = None
+    excluded_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -122,6 +131,7 @@ class WorkspaceDiffResult:
     project_id: str | None = None
     mission_id: str | None = None
     envelope_id: str | None = None
+    excluded_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -279,6 +289,46 @@ def _read_regular_file_no_follow(path: Path, max_bytes: int) -> bytes:
         os.close(fd)
 
 
+def _decode_for_secret_scan(content: bytes, rel_path: str) -> str:
+    """Decodifica bytes estritamente (UTF-8 ou UTF-16 com BOM); falha fechado em binário."""
+    if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return content.decode("utf-16")
+        except UnicodeDecodeError as exc:
+            raise WorkspaceMaterializationError(
+                f"Conteúdo UTF-16 inválido bloqueado na inspeção de segredos: {rel_path!r}"
+            ) from exc
+
+    if _is_binary_bytes(content):
+        raise WorkspaceMaterializationError(
+            f"Conteúdo binário ou não inspecionável bloqueado na inspeção de segredos: {rel_path!r}"
+        )
+
+    try:
+        return content.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise WorkspaceMaterializationError(
+            f"Codificação não suportada bloqueada na inspeção de segredos: {rel_path!r}"
+        ) from exc
+
+
+def _cleanup_workspace_dir(workspace_dir: Path) -> None:
+    """Remove ``workspace_dir`` tratando arquivos somente leitura; nunca silencia falhas."""
+    if not workspace_dir.exists():
+        return
+
+    def _on_exc(func: Any, path: str, exc: BaseException) -> None:
+        if isinstance(exc, PermissionError):
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+            return
+        raise exc
+
+    shutil.rmtree(workspace_dir, onexc=_on_exc)
+    if workspace_dir.exists():
+        raise OSError(f"Diretório temporário permaneceu após tentativa de remoção: {workspace_dir}")
+
+
 def _assert_envelope_ready_for_workspace(envelope: MissionEnvelope) -> None:
     if envelope.status not in {
         MissionEnvelopeStatus.AUTHORIZED,
@@ -299,12 +349,20 @@ def materialize_isolated_workspace(
     workspace_dir: Path,
     *,
     envelope: MissionEnvelope | None = None,
+    egress_policy: EgressPolicy | None = None,
+    inspect_secrets: bool = False,
+    secret_scanner: Any = detect_secrets,
     max_files: int = DEFAULT_MAX_FILES,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
     git_timeout_seconds: float = DEFAULT_GIT_TIMEOUT_SECONDS,
 ) -> WorkspaceManifest:
-    """Exporta snapshot limpo de ``base_ref`` via ``git archive`` para ``workspace_dir`` sem ``.git``."""
+    """Exporta snapshot limpo de ``base_ref`` via ``git archive`` para ``workspace_dir`` sem ``.git``.
+
+    Exclui fisicamente ``forbidden_paths`` (sempre) e ``restricted_paths`` (quando
+    ``egress_policy.mode == CLOUD_ALLOWLISTED``) antes da extração em disco, e
+    executa inspeção fail-closed de segredos quando habilitada.
+    """
     if envelope is not None:
         _assert_envelope_ready_for_workspace(envelope)
 
@@ -341,91 +399,144 @@ def materialize_isolated_workspace(
     _assert_not_link_or_reparse(workspace_dir)
 
     manifest_files: dict[str, FileManifestEntry] = {}
+    excluded_paths: list[str] = []
     seen_casefold: set[str] = set()
     total_bytes = 0
 
-    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
-        for member in tf.getmembers():
-            raw_name = member.name
-            if raw_name in ("", ".", "./"):
-                continue
-            if member.issym() or member.islnk():
-                raise WorkspaceMaterializationError(
-                    f"Link simbólico/hardlink rejeitado no snapshot: {raw_name!r}"
-                )
-            if not (member.isreg() or member.isdir()):
-                raise WorkspaceMaterializationError(
-                    f"Entrada especial não permitida no snapshot: {raw_name!r}"
-                )
-
-            try:
-                norm_rel = normalize_workspace_relpath(raw_name)
-            except EnvelopeValidationError as exc:
-                raise WorkspaceMaterializationError(str(exc)) from exc
-
-            if norm_rel == ".":
-                continue
-
-            lowered = norm_rel.casefold()
-            if lowered == ".git" or lowered.startswith(".git/"):
-                raise WorkspaceMaterializationError(
-                    f"Entrada '.git' proibida no workspace isolado: {raw_name!r}"
-                )
-            if lowered in seen_casefold:
-                raise WorkspaceMaterializationError(
-                    f"Colisão case-insensitive de caminho no snapshot: {norm_rel!r}"
-                )
-            seen_casefold.add(lowered)
-
-            dest_path = workspace_dir.joinpath(*norm_rel.split("/"))
-            if member.isdir():
-                dest_path.mkdir(parents=True, exist_ok=True)
-                continue
-
-            if len(manifest_files) >= max_files:
-                raise WorkspaceMaterializationError(
-                    f"Snapshot excede limite max_files={max_files}."
-                )
-            if member.size > max_file_bytes:
-                raise WorkspaceMaterializationError(
-                    f"Arquivo {norm_rel!r} excede max_file_bytes={max_file_bytes}."
-                )
-            total_bytes += member.size
-            if total_bytes > max_total_bytes:
-                raise WorkspaceMaterializationError(
-                    f"Snapshot excede max_total_bytes={max_total_bytes}."
-                )
-
-            extracted = tf.extractfile(member)
-            if extracted is None:
-                raise WorkspaceMaterializationError(f"Falha ao extrair {norm_rel!r}")
-            content = extracted.read()
-            if len(content) != member.size:
-                raise WorkspaceMaterializationError(
-                    f"Tamanho divergente ao extrair {norm_rel!r}."
-                )
-
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_bytes(content)
-
-            digest = hashlib.sha256(content).hexdigest()
-            manifest_files[norm_rel] = FileManifestEntry(
-                rel_path=norm_rel,
-                size=len(content),
-                sha256=digest,
-            )
-
-    manifest_project_id = envelope.project_id if envelope is not None else None
-    manifest_mission_id = envelope.mission_id if envelope is not None else None
-    manifest_envelope_id = envelope.id if envelope is not None else None
-
-    manifest_hash = _compute_manifest_hash(
-        base_commit_sha=commit_sha,
-        files=manifest_files,
-        project_id=manifest_project_id,
-        mission_id=manifest_mission_id,
-        envelope_id=manifest_envelope_id,
+    forbidden_rules: tuple[str, ...] = tuple(
+        list(envelope.forbidden_paths if envelope is not None else ())
+        + list(egress_policy.forbidden_paths if egress_policy is not None else ())
     )
+    restricted_rules: tuple[str, ...] = (
+        tuple(egress_policy.restricted_paths) if egress_policy is not None else ()
+    )
+    exclude_restricted = (
+        egress_policy is not None and egress_policy.mode == EgressMode.CLOUD_ALLOWLISTED
+    )
+    should_scan_secrets = inspect_secrets or exclude_restricted
+
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
+            for member in tf.getmembers():
+                raw_name = member.name
+                if raw_name in ("", ".", "./"):
+                    continue
+                if member.issym() or member.islnk():
+                    raise WorkspaceMaterializationError(
+                        f"Link simbólico/hardlink rejeitado no snapshot: {raw_name!r}"
+                    )
+                if not (member.isreg() or member.isdir()):
+                    raise WorkspaceMaterializationError(
+                        f"Entrada especial não permitida no snapshot: {raw_name!r}"
+                    )
+
+                try:
+                    norm_rel = normalize_workspace_relpath(raw_name)
+                except EnvelopeValidationError as exc:
+                    raise WorkspaceMaterializationError(str(exc)) from exc
+
+                if norm_rel == ".":
+                    continue
+
+                lowered = norm_rel.casefold()
+                if lowered == ".git" or lowered.startswith(".git/"):
+                    raise WorkspaceMaterializationError(
+                        f"Entrada '.git' proibida no workspace isolado: {raw_name!r}"
+                    )
+                if lowered in seen_casefold:
+                    raise WorkspaceMaterializationError(
+                        f"Colisão case-insensitive de caminho no snapshot: {norm_rel!r}"
+                    )
+                seen_casefold.add(lowered)
+
+                classification = classify_path(
+                    norm_rel,
+                    forbidden_paths=forbidden_rules,
+                    restricted_paths=restricted_rules,
+                )
+                if classification == PathClassification.FORBIDDEN or (
+                    exclude_restricted
+                    and classification == PathClassification.LOCAL_ONLY_RESTRICTED
+                ):
+                    if not member.isdir():
+                        excluded_paths.append(norm_rel)
+                    continue
+
+                dest_path = workspace_dir.joinpath(*norm_rel.split("/"))
+                if member.isdir():
+                    dest_path.mkdir(parents=True, exist_ok=True)
+                    _assert_not_link_or_reparse(dest_path)
+                    continue
+
+                if len(manifest_files) >= max_files:
+                    raise WorkspaceMaterializationError(
+                        f"Snapshot excede limite max_files={max_files}."
+                    )
+                if member.size > max_file_bytes:
+                    raise WorkspaceMaterializationError(
+                        f"Arquivo {norm_rel!r} excede max_file_bytes={max_file_bytes}."
+                    )
+                total_bytes += member.size
+                if total_bytes > max_total_bytes:
+                    raise WorkspaceMaterializationError(
+                        f"Snapshot excede max_total_bytes={max_total_bytes}."
+                    )
+
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    raise WorkspaceMaterializationError(f"Falha ao extrair {norm_rel!r}")
+                content = extracted.read()
+                if len(content) != member.size:
+                    raise WorkspaceMaterializationError(
+                        f"Tamanho divergente ao extrair {norm_rel!r}."
+                    )
+
+                if should_scan_secrets:
+                    text = _decode_for_secret_scan(content, norm_rel)
+                    try:
+                        findings = secret_scanner(text, f"workspace_file:{norm_rel}")
+                    except Exception as exc:
+                        raise WorkspaceMaterializationError(
+                            f"Falha na inspeção de segredos durante materialização de {norm_rel!r}."
+                        ) from exc
+                    if findings:
+                        raise WorkspaceMaterializationError(
+                            f"Segredo detectado durante materialização de {norm_rel!r} ({findings[0].rule_name})."
+                        )
+
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                _assert_not_link_or_reparse(dest_path.parent)
+                dest_path.write_bytes(content)
+
+                digest = hashlib.sha256(content).hexdigest()
+                manifest_files[norm_rel] = FileManifestEntry(
+                    rel_path=norm_rel,
+                    size=len(content),
+                    sha256=digest,
+                )
+
+        manifest_project_id = envelope.project_id if envelope is not None else None
+        manifest_mission_id = envelope.mission_id if envelope is not None else None
+        manifest_envelope_id = envelope.id if envelope is not None else None
+        excluded_sorted = tuple(sorted(set(excluded_paths)))
+
+        manifest_hash = _compute_manifest_hash(
+            base_commit_sha=commit_sha,
+            files=manifest_files,
+            project_id=manifest_project_id,
+            mission_id=manifest_mission_id,
+            envelope_id=manifest_envelope_id,
+            excluded_paths=excluded_sorted,
+        )
+    except Exception as orig_exc:
+        try:
+            _cleanup_workspace_dir(workspace_dir)
+        except Exception as cleanup_exc:
+            raise WorkspaceMaterializationError(
+                f"{orig_exc} [cleanup_failed: {type(cleanup_exc).__name__}: {cleanup_exc}]"
+            ) from orig_exc
+        raise
+
     return WorkspaceManifest(
         repo_root=str(repo_root),
         base_commit_sha=commit_sha,
@@ -435,6 +546,7 @@ def materialize_isolated_workspace(
         project_id=manifest_project_id,
         mission_id=manifest_mission_id,
         envelope_id=manifest_envelope_id,
+        excluded_paths=excluded_sorted,
     )
 
 
@@ -445,19 +557,21 @@ def _compute_manifest_hash(
     project_id: str | None,
     mission_id: str | None,
     envelope_id: str | None,
+    excluded_paths: tuple[str, ...] = (),
 ) -> str:
-    return compute_content_hash(
-        {
-            "base_commit_sha": base_commit_sha,
-            "project_id": project_id,
-            "mission_id": mission_id,
-            "envelope_id": envelope_id,
-            "files": {
-                k: {"size": v.size, "sha256": v.sha256}
-                for k, v in sorted(files.items())
-            },
-        }
-    )
+    payload: dict[str, Any] = {
+        "base_commit_sha": base_commit_sha,
+        "project_id": project_id,
+        "mission_id": mission_id,
+        "envelope_id": envelope_id,
+        "files": {
+            k: {"size": v.size, "sha256": v.sha256}
+            for k, v in sorted(files.items())
+        },
+    }
+    if excluded_paths:
+        payload["excluded_paths"] = list(excluded_paths)
+    return compute_content_hash(payload)
 
 
 def verify_manifest_integrity(manifest: WorkspaceManifest) -> bool:
@@ -470,8 +584,87 @@ def verify_manifest_integrity(manifest: WorkspaceManifest) -> bool:
         project_id=manifest.project_id,
         mission_id=manifest.mission_id,
         envelope_id=manifest.envelope_id,
+        excluded_paths=manifest.excluded_paths,
     )
     return manifest.manifest_hash == expected
+
+
+def _collect_workspace_files(
+    workspace_dir: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> dict[str, bytes]:
+    _assert_not_link_or_reparse(workspace_dir)
+    if not workspace_dir.is_dir():
+        raise WorkspaceContainmentViolation(f"Workspace ausente ou inválido: {workspace_dir}")
+
+    current_files: dict[str, bytes] = {}
+    seen_casefold: set[str] = set()
+
+    for root, dirs, files in os.walk(workspace_dir, topdown=True, followlinks=False):
+        root_path = Path(root)
+        _assert_not_link_or_reparse(root_path)
+
+        for dname in dirs:
+            dpath = root_path / dname
+            _assert_not_link_or_reparse(dpath)
+            rel_dir = dpath.relative_to(workspace_dir).as_posix()
+            lowered_dir = rel_dir.casefold()
+            if lowered_dir == ".git" or lowered_dir.startswith(".git/"):
+                raise WorkspaceContainmentViolation(
+                    f"Diretório '.git' não permitido no workspace: {rel_dir!r}"
+                )
+
+        for fname in files:
+            fpath = root_path / fname
+            rel_file = fpath.relative_to(workspace_dir).as_posix()
+            try:
+                norm_rel = normalize_workspace_relpath(rel_file)
+            except EnvelopeValidationError as exc:
+                raise WorkspaceContainmentViolation(str(exc)) from exc
+
+            lowered = norm_rel.casefold()
+            if lowered == ".git" or lowered.startswith(".git/"):
+                raise WorkspaceContainmentViolation(
+                    f"Arquivo '.git' não permitido no workspace: {norm_rel!r}"
+                )
+            if lowered in seen_casefold:
+                raise WorkspaceContainmentViolation(
+                    f"Colisão case-insensitive no workspace: {norm_rel!r}"
+                )
+            seen_casefold.add(lowered)
+            current_files[norm_rel] = _read_regular_file_no_follow(fpath, max_file_bytes)
+
+    return current_files
+
+
+def verify_workspace_bytes_integrity(manifest: WorkspaceManifest) -> bool:
+    """Revalida os bytes efetivos no disco contra ``manifest`` antes do consumo.
+
+    Limites explícitos:
+    - Esta verificação reduz, mas NÃO elimina, a janela TOCTOU entre a checagem e
+      a leitura/uso posterior no disco, nem isola o workspace contra outros processos
+      sob o mesmo usuário do sistema operacional.
+    - No Micro-commit 3, o consumidor deve revalidar imediatamente antes do despacho.
+    """
+    if not verify_manifest_integrity(manifest):
+        return False
+    ws_dir = Path(manifest.workspace_dir)
+    try:
+        actual_files = _collect_workspace_files(ws_dir)
+    except WorkspaceIsolationError:
+        return False
+
+    if set(actual_files.keys()) != set(manifest.files.keys()):
+        return False
+
+    for rel, entry in manifest.files.items():
+        actual_bytes = actual_files[rel]
+        if len(actual_bytes) != entry.size:
+            return False
+        if hashlib.sha256(actual_bytes).hexdigest() != entry.sha256:
+            return False
+    return True
 
 
 def _is_binary_bytes(data: bytes) -> bool:

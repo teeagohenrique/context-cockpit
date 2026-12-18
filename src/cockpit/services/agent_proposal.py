@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import tempfile
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
@@ -11,13 +13,29 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from cockpit.domain.enums import EvidenceSourceType, MissionEnvelopeStatus
 from cockpit.domain.models import Evidence, MissionEnvelope, new_id, utc_now_iso
-from cockpit.domain.security import canonical_json, compute_content_hash, detect_secrets
+from cockpit.domain.security import (
+    canonical_json,
+    compute_content_hash,
+    detect_secrets,
+    redact_secrets,
+)
 from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
 from cockpit.services.agent_gateway import (
     AgentProposalRequest,
     AgentProposalResult,
     AgentProposalStatus,
     ExternalAgentAdapter,
+)
+from cockpit.services.egress_governance import (
+    EgressDecision,
+    EgressMode,
+    EgressPackage,
+    EgressPolicy,
+    EgressTarget,
+    compute_egress_package_hash,
+    evaluate_egress_policy,
+    normalize_endpoint,
+    verify_sealed_egress,
 )
 from cockpit.services.mission_envelope import (
     EnvelopeIntegrityError,
@@ -27,8 +45,23 @@ from cockpit.services.mission_envelope import (
     normalize_workspace_relpath,
     paths_overlap,
 )
+from cockpit.services.workspace_isolation import (
+    WorkspaceIsolationError,
+    _cleanup_workspace_dir,
+    materialize_isolated_workspace,
+    verify_workspace_bytes_integrity,
+)
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
+
+class EgressBlockedError(RuntimeError):
+    """Bloqueio fail-closed do Dispatch Gate antes de qualquer chamada externa."""
+
+    def __init__(self, reason_code: str, message: str, decision: EgressDecision | None = None) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.decision = decision
 
 
 class ResolutionKind(StrEnum):
@@ -164,9 +197,18 @@ def _check_proposed_paths(
 class AgentProposalService:
     """Orquestra o Fluxo 1 (proposta autônoma com autoverificação fail-closed)."""
 
-    def __init__(self, repo: CockpitRepository, adapter: ExternalAgentAdapter) -> None:
+    def __init__(
+        self,
+        repo: CockpitRepository,
+        adapter: ExternalAgentAdapter,
+        *,
+        egress_policy: EgressPolicy | None = None,
+        allow_unverified_test_adapter: bool = False,
+    ) -> None:
         self.repo = repo
         self.adapter = adapter
+        self.egress_policy = egress_policy
+        self.allow_unverified_test_adapter = allow_unverified_test_adapter
 
     def _build_compiled_context(
         self, envelope: MissionEnvelope, compiled_context: str | None
@@ -195,6 +237,15 @@ class AgentProposalService:
         timeout_seconds: int = 60,
         human_decision_requested: str | None = None,
         mission_unrecoverable_reason: str | None = None,
+        egress_policy: EgressPolicy | None = None,
+        provider: str = "",
+        endpoint: str = "",
+        purpose: str = "code_proposal",
+        operation: str = "propose",
+        authorization_ref: str = "",
+        expected_package_hash: str = "",
+        authenticated_principal: str = "",
+        materialize_workspace: bool = False,
     ) -> ProposalEvaluationResult:
         envelope = self.repo.get_mission_envelope(envelope_id)
         if envelope is None:
@@ -228,26 +279,148 @@ class AgentProposalService:
             decision_refs=list(envelope.decision_ids),
             memory_refs=list(envelope.knowledge_refs),
             model=model,
+            provider=provider,
+            endpoint=endpoint,
+            purpose=purpose,
+            operation=operation,
+            authorization_ref=authorization_ref,
+            expected_package_hash=expected_package_hash,
             timeout_seconds=timeout_seconds,
             repo_root=repo_root,
         )
         request_hash = compute_content_hash(req.model_dump(mode="json"))
 
-        # Chamada ao adapter ocorre fora de qualquer transação SQLite.
-        adapter_result: AgentProposalResult | None = None
-        technical_errors: list[str] = []
-        retryable = False
-        timed_out = False
+        active_policy = egress_policy or self.egress_policy
+        if active_policy is None and not self.allow_unverified_test_adapter:
+            active_policy = EgressPolicy(mode=EgressMode.LOCAL_ONLY)
+        ws_cleanup_root: Path | None = None
 
         try:
-            adapter_result = self.adapter.generate_proposal(req)
-        except TimeoutError as exc:
-            timed_out = True
-            retryable = True
-            technical_errors.append(f"Timeout ao aguardar agente externo: {exc}")
-        except Exception as exc:  # noqa: BLE001
-            retryable = True
-            technical_errors.append(f"Erro técnico no adaptador externo: {type(exc).__name__}: {exc}")
+            if active_policy is not None:
+                meta_fn = getattr(self.adapter, "effective_egress_metadata", None)
+                meta = meta_fn(req) if callable(meta_fn) else {}
+                eff_provider = str(meta.get("provider") or provider).strip()
+                eff_model = str(meta.get("model") or model).strip()
+                eff_endpoint = str(meta.get("endpoint") or endpoint).strip()
+                opencode_cfg = meta.get("opencode_config_json", "")
+
+                if provider.strip() and eff_provider and provider.strip() != eff_provider:
+                    raise EgressBlockedError(
+                        "effective_target_mismatch",
+                        "Provider solicitado diverge do provider efetivo do adaptador.",
+                    )
+                if endpoint.strip() and eff_endpoint:
+                    try:
+                        if normalize_endpoint(endpoint) != normalize_endpoint(eff_endpoint):
+                            raise EgressBlockedError(
+                                "effective_target_mismatch",
+                                "Endpoint solicitado diverge do endpoint efetivo do adaptador.",
+                            )
+                    except ValueError as exc:
+                        raise EgressBlockedError(
+                            "invalid_egress_target",
+                            "Endpoint inválido informado no despacho.",
+                        ) from exc
+
+                target = EgressTarget(
+                    provider=eff_provider,
+                    model=eff_model,
+                    endpoint=eff_endpoint,
+                    purpose=purpose,
+                    operation=operation,
+                    envelope_id=envelope.id,
+                    authenticated_principal=authenticated_principal,
+                    authorization_ref=authorization_ref,
+                )
+                package = EgressPackage(
+                    compiled_context=ctx_text,
+                    objective=envelope.objective,
+                    opencode_config_json=opencode_cfg,
+                )
+
+                policy_dec = evaluate_egress_policy(
+                    active_policy,
+                    target,
+                    package,
+                    db=self.repo.db,
+                    execution_ref=attempt_id,
+                )
+                if not policy_dec.allowed:
+                    raise EgressBlockedError(
+                        policy_dec.reason_code,
+                        f"Egresso bloqueado pela política: {policy_dec.reason_code}",
+                        policy_dec,
+                    )
+
+                if materialize_workspace and repo_root is not None:
+                    ws_cleanup_root = Path(tempfile.mkdtemp(prefix="cockpit_egress_ws_"))
+                    ws_dir = ws_cleanup_root / "workspace"
+                    try:
+                        manifest = materialize_isolated_workspace(
+                            repo_root,
+                            envelope.base_ref,
+                            ws_dir,
+                            envelope=envelope,
+                            egress_policy=active_policy,
+                            inspect_secrets=True,
+                        )
+                    except WorkspaceIsolationError as exc:
+                        raise EgressBlockedError(
+                            "workspace_materialization_failed",
+                            f"Falha na materialização/inspeção do workspace: {exc}",
+                        ) from exc
+
+                    if not verify_workspace_bytes_integrity(manifest):
+                        raise EgressBlockedError(
+                            "workspace_integrity_failed",
+                            "Falha de integridade dos bytes materializados do workspace.",
+                        )
+
+                    package = EgressPackage(
+                        compiled_context=ctx_text,
+                        objective=envelope.objective,
+                        opencode_config_json=opencode_cfg,
+                        excluded_paths=manifest.excluded_paths,
+                        extra_payload={"workspace_manifest_hash": manifest.manifest_hash},
+                    )
+
+                sealed = verify_sealed_egress(
+                    self.repo.db,
+                    policy=active_policy,
+                    target=target,
+                    package=package,
+                    expected_package_hash=expected_package_hash or None,
+                    execution_ref=attempt_id,
+                )
+                if not sealed.allowed:
+                    raise EgressBlockedError(
+                        sealed.reason_code,
+                        f"Egresso bloqueado pelo Selo Real: {sealed.reason_code}",
+                        sealed,
+                    )
+                _ = compute_egress_package_hash(package, target)
+
+            # Chamada ao adapter ocorre fora de qualquer transação SQLite e somente após o Dispatch Gate.
+            adapter_result: AgentProposalResult | None = None
+            technical_errors: list[str] = []
+            retryable = False
+            timed_out = False
+
+            try:
+                adapter_result = self.adapter.generate_proposal(req)
+            except TimeoutError as exc:
+                timed_out = True
+                retryable = True
+                technical_errors.append(f"Timeout ao aguardar agente externo: {redact_secrets(str(exc))}")
+            except Exception as exc:  # noqa: BLE001
+                retryable = True
+                technical_errors.append(
+                    f"Erro técnico no adaptador externo: {type(exc).__name__}: {redact_secrets(str(exc))}"
+                )
+        finally:
+            if ws_cleanup_root is not None:
+                with contextlib.suppress(OSError):
+                    _cleanup_workspace_dir(ws_cleanup_root)
 
         verified: list[str] = []
         unverified: list[str] = []
