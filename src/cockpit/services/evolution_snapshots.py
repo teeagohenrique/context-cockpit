@@ -22,6 +22,12 @@ from cockpit.domain.models import (
 )
 from cockpit.domain.security import detect_secrets
 from cockpit.repositories.store import CockpitRepository
+from cockpit.services.egress_governance import EgressDecision
+from cockpit.services.observability_correlation import (
+    ProposalAttemptRecord,
+    RunSkillUsageRecord,
+)
+from cockpit.services.observability_summary import compute_observability_summary
 
 
 class EvolutionSnapshotError(ValueError):
@@ -51,7 +57,20 @@ def _compute_metrics(
     envelopes: list[MissionEnvelope],
     executions: list[MissionExecutionRecord],
     integrations: list[WorkspaceIntegrationRecord],
+    attempts: list[ProposalAttemptRecord] | None = None,
+    egress_decisions: list[EgressDecision] | None = None,
+    skill_usages: list[RunSkillUsageRecord] | None = None,
+    *,
+    project_id: str = "",
 ) -> dict[str, int]:
+    obs = compute_observability_summary(
+        project_id=project_id,
+        attempts=attempts or [],
+        egress_decisions=egress_decisions or [],
+        executions=executions,
+        integrations=integrations,
+        skill_usages=skill_usages or [],
+    )
     return {
         "decisions_total": len(decisions),
         "decisions_approved": sum(
@@ -102,6 +121,16 @@ def _compute_metrics(
         "integrations_outcome_unknown": sum(
             1 for i in integrations if i.status == IntegrationStatus.OUTCOME_UNKNOWN
         ),
+        "attempts_total": obs.attempts_total,
+        "attempts_attempt_1_eligible": obs.attempts_attempt_1_eligible,
+        "attempts_attempt_1_valid": obs.attempts_attempt_1_valid,
+        "egress_allowed_total": obs.egress_allowed_count,
+        "egress_denied_total": obs.egress_denied_count,
+        "egress_orphan_post_egress_total": obs.egress_orphan_post_egress_count,
+        "exec_correlated_total": obs.exec_correlated_count,
+        "exec_uncorrelated_direct_total": obs.exec_uncorrelated_direct_count,
+        "exec_legacy_pre_020_total": obs.exec_legacy_pre_020_count,
+        "skill_usages_total": obs.skill_usage_count,
     }
 
 
@@ -112,6 +141,9 @@ def _build_canonical_state(
     envelopes: list[MissionEnvelope],
     executions: list[MissionExecutionRecord],
     integrations: list[WorkspaceIntegrationRecord],
+    attempts: list[ProposalAttemptRecord] | None = None,
+    egress_decisions: list[EgressDecision] | None = None,
+    skill_usages: list[RunSkillUsageRecord] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Extrai apenas metadados/IDs/status (nunca stdout, stderr ou diff_text bruto)."""
     return {
@@ -183,6 +215,45 @@ def _build_canonical_state(
             }
             for i in sorted(integrations, key=lambda item: item.id)
         ],
+        "proposal_attempts": [
+            {
+                "attempt_id": a.attempt_id,
+                "trace_id": a.trace_id,
+                "envelope_id": a.envelope_id,
+                "attempt_number": a.attempt_number,
+                "outcome_status": a.outcome_status.value,
+                "duration_source": a.duration_source.value,
+                "tokens_source": a.tokens_source.value,
+                "cost_source": a.cost_source.value,
+                "ndjson_step_count": a.ndjson_step_count,
+            }
+            for a in sorted(attempts or [], key=lambda item: item.attempt_id)
+        ],
+        "egress_decisions": [
+            {
+                "decision_id": d.decision_id,
+                "envelope_id": d.envelope_id,
+                "mode": d.mode.value,
+                "allowed": d.allowed,
+                "reason_code": d.reason_code,
+                "execution_ref": d.execution_ref,
+            }
+            for d in sorted(egress_decisions or [], key=lambda item: item.decision_id)
+        ],
+        "run_skill_usages": [
+            {
+                "id": u.id,
+                "trace_id": u.trace_id,
+                "envelope_id": u.envelope_id,
+                "attempt_id": u.attempt_id,
+                "execution_id": u.execution_id,
+                "skill_id": u.skill_id,
+                "skill_commit_sha": u.skill_commit_sha,
+                "skill_content_hash": u.skill_content_hash,
+                "usage_source": u.usage_source.value,
+            }
+            for u in sorted(skill_usages or [], key=lambda item: item.id)
+        ],
     }
 
 
@@ -223,12 +294,32 @@ class EvolutionSnapshotService:
             envelopes: list[MissionEnvelope],
             executions: list[MissionExecutionRecord],
             integrations: list[WorkspaceIntegrationRecord],
+            attempts: list[ProposalAttemptRecord],
+            egress_decisions: list[EgressDecision],
+            skill_usages: list[RunSkillUsageRecord],
         ) -> EvolutionSnapshot:
             metrics = _compute_metrics(
-                decisions, memories, plans, envelopes, executions, integrations
+                decisions,
+                memories,
+                plans,
+                envelopes,
+                executions,
+                integrations,
+                attempts,
+                egress_decisions,
+                skill_usages,
+                project_id=project_id,
             )
             state = _build_canonical_state(
-                decisions, memories, plans, envelopes, executions, integrations
+                decisions,
+                memories,
+                plans,
+                envelopes,
+                executions,
+                integrations,
+                attempts,
+                egress_decisions,
+                skill_usages,
             )
             snap = EvolutionSnapshot(
                 project_id=project_id,
@@ -252,7 +343,12 @@ class EvolutionSnapshotService:
         return self.repo.list_evolution_snapshots(project_id)
 
     def verify_snapshot(self, snapshot_id: str) -> EvolutionSnapshot:
-        snap = self.repo.get_evolution_snapshot(snapshot_id)
+        try:
+            snap = self.repo.get_evolution_snapshot(snapshot_id)
+        except ValueError as exc:
+            raise SnapshotIntegrityError(
+                f"Integridade comprometida: metrics_json inválido em {snapshot_id!r}."
+            ) from exc
         if snap is None:
             raise SnapshotNotFoundError(f"Snapshot {snapshot_id!r} não encontrado.")
         if not snap.verify_integrity():
@@ -281,10 +377,19 @@ class EvolutionSnapshotService:
                 "Snapshots pertencem a outro projeto; comparação cruzada proibida."
             )
 
-        all_metric_keys = sorted(set(from_snap.metrics) | set(to_snap.metrics))
+        for snap_label, snap in (("from_snapshot", from_snap), ("to_snapshot", to_snap)):
+            for metric_key, metric_val in snap.metrics.items():
+                if not isinstance(metric_val, int) or isinstance(metric_val, bool):
+                    raise SnapshotIntegrityError(
+                        f"Métrica inválida em {snap_label} ({snap.id}): "
+                        f"{metric_key}={metric_val!r}."
+                    )
+
+        common_metric_keys = sorted(set(from_snap.metrics) & set(to_snap.metrics))
+        uncomparable_metric_keys = sorted(set(from_snap.metrics) ^ set(to_snap.metrics))
         summary_deltas = {
-            k: to_snap.metrics.get(k, 0) - from_snap.metrics.get(k, 0)
-            for k in all_metric_keys
+            k: to_snap.metrics[k] - from_snap.metrics[k]
+            for k in common_metric_keys
         }
 
         dimension_keys = (
@@ -294,13 +399,17 @@ class EvolutionSnapshotService:
             "mission_envelopes",
             "mission_executions",
             "workspace_integrations",
+            "proposal_attempts",
+            "egress_decisions",
+            "run_skill_usages",
         )
         dimensions = {
             dim: self._diff_dimension(
-                from_snap.state.get(dim, []),
-                to_snap.state.get(dim, []),
+                from_snap.state[dim],
+                to_snap.state[dim],
             )
             for dim in dimension_keys
+            if dim in from_snap.state and dim in to_snap.state
         }
 
         decisions_changed = self._diff_decisions(
@@ -367,6 +476,7 @@ class EvolutionSnapshotService:
             from_version=from_snap.version,
             to_version=to_snap.version,
             summary_deltas=summary_deltas,
+            uncomparable_metric_keys=uncomparable_metric_keys,
             dimensions=dimensions,
             improvements=improvements,
             regressions=regressions,
@@ -376,8 +486,11 @@ class EvolutionSnapshotService:
     def _diff_dimension(
         before: list[dict[str, Any]], after: list[dict[str, Any]]
     ) -> dict[str, list[Any]]:
-        b_map = {item["id"]: item for item in before}
-        a_map = {item["id"]: item for item in after}
+        def _item_id(item: dict[str, Any]) -> str:
+            return str(item.get("id") or item.get("attempt_id") or item.get("decision_id"))
+
+        b_map = {_item_id(item): item for item in before}
+        a_map = {_item_id(item): item for item in after}
         added = sorted(set(a_map) - set(b_map))
         removed = sorted(set(b_map) - set(a_map))
         changed = [

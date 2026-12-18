@@ -16,6 +16,7 @@ from cockpit.services.evolution_snapshots import (
     SnapshotScopeError,
     SnapshotValidationError,
 )
+from cockpit.services.observability_summary import compute_observability_summary
 from cockpit.services.operational_signals import (
     OperationalSignalService,
     SignalConflictError,
@@ -140,5 +141,22 @@ def create_evolution_router(repo: CockpitRepository) -> APIRouter:
         except SignalValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return rec_dec.model_dump()
+
+    @router.get("/api/projects/{project_id}/observability")
+    def get_project_observability(project_id: str) -> dict[str, Any]:
+        if repo.get_project(project_id) is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Projeto {project_id!r} não encontrado.",
+            )
+        summary = compute_observability_summary(
+            project_id=project_id,
+            attempts=repo.list_proposal_attempts(project_id),
+            egress_decisions=repo.list_egress_decisions(project_id),
+            executions=repo.list_mission_executions(project_id),
+            integrations=repo.list_workspace_integrations(project_id),
+            skill_usages=repo.list_run_skill_usages(project_id),
+        )
+        return summary.model_dump()
 
     return router

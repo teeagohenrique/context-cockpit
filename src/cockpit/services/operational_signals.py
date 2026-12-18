@@ -30,6 +30,8 @@ from cockpit.services.evolution_snapshots import (
     EvolutionSnapshotError,
     EvolutionSnapshotService,
 )
+from cockpit.services.observability_correlation import AttemptOutcomeStatus
+from cockpit.services.observability_summary import compute_observability_summary
 from cockpit.services.planner import (
     ControlledPlannerService,
     PlanningBudgetError,
@@ -80,6 +82,18 @@ class OperationalSignalService:
         integrations = self.repo.list_workspace_integrations(project_id)
         snapshots = self.repo.list_evolution_snapshots(project_id)
         history = self.repo.list_recommendation_decisions(project_id)
+        attempts = self.repo.list_proposal_attempts(project_id)
+        egress_decisions = self.repo.list_egress_decisions(project_id)
+        skill_usages = self.repo.list_run_skill_usages(project_id)
+
+        obs_summary = compute_observability_summary(
+            project_id=project_id,
+            attempts=attempts,
+            egress_decisions=egress_decisions,
+            executions=executions,
+            integrations=integrations,
+            skill_usages=skill_usages,
+        )
 
         coverage = {
             "decisions_evaluated": len(decisions),
@@ -89,6 +103,9 @@ class OperationalSignalService:
             "executions_evaluated": len(executions),
             "integrations_evaluated": len(integrations),
             "snapshots_evaluated": len(snapshots),
+            "proposal_attempts_evaluated": len(attempts),
+            "egress_decisions_evaluated": len(egress_decisions),
+            "skill_usages_evaluated": len(skill_usages),
         }
 
         signals: list[OperationalSignal] = []
@@ -372,6 +389,99 @@ class OperationalSignalService:
             except EvolutionSnapshotError:
                 pass
 
+        # 5b. Anomalia real de egresso: decisões allowed=1 sem tentativa correlata
+        if obs_summary.egress_orphan_post_egress_count > 0:
+            valid_attempt_pairs = {
+                (att.envelope_id, att.attempt_id)
+                for att in attempts
+                if att.project_id == project_id
+            }
+            orphan_refs = sorted(
+                {
+                    dec.execution_ref
+                    for dec in egress_decisions
+                    if dec.allowed
+                    and dec.execution_ref is not None
+                    and bool(dec.execution_ref.strip())
+                    and (dec.envelope_id, dec.execution_ref) not in valid_attempt_pairs
+                }
+            )
+            _attach_signal_and_rec(
+                signal_code="egress_orphan_post_egress_detected",
+                category=SignalCategory.REQUIRED_WORK,
+                severity=SignalSeverity.HIGH,
+                title="Decisões de egresso permitido sem tentativa persistida",
+                explanation=(
+                    "Foram detectadas decisões de egresso permitido (allowed=1) com "
+                    "execution_ref sem registro correspondente em proposal_attempts."
+                ),
+                frequency=obs_summary.egress_orphan_post_egress_count,
+                recurrence=obs_summary.egress_orphan_post_egress_count,
+                impact="Quebra de rastreabilidade entre barreira de egresso e tentativa registrada.",
+                confidence=SignalConfidence.FACTUAL,
+                related_ids=orphan_refs,
+            )
+
+        # 5c. Heurística operacional provisória: baixa taxa de aprovação em attempt_number == 1
+        if (
+            obs_summary.attempts_attempt_1_eligible >= 3
+            and obs_summary.proposal_first_pass_rate is not None
+            and obs_summary.proposal_first_pass_rate < 0.5
+        ):
+            failed_first_ids = [
+                att.attempt_id
+                for att in attempts
+                if att.attempt_number == 1
+                and att.outcome_status
+                not in {
+                    AttemptOutcomeStatus.BLOCKED_PRE_EGRESS,
+                    AttemptOutcomeStatus.EGRESS_DENIED,
+                    AttemptOutcomeStatus.PROPOSAL_VALID,
+                }
+            ]
+            _attach_signal_and_rec(
+                signal_code="low_proposal_first_pass_rate",
+                category=SignalCategory.MONITORED_RISK,
+                severity=SignalSeverity.MEDIUM,
+                title="Taxa baixa de propostas válidas na primeira tentativa",
+                explanation=(
+                    f"Heurística operacional provisória: {obs_summary.attempts_attempt_1_valid}/"
+                    f"{obs_summary.attempts_attempt_1_eligible} tentativas elegíveis (attempt_number=1) "
+                    "resultaram em PROPOSAL_VALID. Sinaliza atenção operacional, não competência de agente."
+                ),
+                frequency=len(failed_first_ids),
+                recurrence=len(failed_first_ids),
+                impact="Maior necessidade de re-submissão antes da validação da proposta.",
+                confidence=SignalConfidence.HEURISTIC,
+                related_ids=failed_first_ids,
+            )
+
+        # 5d. Limitação de observabilidade: indisponibilidade de telemetria NDJSON em amostra limpa
+        clean_ndjson_sample = (
+            obs_summary.ndjson_clean_exec_reported_count
+            + obs_summary.ndjson_clean_exec_unavailable_count
+        )
+        if (
+            clean_ndjson_sample >= 3
+            and (obs_summary.ndjson_clean_exec_unavailable_count / clean_ndjson_sample) > 0.5
+        ):
+            _attach_signal_and_rec(
+                signal_code="ndjson_telemetry_unavailable_high",
+                category=SignalCategory.MONITORED_RISK,
+                severity=SignalSeverity.LOW,
+                title="Alta indisponibilidade de telemetria NDJSON do provedor",
+                explanation=(
+                    f"Limitação de observabilidade: {obs_summary.ndjson_clean_exec_unavailable_count}/"
+                    f"{clean_ndjson_sample} execuções limpas (ndjson_step_count <= 1) sem "
+                    "métricas PROVIDER_REPORTED. Não representa falha ou incompetência do agente."
+                ),
+                frequency=obs_summary.ndjson_clean_exec_unavailable_count,
+                recurrence=obs_summary.ndjson_clean_exec_unavailable_count,
+                impact="Visibilidade reduzida de consumo de tokens e custo reportado pelo provedor.",
+                confidence=SignalConfidence.FACTUAL,
+                related_ids=[],
+            )
+
         # 6. Estado explícito no_work_needed contextualizado à cobertura avaliada
         if not signals:
             evaluated_total = sum(coverage.values())
@@ -381,7 +491,7 @@ class OperationalSignalService:
                 severity=SignalSeverity.INFO,
                 title="Nenhuma pendência operacional detectada no escopo avaliado",
                 explanation=(
-                    f"Avaliados {evaluated_total} registro(s) nas 7 dimensões "
+                    f"Avaliados {evaluated_total} registro(s) nas {len(coverage)} dimensões "
                     f"(decisões={coverage['decisions_evaluated']}, "
                     f"memórias={coverage['memories_evaluated']}, "
                     f"execuções={coverage['executions_evaluated']}, "

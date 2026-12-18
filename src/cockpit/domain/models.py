@@ -958,6 +958,7 @@ class EvolutionComparison(BaseModel):
     from_version: int
     to_version: int
     summary_deltas: dict[str, int] = Field(default_factory=dict)
+    uncomparable_metric_keys: list[str] = Field(default_factory=list)
     dimensions: dict[str, dict[str, list[Any]]] = Field(default_factory=dict)
     improvements: list[str] = Field(default_factory=list)
     regressions: list[str] = Field(default_factory=list)
