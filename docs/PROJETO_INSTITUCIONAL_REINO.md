@@ -14,7 +14,7 @@ Antes de propor novas capacidades, os seguintes fatos foram verificados diretame
 |---|---|
 | **Repositório e CI** | PR #20 (detecção de junctions/reparse points no Windows em `repo_root_guard.py`) e PR #21 (README bilíngue + docs) integrados na `main`; Release `v0.6.2` publicada; workflows `CI`, `CodeQL` e `OpenSSF Scorecard` (`7.1/10`) aprovados. |
 | **Suítes de teste** | Backend: `405` itens no `pytest` (`403 passed, 2 skipped` no Windows; `>= 80%` cobertura no CI). Frontend: `17` suítes / `67` testes no Vitest. |
-| **Hardware local medido** | CPU com `8` threads lógicas; `7,88 GB` de RAM total (`0,73 GB` livres na medição); GPU `NVIDIA GeForce MX110` (`2048 MiB` / `2 GB` VRAM). **Decisão do Soberano:** não usar LLMs locais (`OFF`) nem alternância `ON ↔ OFF`; toda inteligência generativa roda **exclusivamente `ON` (nuvem)**, enquanto o processamento local é 100% determinístico em Python. |
+| **Hardware local medido** | CPU com `8` threads lógicas; `7,88 GB` de RAM total (`0,73 GB` livres na medição); GPU `NVIDIA GeForce MX110` (`2048 MiB` / `2 GB` VRAM). **Decisão operacional atual:** o Cockpit utiliza agentes generativos `ON` (nuvem) e processamento local determinístico. O suporte à execução de LLMs locais está fora do escopo atual, mas poderá ser reavaliado em fases futuras, mediante análise de viabilidade técnica, segurança e custos. Não existe fallback automático entre os modos `ON` e `OFF`; qualquer mudança de modalidade exige nova avaliação e autorização. |
 | **Autenticação local atual** | `api/session_auth.py` implementa `bootstrap_code` único em memória → cookie `HttpOnly; SameSite=Strict`, CSRF e `POST /api/session/logout`. `SessionContext.to_audit_dict()` (chamado em `api/app.py` e `api/l3_routes.py`) separa `declared_actor` e `authenticated_principal`, mantendo `human_confirmation_evidence = None` até haver canal independente de confirmação humana. |
 
 ---
@@ -59,7 +59,7 @@ Antes de propor novas capacidades, os seguintes fatos foram verificados diretame
 
 ## 2. População Híbrida, Identidade e Censo
 
-Nem todo habitante é um LLM. Na v1 do Reino, descartamos LLMs locais e operamos exclusivamente com **duas naturezas** sob as mesmas regras constitucionais:
+Nem todo habitante é um LLM. No escopo operacional atual, operamos exclusivamente com **duas naturezas** sob as mesmas regras constitucionais (com possibilidade futura de reavaliar LLMs locais, sem compromisso de implementação agora):
 
 | Natureza | Como executa | Custo de LLM | Papel principal |
 |---|---|---|---|
@@ -134,8 +134,8 @@ Para decisões reservadas no **Gabinete do Soberano** (integração de patch, li
 1. O Control Plane prepara o pacote exato e calcula `payload_hash` (conteúdo, escopo e parâmetros).
 2. O Gabinete exibe o pacote e o prefixo do `payload_hash` ao Soberano.
 3. O Soberano confirma via sessão autenticada **digitando os primeiros caracteres do hash exibido na tela** — medida de **confirmação adicional contra clique reflexo**, e não prova criptográfica de identidade ou intenção.
-4. O backend grava o Selo Real com **identificador de uso único**, **TTL curto**, vínculo à sessão e ao `payload_hash`.
-5. Antes da execução, o Runtime revalida se o pacote mantém o mesmo `payload_hash`, se o selo não venceu e se ainda não foi consumido; qualquer divergência aborta com `409 Conflict`.
+4. O backend grava o Selo Real com **identificador de uso único**, **TTL curto**, vínculo ao **pacote completo**, à **sessão autenticada**, à **operação autorizada**, ao **seu escopo** e ao **`payload_hash`**.
+5. A verificação ocorre **imediatamente antes da execução ou integração**: o Runtime revalida se o pacote mantém o mesmo `payload_hash`, escopo e operação autorizada, se o selo não venceu e se ainda não foi consumido; qualquer divergência aborta com `409 Conflict`.
 
 **Testes de aceite do Selo Real:** reutilizar um selo falha; selo vencido falha; alterar o pacote depois do selo falha.
 
@@ -143,7 +143,7 @@ Para decisões reservadas no **Gabinete do Soberano** (integração de patch, li
 
 ## 5. Modelo de Execução (`Determinístico` + `ON` Cloud)
 
-Sem complexidade de alternância `ON ↔ OFF`: todo raciocínio generativo acontece **`ON` (nuvem)** sob governança de egresso, sustentado por habitantes **determinísticos locais** em Python:
+No escopo atual, todo raciocínio generativo acontece **`ON` (nuvem)** sob governança de egresso, sustentado por processamento **determinístico local** em Python. Não existe fallback automático entre os modos `ON` e `OFF`; qualquer mudança de modalidade futura exigirá nova avaliação e autorização:
 
 | Parâmetro | Execução Determinística (Local) | Agentes de IA (`ON` / `cloud_allowlisted`) |
 |---|---|---|
@@ -174,9 +174,11 @@ A classificação deve ser aplicada **antes da coleta, da compilação de contex
 
 ---
 
-## 6. Censo Inicial do Reino (11 Habitantes Determinísticos na `main` `7287373`)
+## 6. Censo Inicial do Reino (11 Unidades Funcionais Determinísticas Mapeadas na `main` `7287373`)
 
-Natureza de todos abaixo: **Determinístico (local, 0 tokens)**.
+Natureza de todas abaixo: **Determinístico (local, 0 tokens)**.
+
+> **Nota de rigor:** o fato de cada unidade abaixo estar associada a um módulo Python existente **não** comprova que ela já opere como unidade independente com ciclo de vida ou eventos próprios. Trata-se de **11 unidades funcionais determinísticas mapeadas** por responsabilidade, a serem confirmadas na Fase 3 antes de qualquer instrumentação individual.
 
 | # | Habitante | Módulo real (`src/cockpit/`) | Instituição |
 |---|---|---|---|
@@ -194,7 +196,7 @@ Natureza de todos abaixo: **Determinístico (local, 0 tokens)**.
 
 - **Incorporado:** `services/skill_resource_governance.py` atua como capacidade interna de **Segurança e Defesa**, sem identidade independente no Censo.
 - **Componente compartilhado:** `services/governance.py` permanece como biblioteca compartilhada de regras (aprovação, desambiguação, diff, hashes e segredos), sem ocupar posição artificial no Censo.
-- **Separação preservada:** `Arquivista de Memória` e `Compilador Real` permanecem distintos (guardar memória ≠ compilar contexto para uma missão), assim como `Executor` e `Integrador` (Art. III).
+- **Separação preservada:** `Arquivista de Memória` e `Compilador Real` permanecem distintos (guardar memória ≠ compilar contexto para uma missão), assim como `Executor` e `Integrador` (Art. III). Antes de instrumentar eventos na Fase 3, confirmar se cada uma das 11 unidades funcionais mapeadas realmente opera como unidade distinta e observável.
 
 ### Postos Planejados (sem implementação ativa ainda)
 - **Inteligência:** função institucional definida antes da criação de qualquer especialista: exploração de código, pesquisa arquitetural, diagnóstico de riscos e recomendações técnicas em modo consultivo (`read-only` / `proposal_only`). Permanece vago até existir a primeira ficha `agents/` e adaptador `ON` correspondente.
@@ -245,12 +247,14 @@ Hoje **nenhum** habitante emite `AgentRunEvent` (essa tabela/contrato ainda não
 - Não citar referências bibliográficas sem conferência direta de URL/DOI.
 - Não apresentar como ativo o que é posto planejado, nem confundir decodificação estruturada com correção semântica.
 
-### Sequência de Trabalho (seguindo as etapas técnicas do Cockpit)
+### Sequência de Trabalho (planejamento futuro — não substitui o Roadmap técnico)
+
+> **Aviso de escopo:** a sequência abaixo registra apenas a **direção futura** para o Reino; **não** substitui o `ROADMAP.md` técnico do Context Cockpit nem autoriza antecipar a implementação de código ou a criação de agentes. O projeto continua seguindo seu planejamento técnico normal.
 
 | Fase | Foco | Critério de conclusão |
 |---|---|---|
-| **Fase 0–1 (atual)** | Base `7287373` verificada + consolidação deste documento (`PROJETO_INSTITUCIONAL_REINO.md`, PR #22) | Visão UI-only, Constituição, Censo de 11 habitantes e fluxo-alvo alinhados |
+| **Fase 0–1 (atual)** | Base `7287373` verificada + consolidação deste documento (`PROJETO_INSTITUCIONAL_REINO.md`, PR #22) | Visão UI-only, Constituição, 11 unidades funcionais mapeadas e fluxo-alvo alinhados |
 | **Fase 2 — Segurança `ON` (Etapa 6.3)** | Câmaras de Sigilo (*fail-closed*: não classificado = Restrita, aplicadas antes da coleta, compilação e envio), exclusão física de `forbidden_paths` e inspeção pré-egresso | Arquivo sem classificação nunca aparece em payload enviado a agente `ON` |
-| **Fase 3 — Eventos e Selo Real** | `AgentRunEvent` atômico com cadeia de hashes (e política contra truncamento/reescrita/backup antigo), instrumentação dos 11 habitantes e Selo Real (TTL, uso único, prefixo do hash) | Todos os testes de aceite de atomicidade, cadeia de hashes e Selo Real passando no `pytest` |
+| **Fase 3 — Eventos e Selo Real** | `AgentRunEvent` atômico com cadeia de hashes (e política contra truncamento/reescrita/backup antigo), instrumentação das 11 unidades funcionais mapeadas e Selo Real (TTL, uso único, prefixo do hash, vínculo ao pacote/sessão/operação/escopo) | Todos os testes de aceite de atomicidade, cadeia de hashes e Selo Real passando no `pytest` |
 | **Fase 4 — Experiência do Reino (UI)** | Organizar o frontend em Observatório Real, Censo, Organograma, Diário, Gabinete, Infraestrutura (cota diária por harness) e Dupla Lente lendo apenas registros reais | Cada tela respondendo a uma pergunta clara sobre dados reais, sem antecipar agentes fictícios |
 | **Fase 5 — Primeiros Agentes `ON` + Piloto Pareado** | Primeiras fichas `agents/` em modo `ON` + **piloto pareado (6 pares)** comparando agente único vs. delegação (tokens, retrabalho, sucesso), com metas/limiares pré-registrados e resultado possível `"inconclusivo"` | Piloto exploratório para estimar resultados e orientar experimentos maiores (não tratado como evidência estatística definitiva) |
