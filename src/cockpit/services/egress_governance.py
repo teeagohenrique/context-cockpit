@@ -476,9 +476,9 @@ def _is_expired(expires_at: str, now_iso: str) -> bool:
     try:
         exp_dt = datetime.fromisoformat(expires_at)
         now_dt = datetime.fromisoformat(now_iso)
-    except ValueError:
+        return exp_dt <= now_dt
+    except (ValueError, TypeError):
         return True
-    return exp_dt <= now_dt
 
 
 def verify_sealed_egress(

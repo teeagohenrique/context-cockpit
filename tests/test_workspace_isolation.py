@@ -12,6 +12,7 @@ import pytest
 
 from cockpit.domain.enums import MissionEnvelopeStatus
 from cockpit.domain.models import MissionEnvelope
+from cockpit.services.egress_governance import EgressMode, EgressPolicy
 from cockpit.services.workspace_isolation import (
     ScopeEnforcementError,
     WorkspaceContainmentViolation,
@@ -21,6 +22,7 @@ from cockpit.services.workspace_isolation import (
     inspect_workspace_changes,
     is_within_path,
     materialize_isolated_workspace,
+    verify_workspace_bytes_integrity,
 )
 
 
@@ -324,3 +326,99 @@ def test_manifest_integrity_cross_mission_and_truncated_diff_rejected(tmp_path: 
     assert res_trunc.patch_discarded is True
     assert res_trunc.diff_truncated is True
     assert res_trunc.unified_diff == ""
+
+
+def test_materialize_physically_excludes_forbidden_and_cloud_restricted_paths(
+    tmp_path: Path,
+) -> None:
+    repo = _init_sample_repo(tmp_path)
+    (repo / "docs").mkdir()
+    (repo / "docs" / "internal.md").write_text("interno\n", encoding="utf-8")
+    (repo / "secrets.env").write_text("KEY=val\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "add sensitive"], check=True)
+
+    env = _authorized_envelope(
+        allowed_write_paths=["src/pkg"],
+        forbidden_paths=["secrets.env"],
+    )
+
+    # LOCAL_ONLY: exclui forbidden_paths fisicamente, mantém restricted_paths
+    ws_local = tmp_path / "ws_local"
+    policy_local = EgressPolicy(
+        mode=EgressMode.LOCAL_ONLY,
+        restricted_paths=("docs/internal.md",),
+    )
+    m_local = materialize_isolated_workspace(
+        repo, "HEAD", ws_local, envelope=env, egress_policy=policy_local
+    )
+    assert not (ws_local / "secrets.env").exists()
+    assert (ws_local / "docs" / "internal.md").exists()
+    assert "secrets.env" in m_local.excluded_paths
+    assert "docs/internal.md" not in m_local.excluded_paths
+
+    # CLOUD_ALLOWLISTED: exclui forbidden_paths E restricted_paths fisicamente
+    ws_cloud = tmp_path / "ws_cloud"
+    policy_cloud = EgressPolicy(
+        mode=EgressMode.CLOUD_ALLOWLISTED,
+        allowed_providers=("anthropic",),
+        allowed_models=("claude-sonnet-4-5",),
+        allowed_endpoints=("https://api.anthropic.com/v1/messages",),
+        restricted_paths=("docs/internal.md",),
+    )
+    m_cloud = materialize_isolated_workspace(
+        repo, "HEAD", ws_cloud, envelope=env, egress_policy=policy_cloud
+    )
+    assert not (ws_cloud / "secrets.env").exists()
+    assert not (ws_cloud / "docs" / "internal.md").exists()
+    assert set(m_cloud.excluded_paths) == {"docs/internal.md", "secrets.env"}
+    assert verify_workspace_bytes_integrity(m_cloud) is True
+
+
+def test_materialize_fails_closed_and_cleans_up_on_secret_or_scanner_error(
+    tmp_path: Path,
+) -> None:
+    repo = _init_sample_repo(tmp_path)
+    fake_secret = "sk-" + ("Z9y8X7w6V5" * 3)
+    (repo / "src" / "pkg" / "leaked.py").write_text(
+        f"API_KEY = '{fake_secret}'\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "add secret"], check=True)
+
+    ws = tmp_path / "ws_secret"
+    with pytest.raises(WorkspaceMaterializationError, match="Segredo detectado") as exc_info:
+        materialize_isolated_workspace(repo, "HEAD", ws, inspect_secrets=True)
+    assert fake_secret not in str(exc_info.value)
+    assert not ws.exists()
+
+    def broken_scanner(_val: object, _field: str) -> list[object]:
+        raise RuntimeError("scanner crashed")
+
+    ws_err = tmp_path / "ws_err"
+    with pytest.raises(WorkspaceMaterializationError, match="Falha na inspeção de segredos"):
+        materialize_isolated_workspace(
+            repo, "HEAD", ws_err, inspect_secrets=True, secret_scanner=broken_scanner
+        )
+    assert not ws_err.exists()
+
+
+def test_verify_workspace_bytes_integrity_detects_tampering_and_extra_files(
+    tmp_path: Path,
+) -> None:
+    repo = _init_sample_repo(tmp_path)
+    ws = tmp_path / "ws_bytes"
+    manifest = materialize_isolated_workspace(repo, "HEAD", ws)
+    assert verify_workspace_bytes_integrity(manifest) is True
+    mod_file = ws / "src" / "pkg" / "mod.py"
+    orig_bytes = mod_file.read_bytes()
+
+    # 1. Mutação de 1 byte no arquivo materializado -> detectada
+    mod_file.write_text("def hello():\n    return 'tampered'\n", encoding="utf-8")
+    assert verify_workspace_bytes_integrity(manifest) is False
+
+    # 2. Restaura e adiciona arquivo extra não previsto no manifesto -> detectado
+    mod_file.write_bytes(orig_bytes)
+    assert verify_workspace_bytes_integrity(manifest) is True
+    (ws / "extra.txt").write_text("injected", encoding="utf-8")
+    assert verify_workspace_bytes_integrity(manifest) is False
