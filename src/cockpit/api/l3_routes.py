@@ -30,7 +30,11 @@ from cockpit.harness import (
     resolve_harness_paths_from_env,
 )
 from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
-from cockpit.services.agent_proposal import AgentProposalService
+from cockpit.services.agent_proposal import (
+    AgentProposalService,
+    EgressBlockedError,
+)
+from cockpit.services.egress_governance import EgressMode, EgressPolicy
 from cockpit.services.mission_envelope import (
     EnvelopeIntegrityError,
     EnvelopeNotFoundError,
@@ -43,6 +47,7 @@ from cockpit.services.mission_executor import (
     ExecutionPreconditionError,
     MissionExecutorService,
 )
+from cockpit.services.opencode_adapter import OpenCodeAdapter
 from cockpit.services.operational_feedback import (
     FeedbackDuplicateError,
     FeedbackNotFoundError,
@@ -86,6 +91,13 @@ class ProposeEnvelopeRequest(BaseModel):
     compiled_context: str | None = None
     repo_root: str | None = None
     timeout_seconds: int = Field(default=60, ge=1, le=300)
+    provider: str = ""
+    endpoint: str = ""
+    purpose: str = "code_proposal"
+    operation: str = "propose"
+    authorization_ref: str = ""
+    expected_package_hash: str = ""
+    materialize_workspace: bool = False
 
 
 class ExecuteEnvelopeRequest(BaseModel):
@@ -236,7 +248,13 @@ def create_l3_router(
             if body.repo_root
             else None
         )
-        svc = AgentProposalService(repo, adapter)
+        active_policy = getattr(request.app.state, "egress_policy", None)
+        if active_policy is None and isinstance(adapter, OpenCodeAdapter):
+            active_policy = EgressPolicy(mode=EgressMode.LOCAL_ONLY)
+        session_ctx = getattr(request.state, "session_ctx", None)
+        principal = session_ctx.authenticated_principal if session_ctx is not None else ""
+
+        svc = AgentProposalService(repo, adapter, egress_policy=active_policy)
         try:
             res = svc.generate_and_evaluate_proposal(
                 envelope_id,
@@ -244,7 +262,27 @@ def create_l3_router(
                 compiled_context=body.compiled_context,
                 repo_root=repo_path,
                 timeout_seconds=body.timeout_seconds,
+                provider=body.provider,
+                endpoint=body.endpoint,
+                purpose=body.purpose,
+                operation=body.operation,
+                authorization_ref=body.authorization_ref,
+                expected_package_hash=body.expected_package_hash,
+                authenticated_principal=principal,
+                materialize_workspace=body.materialize_workspace,
             )
+        except EgressBlockedError as exc:
+            status_code = (
+                409
+                if exc.reason_code
+                in {
+                    "egress_package_hash_mismatch",
+                    "egress_authorization_already_consumed",
+                    "egress_authorization_expired",
+                }
+                else 403
+            )
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
         except EnvelopeNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (EnvelopeStateError, EnvelopeIntegrityError, ConcurrentModificationError) as exc:
