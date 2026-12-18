@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import os
 import tempfile
+import time
+import unicodedata
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
@@ -44,6 +46,13 @@ from cockpit.services.mission_envelope import (
     EnvelopeValidationError,
     normalize_workspace_relpath,
     paths_overlap,
+)
+from cockpit.services.observability_correlation import (
+    AttemptOutcomeStatus,
+    DurationSource,
+    MetricSource,
+    ProposalAttemptRecord,
+    record_proposal_attempt,
 )
 from cockpit.services.workspace_isolation import (
     WorkspaceIsolationError,
@@ -93,6 +102,8 @@ class ProposalEvaluationResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     attempt_id: str
+    trace_id: str
+    attempt_number: int
     project_id: str
     mission_id: str
     envelope_id: str
@@ -117,6 +128,67 @@ class ProposalEvaluationResult(BaseModel):
     evidence_id: str | None = None
     adapter_result: AgentProposalResult | None = None
     human_summary: dict[str, Any] = Field(default_factory=dict)
+
+
+def _normalize_trace_id(trace_id: str | None) -> str:
+    if trace_id is None:
+        return new_id("trc")
+    if not isinstance(trace_id, str):
+        raise ValueError("trace_id deve ser uma string válida.")
+    cleaned = trace_id.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 128
+        or any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in cleaned)
+    ):
+        raise ValueError(
+            "trace_id inválido: deve ter 1..128 caracteres sem NUL, controle ou espaços internos."
+        )
+    return cleaned
+
+
+def _classify_attempt_outcome(
+    *,
+    proposal_valid: bool,
+    policy_exceptions: list[str],
+    adapter_result: AgentProposalResult | None,
+    mission_unrecoverable_reason: str | None,
+    human_decision_requested: str | None,
+) -> tuple[AttemptOutcomeStatus, bool | None]:
+    if proposal_valid:
+        return AttemptOutcomeStatus.PROPOSAL_VALID, True
+    if (
+        policy_exceptions
+        or mission_unrecoverable_reason
+        or human_decision_requested
+        or (
+            adapter_result is not None
+            and adapter_result.status
+            in {
+                AgentProposalStatus.SECRET_BLOCKED,
+                AgentProposalStatus.PROJECT_MUTATION_DETECTED,
+                AgentProposalStatus.CANCELLED,
+                AgentProposalStatus.TERMINATION_UNCONFIRMED,
+            }
+        )
+    ):
+        return AttemptOutcomeStatus.PROPOSAL_INVALID, False
+    if adapter_result is not None and adapter_result.status in {
+        AgentProposalStatus.AGENT_FAILED,
+        AgentProposalStatus.TIMED_OUT,
+    }:
+        return AttemptOutcomeStatus.ADAPTER_ERROR, None
+    if adapter_result is not None and (
+        adapter_result.status == AgentProposalStatus.INVALID_OUTPUT
+        or adapter_result.output_truncated
+        or (
+            adapter_result.status == AgentProposalStatus.PROPOSAL_READY
+            and adapter_result.proposed_plan is None
+            and not (adapter_result.proposed_patch_summary or "").strip()
+        )
+    ):
+        return AttemptOutcomeStatus.INVALID_OUTPUT, None
+    return AttemptOutcomeStatus.ADAPTER_ERROR, None
 
 
 def _is_symlink_or_reparse(path: Path) -> bool:
@@ -246,6 +318,7 @@ class AgentProposalService:
         expected_package_hash: str = "",
         authenticated_principal: str = "",
         materialize_workspace: bool = False,
+        trace_id: str | None = None,
     ) -> ProposalEvaluationResult:
         envelope = self.repo.get_mission_envelope(envelope_id)
         if envelope is None:
@@ -264,7 +337,7 @@ class AgentProposalService:
 
         expected_status = envelope.status
         expected_hash = envelope.envelope_hash
-        attempt_id = new_id("prp")
+        effective_trace_id = _normalize_trace_id(trace_id)
         ctx_text = self._build_compiled_context(envelope, compiled_context)
         context_hash = compute_content_hash(ctx_text)
 
@@ -289,116 +362,172 @@ class AgentProposalService:
             repo_root=repo_root,
         )
         request_hash = compute_content_hash(req.model_dump(mode="json"))
+        attempt_id = new_id("prp")
+        started_at = utc_now_iso()
+        started_ns = time.monotonic_ns()
 
         active_policy = egress_policy or self.egress_policy
         if active_policy is None and not self.allow_unverified_test_adapter:
             active_policy = EgressPolicy(mode=EgressMode.LOCAL_ONLY)
         ws_cleanup_root: Path | None = None
+        policy_dec: EgressDecision | None = None
+        sealed_dec: EgressDecision | None = None
+        eff_provider = provider.strip()
+        eff_model = model.strip()
+        eff_egress_mode = active_policy.mode.value if active_policy is not None else None
+        fallback_adapter_name = (
+            getattr(self.adapter, "adapter_name", None) or type(self.adapter).__name__
+        )
 
         try:
-            if active_policy is not None:
-                meta_fn = getattr(self.adapter, "effective_egress_metadata", None)
-                meta = meta_fn(req) if callable(meta_fn) else {}
-                eff_provider = str(meta.get("provider") or provider).strip()
-                eff_model = str(meta.get("model") or model).strip()
-                eff_endpoint = str(meta.get("endpoint") or endpoint).strip()
-                opencode_cfg = meta.get("opencode_config_json", "")
+            try:
+                if active_policy is not None:
+                    meta_fn = getattr(self.adapter, "effective_egress_metadata", None)
+                    meta = meta_fn(req) if callable(meta_fn) else {}
+                    eff_provider = str(meta.get("provider") or provider).strip()
+                    eff_model = str(meta.get("model") or model).strip()
+                    eff_endpoint = str(meta.get("endpoint") or endpoint).strip()
+                    opencode_cfg = meta.get("opencode_config_json", "")
 
-                if provider.strip() and eff_provider and provider.strip() != eff_provider:
-                    raise EgressBlockedError(
-                        "effective_target_mismatch",
-                        "Provider solicitado diverge do provider efetivo do adaptador.",
-                    )
-                if endpoint.strip() and eff_endpoint:
-                    try:
-                        if normalize_endpoint(endpoint) != normalize_endpoint(eff_endpoint):
+                    if provider.strip() and eff_provider and provider.strip() != eff_provider:
+                        raise EgressBlockedError(
+                            "effective_target_mismatch",
+                            "Provider solicitado diverge do provider efetivo do adaptador.",
+                        )
+                    if endpoint.strip() and eff_endpoint:
+                        try:
+                            if normalize_endpoint(endpoint) != normalize_endpoint(eff_endpoint):
+                                raise EgressBlockedError(
+                                    "effective_target_mismatch",
+                                    "Endpoint solicitado diverge do endpoint efetivo do adaptador.",
+                                )
+                        except ValueError as exc:
                             raise EgressBlockedError(
-                                "effective_target_mismatch",
-                                "Endpoint solicitado diverge do endpoint efetivo do adaptador.",
-                            )
-                    except ValueError as exc:
-                        raise EgressBlockedError(
-                            "invalid_egress_target",
-                            "Endpoint inválido informado no despacho.",
-                        ) from exc
+                                "invalid_egress_target",
+                                "Endpoint inválido informado no despacho.",
+                            ) from exc
 
-                target = EgressTarget(
-                    provider=eff_provider,
-                    model=eff_model,
-                    endpoint=eff_endpoint,
-                    purpose=purpose,
-                    operation=operation,
-                    envelope_id=envelope.id,
-                    authenticated_principal=authenticated_principal,
-                    authorization_ref=authorization_ref,
-                )
-                package = EgressPackage(
-                    compiled_context=ctx_text,
-                    objective=envelope.objective,
-                    opencode_config_json=opencode_cfg,
-                )
-
-                policy_dec = evaluate_egress_policy(
-                    active_policy,
-                    target,
-                    package,
-                    db=self.repo.db,
-                    execution_ref=attempt_id,
-                )
-                if not policy_dec.allowed:
-                    raise EgressBlockedError(
-                        policy_dec.reason_code,
-                        f"Egresso bloqueado pela política: {policy_dec.reason_code}",
-                        policy_dec,
+                    target = EgressTarget(
+                        provider=eff_provider,
+                        model=eff_model,
+                        endpoint=eff_endpoint,
+                        purpose=purpose,
+                        operation=operation,
+                        envelope_id=envelope.id,
+                        authenticated_principal=authenticated_principal,
+                        authorization_ref=authorization_ref,
                     )
-
-                if materialize_workspace and repo_root is not None:
-                    ws_cleanup_root = Path(tempfile.mkdtemp(prefix="cockpit_egress_ws_"))
-                    ws_dir = ws_cleanup_root / "workspace"
-                    try:
-                        manifest = materialize_isolated_workspace(
-                            repo_root,
-                            envelope.base_ref,
-                            ws_dir,
-                            envelope=envelope,
-                            egress_policy=active_policy,
-                            inspect_secrets=True,
-                        )
-                    except WorkspaceIsolationError as exc:
-                        raise EgressBlockedError(
-                            "workspace_materialization_failed",
-                            f"Falha na materialização/inspeção do workspace: {exc}",
-                        ) from exc
-
-                    if not verify_workspace_bytes_integrity(manifest):
-                        raise EgressBlockedError(
-                            "workspace_integrity_failed",
-                            "Falha de integridade dos bytes materializados do workspace.",
-                        )
-
                     package = EgressPackage(
                         compiled_context=ctx_text,
                         objective=envelope.objective,
                         opencode_config_json=opencode_cfg,
-                        excluded_paths=manifest.excluded_paths,
-                        extra_payload={"workspace_manifest_hash": manifest.manifest_hash},
                     )
 
-                sealed = verify_sealed_egress(
-                    self.repo.db,
-                    policy=active_policy,
-                    target=target,
-                    package=package,
-                    expected_package_hash=expected_package_hash or None,
-                    execution_ref=attempt_id,
-                )
-                if not sealed.allowed:
-                    raise EgressBlockedError(
-                        sealed.reason_code,
-                        f"Egresso bloqueado pelo Selo Real: {sealed.reason_code}",
-                        sealed,
+                    policy_dec = evaluate_egress_policy(
+                        active_policy,
+                        target,
+                        package,
+                        db=self.repo.db,
+                        execution_ref=attempt_id,
                     )
-                _ = compute_egress_package_hash(package, target)
+                    if not policy_dec.allowed:
+                        raise EgressBlockedError(
+                            policy_dec.reason_code,
+                            f"Egresso bloqueado pela política: {policy_dec.reason_code}",
+                            policy_dec,
+                        )
+
+                    if materialize_workspace and repo_root is not None:
+                        ws_cleanup_root = Path(tempfile.mkdtemp(prefix="cockpit_egress_ws_"))
+                        ws_dir = ws_cleanup_root / "workspace"
+                        try:
+                            manifest = materialize_isolated_workspace(
+                                repo_root,
+                                envelope.base_ref,
+                                ws_dir,
+                                envelope=envelope,
+                                egress_policy=active_policy,
+                                inspect_secrets=True,
+                            )
+                        except WorkspaceIsolationError as exc:
+                            raise EgressBlockedError(
+                                "workspace_materialization_failed",
+                                f"Falha na materialização/inspeção do workspace: {exc}",
+                            ) from exc
+
+                        if not verify_workspace_bytes_integrity(manifest):
+                            raise EgressBlockedError(
+                                "workspace_integrity_failed",
+                                "Falha de integridade dos bytes materializados do workspace.",
+                            )
+
+                        package = EgressPackage(
+                            compiled_context=ctx_text,
+                            objective=envelope.objective,
+                            opencode_config_json=opencode_cfg,
+                            excluded_paths=manifest.excluded_paths,
+                            extra_payload={"workspace_manifest_hash": manifest.manifest_hash},
+                        )
+
+                    sealed_dec = verify_sealed_egress(
+                        self.repo.db,
+                        policy=active_policy,
+                        target=target,
+                        package=package,
+                        expected_package_hash=expected_package_hash or None,
+                        execution_ref=attempt_id,
+                    )
+                    if not sealed_dec.allowed:
+                        raise EgressBlockedError(
+                            sealed_dec.reason_code,
+                            f"Egresso bloqueado pelo Selo Real: {sealed_dec.reason_code}",
+                            sealed_dec,
+                        )
+                    _ = compute_egress_package_hash(package, target)
+            except EgressBlockedError as exc:
+                gate_outcome = (
+                    AttemptOutcomeStatus.EGRESS_DENIED
+                    if (
+                        (policy_dec is not None and not policy_dec.allowed)
+                        or (sealed_dec is not None and not sealed_dec.allowed)
+                    )
+                    else AttemptOutcomeStatus.BLOCKED_PRE_EGRESS
+                )
+                duration_ms = max(0, (time.monotonic_ns() - started_ns) // 1_000_000)
+                record_proposal_attempt(
+                    self.repo.db,
+                    ProposalAttemptRecord(
+                        attempt_id=attempt_id,
+                        trace_id=effective_trace_id,
+                        project_id=envelope.project_id,
+                        goal_id=envelope.goal_id,
+                        mission_id=envelope.mission_id,
+                        envelope_id=envelope.id,
+                        policy_egress_decision_id=(
+                            policy_dec.decision_id if policy_dec is not None else None
+                        ),
+                        sealed_egress_decision_id=(
+                            sealed_dec.decision_id if sealed_dec is not None else None
+                        ),
+                        authorization_ref=authorization_ref.strip() or None,
+                        egress_mode=eff_egress_mode,
+                        adapter_name=fallback_adapter_name,
+                        provider=eff_provider or None,
+                        model=eff_model or None,
+                        outcome_status=gate_outcome,
+                        proposal_valid=None,
+                        error_code=exc.reason_code,
+                        sanitized_error=redact_secrets(str(exc)),
+                        started_at=started_at,
+                        finished_at=utc_now_iso(),
+                        duration_ms=duration_ms,
+                        duration_source=DurationSource.MEASURED,
+                        tokens_source=MetricSource.UNAVAILABLE,
+                        cost_source=MetricSource.UNAVAILABLE,
+                        ndjson_step_count=0,
+                    ),
+                )
+                raise
 
             # Chamada ao adapter ocorre fora de qualquer transação SQLite e somente após o Dispatch Gate.
             adapter_result: AgentProposalResult | None = None
@@ -580,6 +709,61 @@ class AgentProposalService:
             "next_authorized_effect": next_effect.model_dump(mode="json"),
         }
 
+        outcome_status, outcome_valid = _classify_attempt_outcome(
+            proposal_valid=proposal_valid,
+            policy_exceptions=policy_exceptions,
+            adapter_result=adapter_result,
+            mission_unrecoverable_reason=mission_unrecoverable_reason,
+            human_decision_requested=human_decision_requested,
+        )
+        finished_at = utc_now_iso()
+        duration_ms = max(0, (time.monotonic_ns() - started_ns) // 1_000_000)
+        resolved_adapter_name = (
+            adapter_result.adapter_name
+            if adapter_result is not None and adapter_result.adapter_name
+            else fallback_adapter_name
+        )
+        raw_err = (
+            "; ".join(technical_errors)
+            if technical_errors
+            else ("; ".join(policy_exceptions) if policy_exceptions else None)
+        )
+        attempt_record = ProposalAttemptRecord(
+            attempt_id=attempt_id,
+            trace_id=effective_trace_id,
+            project_id=envelope.project_id,
+            goal_id=envelope.goal_id,
+            mission_id=envelope.mission_id,
+            envelope_id=envelope.id,
+            policy_egress_decision_id=policy_dec.decision_id if policy_dec is not None else None,
+            sealed_egress_decision_id=sealed_dec.decision_id if sealed_dec is not None else None,
+            authorization_ref=authorization_ref.strip() or None,
+            egress_mode=eff_egress_mode,
+            adapter_name=resolved_adapter_name,
+            provider=eff_provider or None,
+            model=eff_model or None,
+            outcome_status=outcome_status,
+            proposal_valid=outcome_valid,
+            governance_action=resolution_kind.value,
+            exit_code=adapter_result.exit_code if adapter_result is not None else None,
+            termination_state=(
+                adapter_result.termination_state if adapter_result is not None else None
+            ),
+            error_code=(
+                adapter_result.status.value
+                if adapter_result is not None and not proposal_valid
+                else ("timed_out" if timed_out else None)
+            ),
+            sanitized_error=redact_secrets(raw_err) if raw_err else None,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=duration_ms,
+            duration_source=DurationSource.MEASURED,
+            tokens_source=MetricSource.UNAVAILABLE,
+            cost_source=MetricSource.UNAVAILABLE,
+            ndjson_step_count=0,
+        )
+
         # Revalida estado e versão do envelope antes de persistir Evidence (sem transação longa)
         latest = self.repo.get_mission_envelope(envelope_id)
         if (
@@ -587,13 +771,19 @@ class AgentProposalService:
             or latest.status != expected_status
             or latest.envelope_hash != expected_hash
         ):
+            record_proposal_attempt(self.repo.db, attempt_record)
             raise ConcurrentModificationError(
                 f"MissionEnvelope {envelope_id} sofreu alteração concorrente durante a chamada ao agente."
             )
 
+        persisted_attempt = record_proposal_attempt(self.repo.db, attempt_record)
+        assert persisted_attempt.attempt_number is not None
+
         evidence_notes = canonical_json(
             {
                 "attempt_id": attempt_id,
+                "trace_id": effective_trace_id,
+                "attempt_number": persisted_attempt.attempt_number,
                 "mission_id": envelope.mission_id,
                 "envelope_id": envelope.id,
                 "envelope_hash": expected_hash,
@@ -624,6 +814,8 @@ class AgentProposalService:
 
         return ProposalEvaluationResult(
             attempt_id=attempt_id,
+            trace_id=effective_trace_id,
+            attempt_number=persisted_attempt.attempt_number,
             project_id=envelope.project_id,
             mission_id=envelope.mission_id,
             envelope_id=envelope.id,

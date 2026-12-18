@@ -863,6 +863,8 @@ class MissionExecutionRecord(BaseModel):
     authenticated_principal: str | None = None
     auth_mechanism: str | None = None
     human_confirmation_evidence: str | None = None
+    proposal_attempt_id: str | None = None
+    trace_id: str | None = None
 
 
 class WorkspaceIntegrationRecord(BaseModel):

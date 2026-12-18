@@ -2713,6 +2713,12 @@ class CockpitRepository:
             authenticated_principal=row["authenticated_principal"],
             auth_mechanism=row["auth_mechanism"],
             human_confirmation_evidence=row["human_confirmation_evidence"],
+            proposal_attempt_id=(
+                row["proposal_attempt_id"]
+                if "proposal_attempt_id" in set(row.keys())
+                else None
+            ),
+            trace_id=row["trace_id"] if "trace_id" in set(row.keys()) else None,
         )
 
     def claim_mission_execution_atomic(
@@ -2779,9 +2785,10 @@ class CockpitRepository:
                     diff_text, violations_json, check_results_json, evidence_ids_json,
                     final_status, error_message, started_at, finished_at,
                     declared_actor, authenticated_principal,
-                    auth_mechanism, human_confirmation_evidence
+                    auth_mechanism, human_confirmation_evidence,
+                    proposal_attempt_id, trace_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.id,
@@ -2810,6 +2817,8 @@ class CockpitRepository:
                     record.authenticated_principal,
                     record.auth_mechanism,
                     record.human_confirmation_evidence,
+                    record.proposal_attempt_id,
+                    record.trace_id,
                 ),
             )
             row = conn.execute(
