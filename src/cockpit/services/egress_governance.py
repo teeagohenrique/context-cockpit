@@ -70,30 +70,34 @@ def classify_path(
 
 
 def normalize_endpoint(endpoint: str) -> str:
-    """Normaliza URL ou host de destino para comparação determinística em allowlists."""
+    """Normaliza URL HTTPS de destino, rejeitando query, fragment, userinfo e outros esquemas."""
     if not isinstance(endpoint, str) or "\x00" in endpoint:
         raise ValueError("Endpoint inválido.")
     raw = endpoint.strip()
-    if not raw or any(ch.isspace() for ch in raw):
-        raise ValueError("Endpoint vazio ou com espaços.")
+    if not raw or any(ch.isspace() for ch in raw) or "://" not in raw:
+        raise ValueError("Endpoint inválido: exige URL HTTPS sem espaços.")
 
-    if "://" in raw:
-        parts = urlsplit(raw)
-        scheme = parts.scheme.lower()
-        hostname = (parts.hostname or "").lower()
-        if not scheme or not hostname or parts.username or parts.password:
-            raise ValueError("URL de endpoint inválida ou com credenciais embutidas.")
-        netloc = f"[{hostname}]" if ":" in hostname else hostname
-        default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
-        if parts.port is not None and parts.port != default_port:
-            netloc = f"{netloc}:{parts.port}"
-        path = parts.path.rstrip("/")
-        return urlunsplit((scheme, netloc, path, "", ""))
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    hostname = (parts.hostname or "").lower()
+    if (
+        scheme != "https"
+        or not hostname
+        or parts.username is not None
+        or parts.password is not None
+        or "@" in parts.netloc
+        or parts.query
+        or parts.fragment
+        or "?" in raw
+        or "#" in raw
+    ):
+        raise ValueError("URL de endpoint inválida: exige HTTPS sem userinfo, query ou fragment.")
 
-    host_only = raw.rstrip("/").lower()
-    if not host_only:
-        raise ValueError("Host de endpoint vazio.")
-    return host_only
+    netloc = f"[{hostname}]" if ":" in hostname else hostname
+    if parts.port is not None and parts.port != 443:
+        netloc = f"{netloc}:{parts.port}"
+    path = parts.path.rstrip("/")
+    return urlunsplit((scheme, netloc, path, "", ""))
 
 
 class EgressPolicy(BaseModel):
@@ -379,7 +383,7 @@ def evaluate_egress_policy(
         return decision
 
     findings_count = len(findings)
-    reason_code = "egress_policy_allowed"
+    reason_code = "policy_allowed"
     allowed = True
 
     if policy.mode == EgressMode.LOCAL_ONLY:
@@ -431,8 +435,13 @@ def record_egress_authorization(
     auth: EgressAuthorization,
 ) -> EgressAuthorization:
     """Persiste uma autorização imutável (Selo Real) vinculada ao pacote e destino."""
+    evidence = (auth.human_confirmation_evidence or "").strip()
+    if not evidence:
+        raise ValueError("human_confirmation_evidence obrigatório e não vazio para Selo Real.")
     norm_ep = normalize_endpoint(auth.endpoint)
-    normalized = auth.model_copy(update={"endpoint": norm_ep})
+    normalized = auth.model_copy(
+        update={"endpoint": norm_ep, "human_confirmation_evidence": evidence}
+    )
     with db.immediate_transaction() as conn:
         conn.execute(
             """
@@ -522,7 +531,9 @@ def verify_sealed_egress(
         consumed = conn.execute(
             """
             SELECT 1 FROM egress_decisions
-            WHERE authorization_ref = ? AND allowed = 1
+            WHERE authorization_ref = ?
+              AND allowed = 1
+              AND reason_code = 'seal_verified_consumed'
             LIMIT 1;
             """,
             (target.authorization_ref.strip(),),
@@ -534,6 +545,20 @@ def verify_sealed_egress(
                     "expected_package_hash": auth_row["package_hash"],
                     "allowed": False,
                     "reason_code": "egress_authorization_already_consumed",
+                    "created_at": utc_now_iso(),
+                }
+            )
+            _insert_egress_decision(conn, decision)
+            return decision
+
+        evidence = (auth_row["human_confirmation_evidence"] or "").strip()
+        if not evidence:
+            decision = policy_decision.model_copy(
+                update={
+                    "decision_id": new_id("egd"),
+                    "expected_package_hash": auth_row["package_hash"],
+                    "allowed": False,
+                    "reason_code": "missing_human_confirmation_evidence",
                     "created_at": utc_now_iso(),
                 }
             )
@@ -598,7 +623,7 @@ def verify_sealed_egress(
                 "decision_id": new_id("egd"),
                 "expected_package_hash": auth_row["package_hash"],
                 "allowed": True,
-                "reason_code": "sealed_egress_verified",
+                "reason_code": "seal_verified_consumed",
                 "created_at": utc_now_iso(),
             }
         )

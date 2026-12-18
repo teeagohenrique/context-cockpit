@@ -249,7 +249,7 @@ def test_sealed_egress_anti_toctou_and_anti_reuse(tmp_path: Path) -> None:
         execution_ref="prp_001",
     )
     assert ok.allowed is True
-    assert ok.reason_code == "sealed_egress_verified"
+    assert ok.reason_code == "seal_verified_consumed"
 
     # 4. Reuso do mesmo authorization_ref -> bloqueado (anti-reuso)
     reused = verify_sealed_egress(
@@ -281,6 +281,7 @@ def test_egress_tables_are_strictly_append_only(tmp_path: Path) -> None:
             purpose=target.purpose,
             operation=target.operation,
             authenticated_principal=target.authenticated_principal,
+            human_confirmation_evidence="prefix:abc123",
             expires_at="2099-01-01T00:00:00+00:00",
         ),
     )
@@ -307,3 +308,174 @@ def test_egress_tables_are_strictly_append_only(tmp_path: Path) -> None:
                 "DELETE FROM egress_authorizations WHERE authorization_ref = ?;",
                 (target.authorization_ref,),
             )
+
+
+def test_new_database_from_schema_sql_has_version_19_and_append_only_triggers(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "fresh.db")
+    with db.connect() as c:
+        version = c.execute("PRAGMA user_version;").fetchone()[0]
+        triggers = {
+            r[0]
+            for r in c.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger';"
+            ).fetchall()
+        }
+    assert version == 19
+    assert {"trg_ea_no_update", "trg_ea_no_delete", "trg_ed_no_update", "trg_ed_no_delete"} <= triggers
+
+
+def test_requires_non_empty_human_confirmation_evidence(tmp_path: Path) -> None:
+    db = Database(tmp_path / "cockpit.db")
+    target = _sample_target()
+    package = _sample_package()
+    pkg_hash = compute_egress_package_hash(package, target)
+
+    with pytest.raises(ValueError, match="human_confirmation_evidence"):
+        record_egress_authorization(
+            db,
+            EgressAuthorization(
+                authorization_ref=target.authorization_ref,
+                envelope_id=target.envelope_id,
+                package_hash=pkg_hash,
+                provider=target.provider,
+                model=target.model,
+                endpoint=target.endpoint,
+                purpose=target.purpose,
+                operation=target.operation,
+                authenticated_principal=target.authenticated_principal,
+                human_confirmation_evidence="   ",
+                expires_at="2099-01-01T00:00:00+00:00",
+            ),
+        )
+
+    # Inserção direta simulando registro legado sem evidência humana -> fail-closed na verificação
+    with db.immediate_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO egress_authorizations (
+                authorization_ref, envelope_id, package_hash,
+                provider, model, endpoint, purpose, operation,
+                authenticated_principal, human_confirmation_evidence,
+                expires_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?);
+            """,
+            (
+                target.authorization_ref,
+                target.envelope_id,
+                pkg_hash,
+                target.provider,
+                target.model,
+                normalize_endpoint(target.endpoint),
+                target.purpose,
+                target.operation,
+                target.authenticated_principal,
+                "2099-01-01T00:00:00+00:00",
+                "2026-12-17T00:00:00+00:00",
+            ),
+        )
+
+    blocked = verify_sealed_egress(
+        db,
+        policy=_sample_policy(),
+        target=target,
+        package=package,
+    )
+    assert blocked.allowed is False
+    assert blocked.reason_code == "missing_human_confirmation_evidence"
+
+
+@pytest.mark.parametrize("expires_at", ["2020-01-01T00:00:00+00:00", "not-a-timestamp"])
+def test_blocks_expired_or_malformed_expires_at(tmp_path: Path, expires_at: str) -> None:
+    db = Database(tmp_path / "cockpit.db")
+    target = _sample_target()
+    package = _sample_package()
+    pkg_hash = compute_egress_package_hash(package, target)
+
+    record_egress_authorization(
+        db,
+        EgressAuthorization(
+            authorization_ref=target.authorization_ref,
+            envelope_id=target.envelope_id,
+            package_hash=pkg_hash,
+            provider=target.provider,
+            model=target.model,
+            endpoint=target.endpoint,
+            purpose=target.purpose,
+            operation=target.operation,
+            authenticated_principal=target.authenticated_principal,
+            human_confirmation_evidence="prefix:abc123",
+            expires_at=expires_at,
+        ),
+    )
+
+    decision = verify_sealed_egress(
+        db,
+        policy=_sample_policy(),
+        target=target,
+        package=package,
+        now_iso="2026-12-17T22:00:00+00:00",
+    )
+    assert decision.allowed is False
+    assert decision.reason_code == "egress_authorization_expired"
+
+
+@pytest.mark.parametrize(
+    "bad_endpoint",
+    [
+        "https://api.anthropic.com/v1/messages?leak=1",
+        "https://api.anthropic.com/v1/messages#frag",
+        "https://user:pass@api.anthropic.com/v1/messages",
+        "user@api.anthropic.com",
+        "http://api.anthropic.com/v1/messages",
+    ],
+)
+def test_rejects_invalid_endpoints_query_fragment_userinfo_and_http(bad_endpoint: str) -> None:
+    with pytest.raises(ValueError):
+        normalize_endpoint(bad_endpoint)
+
+    decision = evaluate_egress_policy(
+        _sample_policy(),
+        _sample_target(endpoint=bad_endpoint),
+        _sample_package(),
+    )
+    assert decision.allowed is False
+    assert decision.reason_code == "invalid_egress_target"
+
+
+def test_policy_allowed_audit_does_not_consume_seal_before_verify(tmp_path: Path) -> None:
+    db = Database(tmp_path / "cockpit.db")
+    policy = _sample_policy()
+    target = _sample_target()
+    package = _sample_package()
+    pkg_hash = compute_egress_package_hash(package, target)
+
+    record_egress_authorization(
+        db,
+        EgressAuthorization(
+            authorization_ref=target.authorization_ref,
+            envelope_id=target.envelope_id,
+            package_hash=pkg_hash,
+            provider=target.provider,
+            model=target.model,
+            endpoint=target.endpoint,
+            purpose=target.purpose,
+            operation=target.operation,
+            authenticated_principal=target.authenticated_principal,
+            human_confirmation_evidence="prefix:abc123",
+            expires_at="2099-01-01T00:00:00+00:00",
+        ),
+    )
+
+    policy_audit = evaluate_egress_policy(policy, target, package, db=db)
+    assert policy_audit.allowed is True
+    assert policy_audit.reason_code == "policy_allowed"
+
+    first_verify = verify_sealed_egress(db, policy=policy, target=target, package=package)
+    assert first_verify.allowed is True
+    assert first_verify.reason_code == "seal_verified_consumed"
+
+    second_verify = verify_sealed_egress(db, policy=policy, target=target, package=package)
+    assert second_verify.allowed is False
+    assert second_verify.reason_code == "egress_authorization_already_consumed"
