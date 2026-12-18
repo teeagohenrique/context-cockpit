@@ -299,6 +299,14 @@ Está em compreender, preservar e governar o conhecimento e a evolução dos pro
 14. A arquitetura deve permitir substituir agentes, modelos, ferramentas e harnesses.
 15. A experiência pessoal, local-first e prática deve ser prioridade; serviços externos podem ser usados quando autorizados, mas não são dependência obrigatória da identidade do produto.
 
+## 11A. Arquitetura Conceitual Consolidada (Pós-6.4)
+
+- **Arco transversal:** *Intenção → Conhecimento e Epistemologia → Decisão → Autorização → Execução → Evidência e Resultado*, sustentado pelo **SQLite local-first** (`BEGIN IMMEDIATE`, `PRAGMA user_version = 20`) como infraestrutura central de continuidade, memória e governança a custo operacional zero em `LOCAL_ONLY`. Cada etapa possui significado próprio e nenhuma implica automaticamente a seguinte: intenção não concede autoridade; conhecimento não aprova decisões; decisão não concede autorização; autorização não comprova execução; execução não comprova resultado.
+- **Cinco papéis e cinco invariantes:** separa `Control Plane`, `Agent Gateway`, `Harness/Agent`, `Execution Runtime` e `Human Operator`, preservando os invariantes (`intervention_required=False != execution_authorized=True`, `proposal_valid=True != patch_integrated=True`, descoberta não concede autoridade, autonomia não concede permissão irrestrita, proposta válida não aprova execução), *autocorreção antes da escalada* e **autoaperfeiçoamento ≠ autogovernança**.
+- **Epistemologia, Memória Governada e Modelo Vivo:** distingue formalmente fato observado, inferência, hipótese, norma, decisão aprovada e evidência. Conceitualmente, a **Memória Governada** é o núcleo versionado do conhecimento e o **Modelo Vivo** é uma projeção do estado do projeto (não uma fonte primária autônoma).
+- **Modos de apresentação na UI (Etapa 7.0, planejada):** **Modo Normal** (nomenclatura técnica) e **Modo Fantasia (*Reino da Inteligência*)** compartilham **100% o mesmo backend neutro**, APIs e banco SQLite.
+- **Horizonte experimental/condicional (não implementado):** grafos mínimos em SQLite (grafo nunca determina verdade nem concede permissão), especialização progressiva estilo **Swarm**, segundo Harness externo, RAG e provedores cloud adicionais atrás da barreira da Etapa 6.3.
+
 ## 12. Definição oficial resumida
 
 O Cockpit é um ambiente pessoal de inteligência e engenharia autônoma que compreende projetos, preserva seu conhecimento, identifica necessidades, planeja sua evolução, coordena agentes especializados, governa suas ações e verifica seus resultados.

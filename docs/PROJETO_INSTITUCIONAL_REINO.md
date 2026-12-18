@@ -1,8 +1,8 @@
 # Projeto Institucional — Reino da Inteligência v1
 
-> **Documento de referência conceitual e técnica (pré-implementação).**  
-> **Base de referência verificada:** `main` @ `7287373` (`728737359bb37e5e445bd0da0090e3435bead77c`), Release `v0.6.2`.  
-> **Princípio-guia:** **O Reino da Inteligência é a camada visual e institucional da interface (UI), não uma mudança na arquitetura interna do Context Cockpit.** Primeiro existe a capacidade técnica real; depois encontramos a forma de apresentá-la no Reino.
+> **Documento de referência conceitual e de apresentação (alinhado pós-Etapa 6.4).**
+> **Base de referência verificada:** `main` @ `2cdd5ff` (`2cdd5ff01fe59fd997f7429acdbe4e9e2977fb7a`), `PRAGMA user_version = 20` (Etapas 6.3 e 6.4 integradas).
+> **Princípio-guia:** **O Modo Fantasia (*Reino da Inteligência*) e o Modo Normal são exclusivamente duas apresentações de interface (UI) sobre 100% a mesma plataforma, backend técnico neutro, APIs e banco SQLite.** Primeiro existe a capacidade técnica real; depois escolhemos como apresentá-la na UI.
 
 ---
 
@@ -12,8 +12,8 @@ Antes de propor novas capacidades, os seguintes fatos foram verificados diretame
 
 | Dimensão | Estado Verificado em `7287373` |
 |---|---|
-| **Repositório e CI** | PR #20 (detecção de junctions/reparse points no Windows em `repo_root_guard.py`) e PR #21 (README bilíngue + docs) integrados na `main`; Release `v0.6.2` publicada; workflows `CI`, `CodeQL` e `OpenSSF Scorecard` (`7.1/10`) aprovados. |
-| **Suítes de teste** | Backend: `405` itens no `pytest` (`403 passed, 2 skipped` no Windows; `>= 80%` cobertura no CI). Frontend: `17` suítes / `67` testes no Vitest. |
+| **Repositório e CI** | PRs #20–#22 (`v0.6.2`), PR #23 (Etapa 6.3 — Governança de Egresso Cloud, `user_version = 19`) e PR #33 (Etapa 6.4A–D — Observabilidade, `user_version = 20`) integrados na `main` (`2cdd5ff`). |
+| **Suítes de teste** | Backend: `487` itens no `pytest` (`485 passed, 2 skipped` no Windows; `>= 80%` cobertura no CI). Frontend: `17` suítes / `67` testes no Vitest. |
 | **Hardware local medido** | CPU com `8` threads lógicas; `7,88 GB` de RAM total (`0,73 GB` livres na medição); GPU `NVIDIA GeForce MX110` (`2048 MiB` / `2 GB` VRAM). **Decisão operacional atual:** o Cockpit utiliza agentes generativos `ON` (nuvem) e processamento local determinístico. O suporte à execução de LLMs locais está fora do escopo atual, mas poderá ser reavaliado em fases futuras, mediante análise de viabilidade técnica, segurança e custos. Não existe fallback automático entre os modos `ON` e `OFF`; qualquer mudança de modalidade exige nova avaliação e autorização. |
 | **Autenticação local atual** | `api/session_auth.py` implementa `bootstrap_code` único em memória → cookie `HttpOnly; SameSite=Strict`, CSRF e `POST /api/session/logout`. `SessionContext.to_audit_dict()` (chamado em `api/app.py` e `api/l3_routes.py`) separa `declared_actor` e `authenticated_principal`, mantendo `human_confirmation_evidence = None` até haver canal independente de confirmação humana. |
 
@@ -26,7 +26,7 @@ Antes de propor novas capacidades, os seguintes fatos foram verificados diretame
 ### Separação entre Motor Técnico e Camada do Reino
 
 - **No backend, banco SQLite, APIs e contratos Pydantic:** permanecem exclusivamente nomes e conceitos de engenharia (`MissionEnvelope`, `AgentGateway`, `AgentRunEvent`, `ConstitutionPolicy`). Não se introduzem nomes monárquicos em tabelas ou contratos técnicos.
-- **Na interface (UI) e fichas `agents/`:** o Reino apresenta os mesmos dados reais de forma intuitiva:
+- **Na interface (UI) e em futuras fichas conceituais `agents/` (estrutura futura, ainda inexistente na `main`):** o Reino apresenta os mesmos dados reais de forma intuitiva:
   - *Primeiro-Ministro* = representação visual do orquestrador;
   - *Ministérios* = agrupamentos de responsabilidades na UI;
   - *Habitantes* = representação visual de serviços ou agentes reais;
@@ -43,9 +43,11 @@ Antes de propor novas capacidades, os seguintes fatos foram verificados diretame
 4. **Trabalho real:** toda atividade executada usa mecanismos reais do sistema.
 5. **Prestação de contas:** toda atividade relevante deixa registro e evidência verificável.
 
-### Dupla Lente na Interface (sem duplicar código ou dados)
+### Dupla Lente na Interface: Modo Fantasia ↔ Modo Normal (sem duplicar código ou dados)
 
-| Conceito | Modo Reino (uso diário) | Modo Engenharia (apresentação técnica) |
+> **Regra oficial de produto e UX:** **Modo Fantasia (*Reino da Inteligência*)** e **Modo Normal** não são dois produtos, duas arquiteturas nem dois conjuntos de dados. São duas apresentações da mesma plataforma sobre o mesmo SQLite e backend técnico neutro.
+
+| Conceito | Modo Fantasia — *Reino da Inteligência* | Modo Normal (técnico) |
 |---|---|---|
 | Painel principal | Observatório Real | Execution Observatory |
 | Lista de agentes/serviços | Censo do Reino | Agent & Service Registry |
@@ -174,9 +176,9 @@ A classificação deve ser aplicada **antes da coleta, da compilação de contex
 
 ---
 
-## 6. Censo Inicial do Reino (11 Unidades Funcionais Determinísticas Mapeadas na `main` `7287373`)
+## 6. Censo Inicial do Reino (Mapeamento Histórico de 11 Unidades Funcionais em `7287373`)
 
-Natureza de todas abaixo: **Determinístico (local, 0 tokens)**.
+Natureza de todas abaixo: **Determinístico (local, 0 tokens)**. *Nota histórica: este mapeamento inicial foi realizado sobre o commit `7287373` (anterior às integrações `6.3` e `6.4` na `main` `2cdd5ff`).*
 
 > **Nota de rigor:** o fato de cada unidade abaixo estar associada a um módulo Python existente **não** comprova que ela já opere como unidade independente com ciclo de vida ou eventos próprios. Trata-se de **11 unidades funcionais determinísticas mapeadas** por responsabilidade, a serem confirmadas na Fase 3 antes de qualquer instrumentação individual.
 
@@ -210,7 +212,7 @@ Hoje **nenhum** habitante emite `AgentRunEvent` (essa tabela/contrato ainda não
 
 ### Trajetória completa de 1 missão — **Fluxo-Alvo Futuro**
 
-> **Aviso de escopo:** o traçado abaixo é um **cenário de referência (fluxo-alvo)** para a arquitetura futura. **Não** representa uma missão que o sistema execute integralmente hoje, pois a Etapa 6.3, a instrumentação de `AgentRunEvent` e o Selo Real endurecido ainda serão implementados.
+> **Aviso de escopo:** o traçado abaixo é um **cenário de referência (fluxo-alvo)** para a camada narrativa da UI. A barreira pré-egresso da Etapa 6.3 e a correlação/observabilidade da Etapa 6.4 já estão implementadas na `main` (`2cdd5ff`), enquanto a apresentação unificada **Modo Fantasia ↔ Modo Normal** permanece planejada para a Etapa 7.0.
 
 1. `session.opened` → `mission.received` (Chanceler da Sessão → Orquestrador / Primeiro-Ministro)
 2. `boundary.checked` → `envelope.sealed` (Guardião das Fronteiras → Planejador do Gabinete)
@@ -253,8 +255,8 @@ Hoje **nenhum** habitante emite `AgentRunEvent` (essa tabela/contrato ainda não
 
 | Fase | Foco | Critério de conclusão |
 |---|---|---|
-| **Fase 0–1 (atual)** | Base `7287373` verificada + consolidação deste documento (`PROJETO_INSTITUCIONAL_REINO.md`, PR #22) | Visão UI-only, Constituição, 11 unidades funcionais mapeadas e fluxo-alvo alinhados |
-| **Fase 2 — Segurança `ON` (Etapa 6.3)** | Câmaras de Sigilo (*fail-closed*: não classificado = Restrita, aplicadas antes da coleta, compilação e envio), exclusão física de `forbidden_paths` e inspeção pré-egresso | Arquivo sem classificação nunca aparece em payload enviado a agente `ON` |
-| **Fase 3 — Eventos e Selo Real** | `AgentRunEvent` atômico com cadeia de hashes (e política contra truncamento/reescrita/backup antigo), instrumentação das 11 unidades funcionais mapeadas e Selo Real (TTL, uso único, prefixo do hash, vínculo ao pacote/sessão/operação/escopo) | Todos os testes de aceite de atomicidade, cadeia de hashes e Selo Real passando no `pytest` |
-| **Fase 4 — Experiência do Reino (UI)** | Organizar o frontend em Observatório Real, Censo, Organograma, Diário, Gabinete, Infraestrutura (cota diária por harness) e Dupla Lente lendo apenas registros reais | Cada tela respondendo a uma pergunta clara sobre dados reais, sem antecipar agentes fictícios |
-| **Fase 5 — Primeiros Agentes `ON` + Piloto Pareado** | Primeiras fichas `agents/` em modo `ON` + **piloto pareado (6 pares)** comparando agente único vs. delegação (tokens, retrabalho, sucesso), com metas/limiares pré-registrados e resultado possível `"inconclusivo"` | Piloto exploratório para estimar resultados e orientar experimentos maiores (não tratado como evidência estatística definitiva) |
+| **Fase 0–1 (concluída)** | Base verificada + consolidação inicial (`PROJETO_INSTITUCIONAL_REINO.md`, PR #22) | Visão UI-only, Constituição e mapeamento funcional |
+| **Fase 2 — Segurança `ON` (Etapa 6.3)** | **Implementado na `main` (PR #23, `user_version = 19`):** política pré-egresso *fail-closed*, exclusão física de `forbidden_paths`, Selo Real e auditoria append-only (com riscos residuais documentados no `OpenCodeAdapter`) | Arquivo `forbidden_paths` excluído antes de exposição ao agente `ON` |
+| **Fase 3 — Observabilidade (Etapa 6.4A–D)** | **Implementado na `main` (PR #33, `2cdd5ff`, `user_version = 20`):** `proposal_attempts`, `run_skill_usages`, correlação, métricas NDJSON *fail-closed*, `ObservabilitySummary`, sinais e snapshots | Telemetria rastreável pronta para alimentar a UI futura |
+| **Fase 4 — Experiência Normal ↔ Fantasia (Etapa 7.0)** | **Planejado:** alternância oficial **Modo Normal ↔ Modo Fantasia (*Reino da Inteligência*)** no frontend sobre 100% o mesmo backend neutro | Cada tela respondendo sobre dados reais sem alterar a arquitetura |
+| **Fase 5 — Primeiros Agentes `ON` + Piloto Pareado** | Primeiras fichas conceituais `agents/` (estrutura futura, ainda inexistente na `main`) em modo `ON` + **piloto pareado (6 pares)** comparando agente único vs. delegação (tokens, retrabalho, sucesso), com metas/limiares pré-registrados e resultado possível `"inconclusivo"` | Piloto exploratório para estimar resultados e orientar experimentos maiores (não tratado como evidência estatística definitiva) |

@@ -985,17 +985,31 @@ O humano permanece no comando sem precisar administrar cada detalhe.
 
 ---
 
-## 19. Matriz de maturidade — Estado pós-merge do Marco 6.2 (`main` `6811bb8`)
+## 19. Matriz de maturidade — Estado pós-merge da Etapa 6.4 (`main` `2cdd5ff`, `PRAGMA user_version = 20`)
 
 | Capacidade / Etapa | Estado atual | Evidência / Observação |
 | --- | --- | --- |
-| Núcleo SQLite + Migrations (`001–018`), Memória de Engenharia e Compilador Determinístico | **Integrado na `main`** | Coberto por suíte backend (`398 passed, 1 skipped`, `83,83%` cobertura) e frontend (`67` testes) |
-| Planejamento Controlado (`GoalPlan`), `MissionEnvelope` e Isolamento/Integração de Workspace | **Integrado na `main`** | Fluxo governado em `l2_routes.py`, `l3_routes.py` e serviços L3 |
-| Runtime Windows (`AppContainer`, `win_acl`, Win32 Job Objects) | **Integrado na `main` (Windows-only)** | Plataformas não-Windows retornam HTTP `503` intencional na rota de execução |
-| Governança N3 de Recursos e Skills | **Integrado na `main`** | `ADR-018`, validação por segmento/handle seguro e catálogo O1(a) |
-| Snapshots de Evolução e Sinais Operacionais | **Integrado na `main`** | `evolution_routes.py` e views correspondentes |
-| Marco 6.2 — `Agent Gateway` neutro, sessão local efêmera, `AgentProposalService` e guarda de `repo_root` | **Integrado na `main` (`6811bb8`)** | Fluxo `proposal_only` com autoverificação, `human_confirmation_evidence = None` na sessão local e contenção contra `project.source_root` |
-| Endurecimento `FILE_ATTRIBUTE_REPARSE_POINT` em `repo_root_guard.py` | **Em revisão (PR #20)** | Branch separada `fix/repo-root-reparse-point-guard`, aguardando autorização de merge |
+| Núcleo SQLite (`BEGIN IMMEDIATE`, `user_version = 20`), Memória de Engenharia e Compilador Determinístico | **Implementado na `main`** | Infraestrutura central local-first a custo zero em `LOCAL_ONLY`; suíte backend com `487` itens (`485 passed, 2 skipped` no Windows) e `67` testes frontend |
+| Planejamento Controlado (`GoalPlan`), `MissionEnvelope` (append-only) e Isolamento/Integração de Workspace | **Implementado na `main`** | Fluxo governado em `l2_routes.py`, `l3_routes.py` e serviços L3 |
+| Execution Runtime Windows (`AppContainer`, `win_acl`, Win32 Job Objects) | **Implementado na `main` (Windows-only)** | Plataformas não-Windows retornam HTTP `503` intencional na rota de execução |
+| Governança N3 de Recursos e Skills | **Implementado na `main`** | `ADR-018`, validação por segmento/handle seguro e catálogo O1(a) |
+| Snapshots de Evolução e Sinais Operacionais | **Implementado na `main`** | `evolution_routes.py` e views correspondentes |
 | Entrega 5C — Validação Comparativa Local | **Pausado / Inconclusivo** | Pausado por limitação do ambiente local e ausência de resultados conclusivos |
-| Etapa 6.3 — Governança de Egresso para Modelos em Nuvem | **Futuro (não implementado)** | Política `local_only` vs. `cloud_allowlisted`, classificação pré-egresso, exclusão física pré-exposição de `forbidden_paths` e auditoria `egress_authorization_ref` |
-| Segundo harness (`Claude Code` / `Codex`), Grafo mínimo no SQLite e RAG | **Futuro / Condicional** | Condicionados à validação empírica em 5 tarefas reais após fechamento da segurança |
+| Etapa 6.2 — `Agent Gateway` neutro, sessão local efêmera, `AgentProposalService` e `repo_root_guard` (PR #19, PR #20) | **Implementado na `main`** | Fluxo `proposal_only`, `human_confirmation_evidence = None` na sessão local, detecção de junctions/reparse points no Windows |
+| Etapa 6.3 — Governança de Egresso para Nuvem (PR #23, `user_version = 19`) | **Implementado na `main`** | Política *fail-closed* `LOCAL_ONLY` vs. `CLOUD_ALLOWLISTED`, exclusão física de `forbidden_paths`, Selo Real de uso único e auditoria append-only. **Risco residual documentado:** `OpenCodeAdapter` executa sem AppContainer nem bloqueio de rede em nível de SO (`opencode.json` `deny_all`, `_oc_work` vazio, `_build_minimal_env`, Win32 Job Object) |
+| Etapa 6.4 (6.4A–D) — Observabilidade, Correlação e Métricas (PR #33, `2cdd5ff`, `user_version = 20`) | **Implementado na `main`** | `proposal_attempts`, `run_skill_usages`, correlação `/propose` ↔ `/execute`, parser NDJSON *fail-closed*, `ObservabilitySummary` puro, `GET /observability`, sinais sem falso positivo e snapshots sem delta falso |
+
+---
+
+## 20. Horizonte Pós-6.4 (Planejamento, Direção e Experimentação Condicional)
+
+> **Regra de separação:** itens abaixo **não** estão implementados na `main`; distinguem explicitamente planejamento de produto, direção conceitual e experimentação condicionada a evidências, preservando *autoaperfeiçoamento ≠ autogovernança* e o arco *Intenção → Conhecimento/Epistemologia → Decisão → Autorização → Execução → Evidência/Resultado*.
+
+| Etapa / Frente | Classificação | Escopo e Critério |
+| --- | --- | --- |
+| **Etapa 6.5 — Experimentação e Evolução Governada** | **Planejado** | Comparação controlada de estratégias, skills versionadas e prompts/parâmetros usando `ObservabilitySummary` e `EvolutionComparison`, sem alterar políticas automaticamente |
+| **Etapa 6.6 — Eficiência e Destilação Determinística** | **Planejado** | Redução de custo/latência e transformação de padrões verificados em regras determinísticas locais (`0` tokens) |
+| **Etapa 7.0 — Observatório Real e Laboratório Normal ↔ Fantasia** | **Planejado** | Interface unificada com **Modo Normal** (nomenclatura técnica) e **Modo Fantasia (*Reino da Inteligência*)** sobre 100% o mesmo backend técnico neutro; capturas de tela retornam após estabilização |
+| **Grafo mínimo em SQLite (conhecimento e impacto)** | **Experimental / Condicional** | Descoberta de relações e impactos sobre SQLite (sem Neo4j); **grafo nunca determina verdade nem concede autoridade** |
+| **Agentes especializados estilo Swarm & Segundo Harness** | **Experimental / Condicional** | Colaboração especializada com autonomia governada (5 papéis, 5 invariantes, autocorreção antes da escalada) e segundo adapter neutro, condicionados a validação prática |
+| **RAG e provedores cloud adicionais atrás da 6.3** | **Experimental / Condicional** | Busca semântica apenas se justificada por lacunas mensuráveis; novos provedores externos sempre sob barreira *fail-closed* da Etapa 6.3 |
