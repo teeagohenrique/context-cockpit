@@ -85,7 +85,7 @@ Um mesmo papel institucional pode ser atendido por um serviço determinístico o
 ```
 SOBERANO (Você — autoridade humana suprema; sem figura fictícia separada na Coroa)
   └── PRIMEIRO-MINISTRO (Coordenação geral e despacho; sem autoridade soberana)
-        ├── ATIVAS (com módulos reais na main)
+        ├── ATIVAS (operando via serviços determinísticos; nenhuma possui agentes ON residentes ainda)
         │     ├── 01. Casa Real (Constituição e Selo Real — sessão e confirmação humana)
         │     ├── 02. Governo e Coordenação (planejamento, envelope de missão e gateway)
         │     ├── 04. Conhecimento e Contexto (memória de engenharia e compilação)
@@ -93,7 +93,7 @@ SOBERANO (Você — autoridade humana suprema; sem figura fictícia separada na 
         │     ├── 06. Justiça e Fiscalização (propostas, decisões, sinais e evolução)
         │     └── 07. Operações e Desenvolvimento (execução e integração — separados)
         └── POSTOS PLANEJADOS ("vagos" no organograma até existir implementação)
-              ├── 03. Inteligência (vago até existir a primeira ficha em agents/)
+              ├── 03. Inteligência (função definida antes de criar especialistas: exploração, pesquisa arquitetural e diagnóstico em modo consultivo)
               └── 08. Infraestrutura e Recursos (vago; hoje só há banco, falta medidor de provedores/tokens/cota)
 ```
 
@@ -127,7 +127,7 @@ Para decisões reservadas no **Gabinete do Soberano** (integração de patch, li
 
 1. O Control Plane prepara o pacote exato e calcula `payload_hash` (conteúdo, escopo e parâmetros).
 2. O Gabinete exibe o pacote e o prefixo do `payload_hash` ao Soberano.
-3. O Soberano confirma via sessão autenticada **digitando os primeiros caracteres do hash exibido na tela** (evitando aprovação por clique reflexo).
+3. O Soberano confirma via sessão autenticada **digitando os primeiros caracteres do hash exibido na tela** — medida de **confirmação adicional contra clique reflexo**, e não prova criptográfica de identidade ou intenção.
 4. O backend grava o Selo Real com **identificador de uso único**, **TTL curto**, vínculo à sessão e ao `payload_hash`.
 5. Antes da execução, o Runtime revalida se o pacote mantém o mesmo `payload_hash`, se o selo não venceu e se ainda não foi consumido; qualquer divergência aborta com `409 Conflict`.
 
@@ -149,9 +149,11 @@ Sem complexidade de alternância `ON ↔ OFF`: todo raciocínio generativo acont
 
 ### Câmaras de Sigilo (padrão *fail-closed* — Etapa 6.3)
 
+A classificação deve ser aplicada **antes da coleta, da compilação de contexto e da transmissão** — não apenas no momento do envio final:
+
 | Câmara | Regra de acesso |
 |---|---|
-| **Câmara Restrita (`deterministic_only` — padrão)** | **Todo conteúdo não classificado é tratado como Câmara Restrita.** Processado apenas por habitantes determinísticos locais; **nunca enviado para LLMs `ON`**. |
+| **Câmara Restrita (`deterministic_only` — padrão)** | **Todo conteúdo não classificado é tratado como Câmara Restrita.** Processado apenas por habitantes determinísticos locais; **nunca coletado para prompts nem enviado para LLMs `ON`**. |
 | **Câmara Aberta** | Promoção exige decisão registrada com autor e data; compartilhável com agentes `ON` sob política e inspeção pré-egresso. *(Lembrete: a barreira de egresso só protege o que foi classificado corretamente.)* |
 | **Cofre Proibido (`forbidden_paths`)** | Segredos, credenciais e caminhos proibidos; excluídos fisicamente do workspace e do contexto antes de qualquer execução. |
 
@@ -186,10 +188,10 @@ Natureza de todos abaixo: **Determinístico (local, 0 tokens)**.
 | 12 | **Executor** | `services/mission_executor.py` | 07. Operações e Desenvolvimento |
 | 13 | **Integrador** | `services/workspace_integration.py` | 07. Operações e Desenvolvimento |
 
-*(Executor e Integrador permanecem separados em obediência ao Art. III e às rotas distintas da API.)*
+*(Executor e Integrador permanecem separados em obediência ao Art. III e às rotas distintas da API. Antes de instrumentar eventos na Fase 3, confirmar se cada um dos 13 módulos merece identidade individual ou se algum conjunto atua melhor como um único habitante funcional, evitando divisão artificial.)*
 
 ### Postos Planejados (sem implementação ativa ainda)
-- **03. Inteligência:** vago até existir a primeira ficha `agents/` e adaptador `ON` correspondente.
+- **03. Inteligência:** função institucional definida antes da criação de qualquer especialista: exploração de código, pesquisa arquitetural, diagnóstico de riscos e recomendações técnicas em modo consultivo (`read-only` / `proposal_only`). Permanece vago até existir a primeira ficha `agents/` e adaptador `ON` correspondente.
 - **08. Infraestrutura e Recursos:** vago até existir o medidor de cota diária por harness, provedores `ON` e consumo registrado (hoje existem apenas `repositories/database.py` e `repositories/store.py`).
 
 ---
@@ -215,7 +217,7 @@ Hoje **nenhum** habitante emite `AgentRunEvent` (essa tabela/contrato ainda não
 
 ### Garantias de integridade e métricas
 - **Atomicidade transacional:** cada evento é gravado **na mesma transação SQLite** da mudança de estado que descreve. Se a mudança falha, o evento não existe; se o evento falha, a mudança não acontece.
-- **Cadeia de hashes (detecção de adulteração):** cada evento guarda o hash do evento anterior. Quebra na cadeia torna adulterações **detectáveis** (detecta, não impede).
+- **Cadeia de hashes (detecção de adulteração e limites):** cada evento guarda o hash do evento anterior. Quebra na cadeia torna alterações isoladas **detectáveis** (detecta, não impede); na Fase 3 será necessário definir proteção/política contra **reescrita da cadeia inteira**, **truncamento** e **restauração de backups antigos**.
 - **Tokens honestos:** quando um provedor `ON` não informar `tokens_in`/`tokens_out` (ou em habitantes determinísticos), gravar `null` com motivo `not_reported_by_provider` / `not_applicable` — **nunca `0`**.
 - **Privacidade:** o histórico guarda referências, hashes e resumos sanitizados; nunca segredos ou prompts completos sensíveis.
 - **Separação de memórias:** telemetria e contagens dos habitantes não entram na `EngineeringMemory` do projeto.
@@ -242,4 +244,4 @@ Hoje **nenhum** habitante emite `AgentRunEvent` (essa tabela/contrato ainda não
 | **Fase 2 — Segurança `ON` (Etapa 6.3)** | Câmaras de Sigilo (*fail-closed*: não classificado = Restrita), exclusão física de `forbidden_paths` e inspeção pré-egresso | Arquivo sem classificação nunca aparece em payload enviado a agente `ON` |
 | **Fase 3 — Eventos e Selo Real** | `AgentRunEvent` atômico com cadeia de hashes, instrumentação dos 13 habitantes determinísticos e Selo Real (TTL, uso único, digitação do prefixo do hash) | Todos os testes de aceite de atomicidade, cadeia de hashes e Selo Real passando no `pytest` |
 | **Fase 4 — Experiência do Reino (UI)** | Observatório Real, Censo, Organograma, Diário, Gabinete, Infraestrutura (com cota diária por harness) e Dupla Lente lendo apenas registros reais | Cada tela respondendo a uma pergunta clara sobre dados reais, sem duplicidade |
-| **Fase 5 — Primeiros Agentes `ON` + Benchmark Pareado** | Primeiras fichas `agents/` em modo `ON` + **benchmark pareado (6 pares)** comparando agente único vs. delegação (tokens, retrabalho, sucesso), com metas/limiares pré-registrados e resultado possível `"inconclusivo"` | Evidência empírica real demonstrando quando delegação compensa ou não |
+| **Fase 5 — Primeiros Agentes `ON` + Piloto Pareado** | Primeiras fichas `agents/` em modo `ON` + **piloto pareado (6 pares)** comparando agente único vs. delegação (tokens, retrabalho, sucesso), com metas/limiares pré-registrados e resultado possível `"inconclusivo"` | Piloto exploratório para estimar resultados e orientar experimentos maiores (não tratado como evidência estatística definitiva) |
