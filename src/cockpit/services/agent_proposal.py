@@ -28,6 +28,7 @@ from cockpit.services.agent_gateway import (
 )
 from cockpit.services.egress_governance import (
     EgressDecision,
+    EgressMode,
     EgressPackage,
     EgressPolicy,
     EgressTarget,
@@ -202,10 +203,12 @@ class AgentProposalService:
         adapter: ExternalAgentAdapter,
         *,
         egress_policy: EgressPolicy | None = None,
+        allow_unverified_test_adapter: bool = False,
     ) -> None:
         self.repo = repo
         self.adapter = adapter
         self.egress_policy = egress_policy
+        self.allow_unverified_test_adapter = allow_unverified_test_adapter
 
     def _build_compiled_context(
         self, envelope: MissionEnvelope, compiled_context: str | None
@@ -288,6 +291,8 @@ class AgentProposalService:
         request_hash = compute_content_hash(req.model_dump(mode="json"))
 
         active_policy = egress_policy or self.egress_policy
+        if active_policy is None and not self.allow_unverified_test_adapter:
+            active_policy = EgressPolicy(mode=EgressMode.LOCAL_ONLY)
         ws_cleanup_root: Path | None = None
 
         try:

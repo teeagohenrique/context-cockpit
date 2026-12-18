@@ -53,6 +53,7 @@ def _base_request(**overrides) -> AgentProposalRequest:
 
 def test_opt_in_gate_and_model_flag_injection_rejected() -> None:
     adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={},
         runner=lambda _inv: pytest.fail("runner não deve ser chamado sem opt-in"),
@@ -96,6 +97,7 @@ def test_proposal_ready_isolated_env_restrictive_config_and_cleanup(tmp_path: Pa
         )
 
     adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode.exe",
         runner=_fake_runner,
         env_source={
@@ -159,6 +161,7 @@ def test_repo_integrity_false_when_repo_root_none() -> None:
         "proposed_files": [],
     }
     adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={"COCKPIT_OPENCODE_ENABLED": "true"},
         runner=lambda _inv: OpenCodeRawProcessResult(
@@ -176,6 +179,7 @@ def test_repo_integrity_false_when_repo_root_none() -> None:
 def test_secret_blocked_on_input_and_output_without_leaking() -> None:
     secret_tok = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"
     adapter_in = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
         runner=lambda _inv: pytest.fail("runner não deve rodar quando entrada tem segredo"),
@@ -186,6 +190,7 @@ def test_secret_blocked_on_input_and_output_without_leaking() -> None:
     assert secret_tok not in res_in.model_dump_json()
 
     adapter_out = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
         runner=lambda _inv: OpenCodeRawProcessResult(
@@ -215,6 +220,7 @@ def test_failure_status_taxonomy_and_project_mutation_detected(tmp_path: Path) -
 
     # 1) INVALID_OUTPUT (exit_code == 0, não-JSON)
     ad_invalid = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
         runner=lambda _inv: OpenCodeRawProcessResult(
@@ -225,6 +231,7 @@ def test_failure_status_taxonomy_and_project_mutation_detected(tmp_path: Path) -
 
     # 2) AGENT_FAILED
     ad_fail = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
         runner=lambda _inv: OpenCodeRawProcessResult(
@@ -243,6 +250,7 @@ def test_failure_status_taxonomy_and_project_mutation_detected(tmp_path: Path) -
         ),
     ):
         ad = OpenCodeAdapter(
+            egress_verifier=lambda _req, _cfg: None,
             opencode_exe="opencode",
             env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
             runner=lambda _inv, k=kw: OpenCodeRawProcessResult(
@@ -265,6 +273,7 @@ def test_failure_status_taxonomy_and_project_mutation_detected(tmp_path: Path) -
         )
 
     ad_mut = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
         runner=_mutating_runner,
@@ -278,6 +287,7 @@ def test_failure_status_taxonomy_and_project_mutation_detected(tmp_path: Path) -
 def test_real_subprocess_streaming_cap_and_timeout_cleanup(tmp_path: Path) -> None:
     # Testa o runner real de SO (Win32 Job Object / POSIX) com python.exe local simulando saída grande e timeout
     adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe=sys.executable,
         env_source={"COCKPIT_OPENCODE_ENABLED": "1", **os.environ},
     )
@@ -331,6 +341,7 @@ def test_cleanup_retry_succeeds_after_transient_win32_lock(
         "proposed_files": [],
     }
     adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
         runner=lambda _inv: OpenCodeRawProcessResult(
@@ -364,6 +375,7 @@ def test_cleanup_persistent_failure_preserves_result_with_cleanup_verified_false
         "proposed_files": [],
     }
     adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
         runner=lambda _inv: OpenCodeRawProcessResult(
@@ -435,6 +447,7 @@ def test_ndjson_v230_real_fixture_returns_proposal_ready() -> None:
     ) + "\r\n"
 
     adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
         runner=lambda _inv: OpenCodeRawProcessResult(
@@ -478,6 +491,7 @@ def test_ndjson_secret_inside_part_text_returns_secret_blocked() -> None:
         ]
     )
     adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
         runner=lambda _inv: OpenCodeRawProcessResult(
@@ -538,6 +552,7 @@ def test_ndjson_malformed_or_invalid_part_text_returns_invalid_output() -> None:
     ]
     for stdout in cases:
         adapter = OpenCodeAdapter(
+            egress_verifier=lambda _req, _cfg: None,
             opencode_exe="opencode",
             env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
             runner=lambda _inv, s=stdout: OpenCodeRawProcessResult(
@@ -650,6 +665,7 @@ def test_termination_unconfirmed_rejects_proposal_but_preserves_hash_and_repo_in
         }
     )
     adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
         opencode_exe="opencode",
         env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
         runner=lambda _inv: OpenCodeRawProcessResult(

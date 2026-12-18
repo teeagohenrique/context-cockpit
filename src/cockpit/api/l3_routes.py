@@ -47,7 +47,6 @@ from cockpit.services.mission_executor import (
     ExecutionPreconditionError,
     MissionExecutorService,
 )
-from cockpit.services.opencode_adapter import OpenCodeAdapter
 from cockpit.services.operational_feedback import (
     FeedbackDuplicateError,
     FeedbackNotFoundError,
@@ -249,12 +248,20 @@ def create_l3_router(
             else None
         )
         active_policy = getattr(request.app.state, "egress_policy", None)
-        if active_policy is None and isinstance(adapter, OpenCodeAdapter):
+        allow_test_adapter = bool(
+            getattr(request.app.state, "allow_unverified_test_adapter", False)
+        )
+        if active_policy is None and not allow_test_adapter:
             active_policy = EgressPolicy(mode=EgressMode.LOCAL_ONLY)
         session_ctx = getattr(request.state, "session_ctx", None)
         principal = session_ctx.authenticated_principal if session_ctx is not None else ""
 
-        svc = AgentProposalService(repo, adapter, egress_policy=active_policy)
+        svc = AgentProposalService(
+            repo,
+            adapter,
+            egress_policy=active_policy,
+            allow_unverified_test_adapter=allow_test_adapter,
+        )
         try:
             res = svc.generate_and_evaluate_proposal(
                 envelope_id,

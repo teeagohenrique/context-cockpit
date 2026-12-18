@@ -108,7 +108,7 @@ def test_valid_proposal_on_validated_and_authorized_envelopes(tmp_path: Path) ->
     repo1: CockpitRepository = fx1["repo"]
     env1 = fx1["envelope"]
     adapter1 = FakeExternalAgentAdapter()
-    svc1 = AgentProposalService(repo1, adapter1)
+    svc1 = AgentProposalService(repo1, adapter1, allow_unverified_test_adapter=True)
 
     res1 = svc1.generate_and_evaluate_proposal(env1.id, model="ollama/qwen2.5-coder:3b")
     assert res1.proposal_valid is True
@@ -134,7 +134,9 @@ def test_valid_proposal_on_validated_and_authorized_envelopes(tmp_path: Path) ->
 
     # Envelope AUTHORIZED -> READY_FOR_FLOW_2_EXECUTION mas ainda sem execução/integração
     fx2 = _seed_proposal_env(tmp_path / "a", authorize=True)
-    res2 = AgentProposalService(fx2["repo"], FakeExternalAgentAdapter()).generate_and_evaluate_proposal(
+    res2 = AgentProposalService(
+        fx2["repo"], FakeExternalAgentAdapter(), allow_unverified_test_adapter=True
+    ).generate_and_evaluate_proposal(
         fx2["envelope"].id, model="ollama/qwen2.5-coder:3b"
     )
     assert res2.proposal_valid is True
@@ -152,7 +154,7 @@ def test_rejects_draft_and_incompatible_envelope_states(tmp_path: Path) -> None:
         project_id=project.id, goal_id="g", base_ref="HEAD", objective="Obj"
     )
     adapter = FakeExternalAgentAdapter()
-    svc = AgentProposalService(repo, adapter)
+    svc = AgentProposalService(repo, adapter, allow_unverified_test_adapter=True)
 
     with pytest.raises(EnvelopeStateError):
         svc.generate_and_evaluate_proposal(env.id, model="ollama/qwen2.5-coder:3b")
@@ -193,7 +195,9 @@ def test_blocks_forbidden_out_of_scope_and_traversal_paths(
             finished_at="2026-12-17T00:00:01+00:00",
         )
 
-    res = AgentProposalService(fx["repo"], FakeExternalAgentAdapter(_handler)).generate_and_evaluate_proposal(
+    res = AgentProposalService(
+        fx["repo"], FakeExternalAgentAdapter(_handler), allow_unverified_test_adapter=True
+    ).generate_and_evaluate_proposal(
         env.id, model="ollama/qwen2.5-coder:3b"
     )
     assert res.proposal_valid is False
@@ -209,7 +213,9 @@ def test_detects_symlink_in_repo_root(tmp_path: Path) -> None:
     (ws / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
 
     with patch("cockpit.services.agent_proposal._is_symlink_or_reparse", return_value=True):
-        res = AgentProposalService(fx["repo"], FakeExternalAgentAdapter()).generate_and_evaluate_proposal(
+        res = AgentProposalService(
+            fx["repo"], FakeExternalAgentAdapter(), allow_unverified_test_adapter=True
+        ).generate_and_evaluate_proposal(
             fx["envelope"].id, model="ollama/qwen2.5-coder:3b", repo_root=ws
         )
     assert res.proposal_valid is False
@@ -238,7 +244,9 @@ def test_failure_classifications_invalid_json_truncated_timeout_and_hashes(tmp_p
             finished_at="2026-12-17T00:00:01+00:00",
         )
 
-    r_inv = AgentProposalService(repo, FakeExternalAgentAdapter(_invalid)).generate_and_evaluate_proposal(
+    r_inv = AgentProposalService(
+        repo, FakeExternalAgentAdapter(_invalid), allow_unverified_test_adapter=True
+    ).generate_and_evaluate_proposal(
         env.id, model="ollama/qwen2.5-coder:3b"
     )
     assert r_inv.proposal_valid is False
@@ -265,7 +273,9 @@ def test_failure_classifications_invalid_json_truncated_timeout_and_hashes(tmp_p
             finished_at="2026-12-17T00:00:01+00:00",
         )
 
-    r_trunc = AgentProposalService(repo, FakeExternalAgentAdapter(_trunc)).generate_and_evaluate_proposal(
+    r_trunc = AgentProposalService(
+        repo, FakeExternalAgentAdapter(_trunc), allow_unverified_test_adapter=True
+    ).generate_and_evaluate_proposal(
         env.id, model="ollama/qwen2.5-coder:3b"
     )
     assert r_trunc.proposal_valid is False
@@ -275,7 +285,9 @@ def test_failure_classifications_invalid_json_truncated_timeout_and_hashes(tmp_p
     def _timeout(_req: AgentProposalRequest) -> AgentProposalResult:
         raise TimeoutError("timed out")
 
-    r_to = AgentProposalService(repo, FakeExternalAgentAdapter(_timeout)).generate_and_evaluate_proposal(
+    r_to = AgentProposalService(
+        repo, FakeExternalAgentAdapter(_timeout), allow_unverified_test_adapter=True
+    ).generate_and_evaluate_proposal(
         env.id, model="ollama/qwen2.5-coder:3b"
     )
     assert r_to.proposal_valid is False
@@ -300,7 +312,9 @@ def test_failure_classifications_invalid_json_truncated_timeout_and_hashes(tmp_p
             finished_at="2026-12-17T00:00:01+00:00",
         )
 
-    r_hash = AgentProposalService(repo, FakeExternalAgentAdapter(_bad_hash)).generate_and_evaluate_proposal(
+    r_hash = AgentProposalService(
+        repo, FakeExternalAgentAdapter(_bad_hash), allow_unverified_test_adapter=True
+    ).generate_and_evaluate_proposal(
         env.id, model="ollama/qwen2.5-coder:3b"
     )
     assert r_hash.proposal_valid is False
@@ -309,7 +323,7 @@ def test_failure_classifications_invalid_json_truncated_timeout_and_hashes(tmp_p
 
 def test_resolution_kinds_human_decision_and_stop_mission(tmp_path: Path) -> None:
     fx = _seed_proposal_env(tmp_path)
-    svc = AgentProposalService(fx["repo"], FakeExternalAgentAdapter())
+    svc = AgentProposalService(fx["repo"], FakeExternalAgentAdapter(), allow_unverified_test_adapter=True)
 
     r_hum = svc.generate_and_evaluate_proposal(
         fx["envelope"].id,
@@ -359,7 +373,9 @@ def test_concurrent_envelope_change_during_adapter_call_raises_conflict(tmp_path
         )
 
     with pytest.raises(ConcurrentModificationError):
-        AgentProposalService(repo, FakeExternalAgentAdapter(_mutate_during_call)).generate_and_evaluate_proposal(
+        AgentProposalService(
+            repo, FakeExternalAgentAdapter(_mutate_during_call), allow_unverified_test_adapter=True
+        ).generate_and_evaluate_proposal(
             env.id, model="ollama/qwen2.5-coder:3b"
         )
 
@@ -368,6 +384,7 @@ def test_http_propose_route_requires_session_and_preserves_proposal_only(tmp_pat
     fx = _seed_proposal_env(tmp_path)
     app = create_app(fx["db_path"], session_secret="s", bootstrap_code="b-prop")
     app.state.agent_adapter = FakeExternalAgentAdapter()
+    app.state.allow_unverified_test_adapter = True
     env = fx["envelope"]
 
     with TestClient(app) as client:

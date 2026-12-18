@@ -57,6 +57,10 @@ class OpenCodeBinaryNotFoundError(OpenCodeAdapterError):
     """Executável ``opencode`` não encontrado."""
 
 
+class OpenCodeEgressUnverifiedError(OpenCodeAdapterError):
+    """Bloqueia despacho quando ``OpenCodeAdapter`` está sem ``egress_verifier`` em produção."""
+
+
 @dataclass(frozen=True)
 class OpenCodeInvocation:
     cmd: list[str]
@@ -698,8 +702,11 @@ class OpenCodeAdapter:
             )
         ):
             raise OpenCodeAdapterError("Divergência entre destino solicitado e destino efetivo do adaptador.")
-        if self._egress_verifier is not None:
-            self._egress_verifier(request, config_dict)
+        if self._egress_verifier is None:
+            raise OpenCodeEgressUnverifiedError(
+                "OpenCodeAdapter exige egress_verifier explícito antes de qualquer chamada externa."
+            )
+        self._egress_verifier(request, config_dict)
 
         # 1. Bloqueio de segredos na entrada antes de qualquer subprocesso
         in_findings = detect_secrets(

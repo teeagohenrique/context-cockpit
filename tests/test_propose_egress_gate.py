@@ -28,6 +28,7 @@ from cockpit.services.agent_gateway import (
     AgentProposalResult,
     AgentProposalStatus,
 )
+from cockpit.services.agent_proposal import AgentProposalService, EgressBlockedError
 from cockpit.services.egress_governance import (
     EgressAuthorization,
     EgressMode,
@@ -37,7 +38,11 @@ from cockpit.services.egress_governance import (
     compute_egress_package_hash,
     record_egress_authorization,
 )
-from cockpit.services.opencode_adapter import OpenCodeAdapter, OpenCodeRawProcessResult
+from cockpit.services.opencode_adapter import (
+    OpenCodeAdapter,
+    OpenCodeEgressUnverifiedError,
+    OpenCodeRawProcessResult,
+)
 from cockpit.services.workspace_isolation import materialize_isolated_workspace
 
 
@@ -253,6 +258,7 @@ def test_propose_blocks_without_authorization_and_in_local_only(tmp_path: Path) 
         env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
         provider="anthropic",
         endpoint="https://api.anthropic.com/v1/messages",
+        egress_verifier=lambda _req, _cfg: None,
     )
     with TestClient(app_local) as client:
         assert client.get("/?bootstrap=b1", follow_redirects=False).status_code == 303
@@ -514,3 +520,59 @@ def test_propose_blocks_workspace_integrity_failure_and_redacts_adapter_errors(
         assert r_err.status_code == 200
         assert fake_secret not in r_err.text
         assert "[REDACTED:openai_api_key]" in r_err.text
+
+
+def test_production_blocks_missing_egress_policy_missing_verifier_and_direct_calls(
+    tmp_path: Path,
+) -> None:
+    fx = _seed_project_and_envelope(tmp_path)
+    spy = _SpyCloudAdapter()
+
+    # 1. Produção (/propose) sem egress_policy com qualquer adaptador -> 403 fail-closed
+    app_no_policy = create_app(fx["db_path"], session_secret="s", bootstrap_code="b-np")
+    app_no_policy.state.agent_adapter = spy
+    with TestClient(app_no_policy) as client:
+        assert client.get("/?bootstrap=b-np", follow_redirects=False).status_code == 303
+        res = client.post(
+            f"/api/envelopes/{fx['envelope'].id}/propose",
+            json={"model": "claude-sonnet-4-5", "compiled_context": "ctx"},
+        )
+        assert res.status_code == 403
+        assert spy.calls == []
+
+    # 2. Chamada direta a AgentProposalService sem egress_policy -> EgressBlockedError
+    svc_direct = AgentProposalService(fx["repo"], spy)
+    with pytest.raises(EgressBlockedError, match="local_only_blocks_external_egress"):
+        svc_direct.generate_and_evaluate_proposal(
+            fx["envelope"].id,
+            model="claude-sonnet-4-5",
+            compiled_context="ctx",
+        )
+    assert spy.calls == []
+
+    # 3. Chamada direta a OpenCodeAdapter sem egress_verifier -> OpenCodeEgressUnverifiedError
+    runner_called = False
+
+    def _never_runner(_inv: object) -> OpenCodeRawProcessResult:
+        nonlocal runner_called
+        runner_called = True
+        raise AssertionError("runner não pode ser chamado sem egress_verifier")
+
+    ad_prod = OpenCodeAdapter(
+        opencode_exe="opencode",
+        runner=_never_runner,
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        provider="anthropic",
+        endpoint="https://api.anthropic.com/v1/messages",
+    )
+    with pytest.raises(OpenCodeEgressUnverifiedError):
+        ad_prod.generate_proposal(
+            AgentProposalRequest(
+                project_id=fx["project"].id,
+                envelope_id=fx["envelope"].id,
+                compiled_context="ctx",
+                objective="obj",
+                model="claude-sonnet-4-5",
+            )
+        )
+    assert runner_called is False
