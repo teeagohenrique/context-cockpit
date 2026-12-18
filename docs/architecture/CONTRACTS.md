@@ -1,9 +1,29 @@
 # Cockpit de Contexto — Contratos Arquiteturais Fundamentais
 
-**Versão:** 1.3 (Especificação Pré-Implementação — C1–C9, GoalBudget e Refinamentos Operacionais)  
-**Data:** 16 de dezembro de 2026  
-**Referências superiores:** `docs/VISION.md` (v2.0) e `docs/ROADMAP.md` (v2.0)  
-**Status:** Especificação de referência arquitetural — não implica implementação concluída nem escolha prévia de tecnologia ou fornecedor
+**Versão:** 1.3 (Especificação Pré-Implementação — C1–C9, GoalBudget e Refinamentos Operacionais; texto original preservado abaixo)
+**Data:** 16 de dezembro de 2026 (reconciliado em 18 de dezembro de 2026 com `main` @ `4243d1a`, `user_version = 20`)
+**Referências superiores:** [`docs/VISION.md`](../VISION.md) (v2.0), [`docs/ROADMAP.md`](../ROADMAP.md), [`ARCHITECTURE_OVERVIEW.md`](ARCHITECTURE_OVERVIEW.md), [`CONTRATO_6_4B_PERSISTENCIA_TENTATIVAS.md`](CONTRATO_6_4B_PERSISTENCIA_TENTATIVAS.md) e [`docs/CONTRATO_TECNICO_6_4D.md`](../CONTRATO_TECNICO_6_4D.md)
+**Status:** Especificação conceitual preservada integralmente; consulte a matriz abaixo para distinguir o que está **Implementado** na `main` do que permanece **Parcial** ou **Planejado**.
+
+---
+
+## Matriz de Reconciliação C1–C9 (`main` @ `4243d1a`, `user_version = 20`)
+
+> O texto original dos Contratos 1 a 9 abaixo é mantido sem edições inline para preservar rastreabilidade histórica. A situação real de implementação na `main` é a seguinte:
+
+| Contrato | Estado Real | Evidências no Código / Schema | Limitações e Divergências vs. Texto Original |
+|---|---|---|---|
+| **C1 — Modelo Vivo** | **Parcialmente Implementado** | `operational_signals.py`, `evolution_snapshots.py`, `observability_summary.py`, `/api/projects/{id}/signals`, `/observability` (`evolution_routes.py`) | Não há tabela única `live_model`; projeção computada sobre tabelas reais. `no_work_needed` é retornado por projeto e escopo, não por `(project_id, goal_id)` como chave composta — o que implica que um projeto com múltiplos objetivos não distingue, no retorno atual, qual objetivo está sem trabalho pendente. Essa é uma limitação de rastreabilidade contratual, não de funcionamento: o conceito `no_work_needed` permanece válido, apenas sem granularidade por `goal_id`. |
+| **C2 — Planejamento & `MissionEnvelope`** | **Implementado** | `planner.py:ControlledPlannerService`, `mission_envelope.py:MissionEnvelopeService`, `l2_routes.py`, migrations `011, 013` | Imutabilidade pós-autorização e `GoalBudget` persistente implementados; `check_rule_refs` sem tabela `CheckRule` dedicada. |
+| **C3 — Governança Operacional** | **Parcialmente Implementado** | `MissionEnvelopeStatus` (`enums.py`), `mission_envelope_transitions` (append-only), `reconcile_abandoned_executions`, `egress_governance.py` (`019`) | Usa `MissionEnvelopeStatus` (8 estados: `draft`..`rejected`), não os 11 estados conceituais (`TRIAGE`, `KNOWLEDGE_CONSOLIDATION`); sem pausa parcial em runtime para `clarification_required`. |
+| **C4 — Execução, Verificação & Consolidação** | **Implementado** | `mission_executor.py:MissionExecutorService`, `workspace_isolation.py:WorkspaceIsolationService`, `workspace_integration.py:WorkspaceIntegrationService`, `operational_feedback.py:OperationalFeedbackService`, `l3_routes.py` (`014–015`) | Separação `COMPLETED` vs. `WORKSPACE_INTEGRATION` + detecção de deriva implementadas. `OpenCodeAdapter` (`proposal_only`) executa sem AppContainer nem bloqueio de rede em nível de SO. |
+| **C5 — Memória de Experiência & `CheckRule`** | **Parcialmente Implementado / Planejado** | `engineering_memory.py` (`012`), `operational_feedback.py` | Ciclo de lições em `engineering_memory` existe; **não existe** entidade/tabela `CheckRule` nem promoção automatizada para `CHECK_CANDIDATE`/`ACTIVE`. |
+| **C6 — Revisão Independente** | **Planejado** | Campos `review_state` e decisões humanas em `app.py`/`l2_routes.py` | **Não existe** agente revisor independente multi-família nem vereditos automatizados `PASS_WITH_WARNINGS`/`INCONCLUSIVE` de revisão. |
+| **C7 — Premissas & Planejamento Crítico** | **Parcialmente Implementado** | `PlanningVerdict` (`VALID`, `ADJUSTED`, `CLARIFICATION_REQUIRED`, `BLOCKED`), `planner.py` | Vereditos determinísticos implementados; análise semântica por agentes no *premise check* permanece futura. |
+| **C8 — Autonomia Progressiva** | **Parcialmente Implementado** | Reversibilidade/autoridade em `MissionEnvelope`, `egress_governance.py`, `operational_signals.py` | Progressão automática baseada em histórico acumulado permanece planejada (`Etapa 6.5+`). |
+| **C9 — Verificação & Conclusão** | **Implementado (Determinístico)** | `mission_executor.py:MissionExecutorService` (diff, escopo, checks, segredos), `store.py:finalize_mission_execution_atomic`, `agent_proposal.py:AgentProposalService.generate_and_evaluate_proposal` (`proposal_valid != patch_integrated`), `observability_correlation.py:record_proposal_attempt` (`020`) | **Distinção obrigatória C9 vs. C6:** C9 possui **verificação determinística implementada** (diff, escopo, checks, segredos), enquanto **revisão independente multi-família (C6)** permanece **planejada** — a verificação determinística **não** representa certificação independente de qualidade. |
+
+---
 
 ---
 
