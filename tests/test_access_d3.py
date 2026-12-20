@@ -44,31 +44,24 @@ from cockpit.access.credentials import (
     CredentialStore,
 )
 from cockpit.access.governed_access import (
-    GovernedAccessLayer,
-    PUBLIC_AUTH_FAILED,
     PUBLIC_SCOPE_DENIED,
+    GovernedAccessLayer,
 )
 from cockpit.access.models import (
     AccessPurpose,
     AuditDecision,
-    AuditDeliveryResult,
     AuditEventType,
 )
 from cockpit.domain.models import (
-    ContextItem,
-    ContextItemType,
     Decision,
     LifecycleState,
-    MissionEnvelope,
     Project,
     Stage,
     StageStatus,
-    utc_now_iso,
 )
 from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.mission_envelope import MissionEnvelopeService
-
 
 # ---------------------------------------------------------------------------
 # Fixtures e helpers
@@ -200,7 +193,7 @@ def test_credential_valid_authenticates(tmp_path: Path) -> None:
 
 def test_credential_inexistente_rejeitada(tmp_path: Path) -> None:
     db = _make_db(tmp_path)
-    store = CredentialStore(db)
+    CredentialStore(db)
     ga = _make_ga(db)
     token_inexistente = CredentialStore.generate_opaque_token()
     with pytest.raises(CredentialAuthenticationError) as exc:
@@ -350,7 +343,7 @@ def test_formato_hash_sha256(tmp_path: Path) -> None:
 
 
 def test_hash_hex_minusculo(tmp_path: Path) -> None:
-    store = CredentialStore.__new__(CredentialStore)
+    CredentialStore.__new__(CredentialStore)
     token = "abc"
     h = CredentialStore.hash_credential(token)
     hex_part = h[len("sha256:"):]
@@ -511,7 +504,7 @@ def test_client_id_falsificado_nao_e_identidade(tmp_path: Path) -> None:
 def test_negacao_publica_uniforme_autenticacao(tmp_path: Path) -> None:
     """Falha de autenticacao retorna codigo publico uniforme."""
     db = _make_db(tmp_path)
-    store = CredentialStore(db)
+    CredentialStore(db)
     ga = _make_ga(db)
     token_invalido = CredentialStore.generate_opaque_token()
     try:
@@ -538,9 +531,8 @@ def test_rotacao_sucesso(tmp_path: Path) -> None:
         purposes=[AccessPurpose.PROJECT_BRIEF_READ.value],
         tools=["get_project_brief"],
     )
-    ga = _make_ga(db)
 
-    novo_token, novo_cred, revocacao = None, None, None
+    _novo_token, novo_cred, revocacao = None, None, None
     # Usar rotate_credential diretamente.
     novo_cred, revocacao = store.rotate_credential(
         old_token_id=cred_antigo.token_id,
@@ -562,7 +554,6 @@ def test_rotacao_sucesso(tmp_path: Path) -> None:
 def test_rotacao_credencial_inexistente(tmp_path: Path) -> None:
     db = _make_db(tmp_path)
     store = CredentialStore(db)
-    ga = _make_ga(db)
     with pytest.raises(CredentialAuthenticationError) as exc:
         store.rotate_credential(
             old_token_id="mct_inexistente",
@@ -586,7 +577,6 @@ def test_rotacao_credencial_revogada(tmp_path: Path) -> None:
     store.revoke_credential(
         token_id=cred.token_id, revoked_by="admin", rationale="revocada antes"
     )
-    ga = _make_ga(db)
     with pytest.raises(CredentialAuthenticationError) as exc:
         store.rotate_credential(
             old_token_id=cred.token_id,
@@ -608,7 +598,6 @@ def test_rotacao_rollback_em_falha(tmp_path: Path) -> None:
         purposes=[AccessPurpose.PROJECT_BRIEF_READ.value],
         tools=["get_project_brief"],
     )
-    ga = _make_ga(db)
 
     # Simular falha: tentar rotacionar com new_allowed_purposes contendo
     # propósito invalido (o modelo Pydantic rejeita antes do INSERT, mas
@@ -645,13 +634,12 @@ def test_auditoria_eventos_sequenciais(tmp_path: Path) -> None:
         purposes=[AccessPurpose.PROJECT_BRIEF_READ.value],
         tools=["get_project_brief"],
     )
-    ga = _make_ga(db)
 
     # Simular uma operacao protegida completa (sem read_callable real,
     # so verificar que os eventos sao persistidos).
     # Aqui testamos diretamente o AuditStore.
     audit = AuditStore(db)
-    ev1 = audit.record_event(
+    audit.record_event(
         event_type=AuditEventType.REQUEST_RECEIVED,
         decision=AuditDecision.RECEIVED,
         project_id=project_id,
@@ -660,7 +648,7 @@ def test_auditoria_eventos_sequenciais(tmp_path: Path) -> None:
         purpose=AccessPurpose.PROJECT_BRIEF_READ.value,
         policy="LOCAL_ONLY",
     )
-    ev2 = audit.record_event(
+    audit.record_event(
         event_type=AuditEventType.IDENTITY_AUTHENTICATED,
         decision=AuditDecision.AUTHENTICATED,
         token_id=cred.token_id,
@@ -671,7 +659,7 @@ def test_auditoria_eventos_sequenciais(tmp_path: Path) -> None:
         purpose=AccessPurpose.PROJECT_BRIEF_READ.value,
         policy="LOCAL_ONLY",
     )
-    ev3 = audit.record_event(
+    audit.record_event(
         event_type=AuditEventType.AUTHORIZATION_GRANTED,
         decision=AuditDecision.GRANTED,
         token_id=cred.token_id,
@@ -682,7 +670,7 @@ def test_auditoria_eventos_sequenciais(tmp_path: Path) -> None:
         purpose=AccessPurpose.PROJECT_BRIEF_READ.value,
         policy="LOCAL_ONLY",
     )
-    ev4 = audit.record_event(
+    audit.record_event(
         event_type=AuditEventType.DISCLOSURE_AUTHORIZED,
         decision=AuditDecision.AUTHORIZED,
         token_id=cred.token_id,
@@ -754,7 +742,7 @@ def test_policy_local_only(tmp_path: Path) -> None:
 
 def test_classificacao_caminho_forbidden_negado(tmp_path: Path) -> None:
     db = _make_db(tmp_path)
-    from cockpit.services.egress_governance import EgressPolicy, EgressMode
+    from cockpit.services.egress_governance import EgressMode, EgressPolicy
     policy = EgressPolicy(
         mode=EgressMode.LOCAL_ONLY,
         forbidden_paths=(".env",),
@@ -1161,7 +1149,6 @@ def test_get_envelope_state_dispatched_nao_autoriza_nova_execucao(tmp_path: Path
         env.id, authorized_by="h", authorization_ref=decision.id,
     )
     # Transitar para DISPATCHED.
-    from cockpit.services.mission_envelope import MissionEnvelopeTransition
     env = env_svc.transition_status(
         env.id, to_status=__import__("cockpit.domain.models", fromlist=["MissionEnvelopeStatus"]).MissionEnvelopeStatus.DISPATCHED,
         actor="d", reason="Despachado",
@@ -1187,7 +1174,7 @@ def test_get_envelope_state_dispatched_nao_autoriza_nova_execucao(tmp_path: Path
 def test_get_envelope_state_envelope_inexistente_dentro_projeto(tmp_path: Path) -> None:
     db = _make_db(tmp_path)
     store = CredentialStore(db)
-    proj = repo = CockpitRepository(db).create_project(Project(name="Inex", north_star="x"))
+    proj = CockpitRepository(db).create_project(Project(name="Inex", north_star="x"))
 
     token, cred = _issue_credential(
         store, project_id=proj.id,

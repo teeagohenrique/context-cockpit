@@ -14,11 +14,10 @@ import hashlib
 import hmac
 import json
 import secrets
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from cockpit.access.models import (
-    AccessPurpose,
     AuthContext,
     ClientCredential,
     ClientCredentialRevocation,

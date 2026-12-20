@@ -10,14 +10,13 @@ A trilha é append-only: triggers de banco impedem UPDATE/DELETE ordinários.
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from cockpit.access.models import (
-    AuditDeliveryResult,
-    AuditDecision,
-    AuditEventType,
     EVENT_TO_DECISION,
+    AuditDecision,
+    AuditDeliveryResult,
+    AuditEventType,
     McpAuditEvent,
 )
 from cockpit.domain.models import utc_now_iso

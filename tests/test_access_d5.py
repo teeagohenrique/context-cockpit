@@ -21,34 +21,23 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import pytest
-
 from cockpit.access.audit import AuditStore
 from cockpit.access.credentials import CredentialStore
-from cockpit.domain.security import redact_secrets
 from cockpit.access.governed_access import (
-    GovernedAccessLayer,
-    AuditPersistenceError,
     INTERNAL_CREDENTIAL_EXPIRED,
     INTERNAL_CREDENTIAL_NOT_FOUND,
     INTERNAL_CREDENTIAL_REVOKED,
-    INTERNAL_PURPOSE_MISMATCH,
     INTERNAL_RESOURCE_NOT_FOUND,
     INTERNAL_SCOPE_DENIED,
-    PUBLIC_AUTH_FAILED,
     PUBLIC_SCOPE_DENIED,
+    GovernedAccessLayer,
 )
-from cockpit.access.models import (
-    AccessPurpose,
-    AuditDecision,
-    AuditDeliveryResult,
-    AuditEventType,
-)
-from cockpit.domain.models import Project, utc_now_iso
+from cockpit.access.models import AccessPurpose
+from cockpit.domain.models import Project
+from cockpit.domain.security import redact_secrets
 from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.mission_envelope import MissionEnvelopeService
-
 
 # ---------------------------------------------------------------------------
 # Fixtures e helpers
@@ -228,9 +217,7 @@ def test_authorize_escopos_adulterados_em_memoria_negados(tmp_path: Path) -> Non
 def test_authorize_credencial_inexistente_negada_direto(tmp_path: Path) -> None:
     """AuthContext com token_id inexistente no registro persistido resulta
     em negação fail-closed."""
-    from cockpit.access.credentials import CredentialStore
     db = _make_db(tmp_path)
-    store = CredentialStore(db)
     project_id = "prj_inex_direto"
     repo = CockpitRepository(db)
     repo.create_project(Project(name="Inex Direto", north_star="x"))
@@ -265,7 +252,6 @@ def test_authorize_credencial_inexistente_negada_direto(tmp_path: Path) -> None:
 def test_redact_secrets_sanitiza_campo_texto_na_auditoria(tmp_path: Path) -> None:
     """redact_secrets() deve sanitizar um padrão de segredo injetado em um
     campo textual que chega à auditoria (mcp_audit_events)."""
-    from cockpit.domain.security import redact_secrets
     db = _make_db(tmp_path)
     store = CredentialStore(db)
     repo = CockpitRepository(db)

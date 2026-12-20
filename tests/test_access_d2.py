@@ -21,11 +21,11 @@ import pytest
 from cockpit.access.audit import AuditStore
 from cockpit.access.credentials import CredentialStore
 from cockpit.access.models import (
-    AuditDeliveryResult,
-    AuditDecision,
-    AuditEventType,
-    AccessPurpose,
     EVENT_TO_DECISION,
+    AccessPurpose,
+    AuditDecision,
+    AuditDeliveryResult,
+    AuditEventType,
 )
 from cockpit.domain.models import utc_now_iso
 from cockpit.repositories.database import Database
@@ -460,61 +460,57 @@ def test_audit_insert_all_event_types(tmp_path: Path) -> None:
 def test_audit_rejects_unknown_event_type(tmp_path: Path) -> None:
     store = _seed_audit_store(tmp_path)
     db = store.db
-    with pytest.raises(sqlite3.Error):
-        with db.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO mcp_audit_events (
-                    event_id, event_type, timestamp, decision, created_at
-                ) VALUES (?, 'evento_inexistente', ?, 'received', ?)
-                """,
-                ("ev_bad", utc_now_iso(), utc_now_iso()),
-            )
+    with pytest.raises(sqlite3.Error), db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO mcp_audit_events (
+                event_id, event_type, timestamp, decision, created_at
+            ) VALUES (?, 'evento_inexistente', ?, 'received', ?)
+            """,
+            ("ev_bad", utc_now_iso(), utc_now_iso()),
+        )
 
 
 def test_audit_rejects_unknown_decision(tmp_path: Path) -> None:
     store = _seed_audit_store(tmp_path)
     db = store.db
-    with pytest.raises(sqlite3.Error):
-        with db.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO mcp_audit_events (
-                    event_id, event_type, timestamp, decision, created_at
-                ) VALUES (?, 'request_received', ?, 'decisao_inexistente', ?)
-                """,
-                ("ev_bad_dec", utc_now_iso(), utc_now_iso()),
-            )
+    with pytest.raises(sqlite3.Error), db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO mcp_audit_events (
+                event_id, event_type, timestamp, decision, created_at
+            ) VALUES (?, 'request_received', ?, 'decisao_inexistente', ?)
+            """,
+            ("ev_bad_dec", utc_now_iso(), utc_now_iso()),
+        )
 
 
 def test_audit_rejects_unknown_delivery_result(tmp_path: Path) -> None:
     store = _seed_audit_store(tmp_path)
     db = store.db
-    with pytest.raises(sqlite3.Error):
-        with db.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO mcp_audit_events (
-                    event_id, event_type, timestamp, decision, delivery_result, created_at
-                ) VALUES (?, 'transport_write_completed', ?, 'completed', 'resultado_invalido', ?)
-                """,
-                ("ev_bad_dr", utc_now_iso(), utc_now_iso()),
-            )
+    with pytest.raises(sqlite3.Error), db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO mcp_audit_events (
+                event_id, event_type, timestamp, decision, delivery_result, created_at
+            ) VALUES (?, 'transport_write_completed', ?, 'completed', 'resultado_invalido', ?)
+            """,
+            ("ev_bad_dr", utc_now_iso(), utc_now_iso()),
+        )
 
 
 def test_audit_rejects_nonexistent_token_fk(tmp_path: Path) -> None:
     store = _seed_audit_store(tmp_path)
     db = store.db
-    with pytest.raises(sqlite3.IntegrityError):
-        with db.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO mcp_audit_events (
-                    event_id, event_type, timestamp, decision, token_id, created_at
-                ) VALUES (?, 'identity_authenticated', ?, 'authenticated', 'mct_inexistente', ?)
-                """,
-                ("ev_fk_bad", utc_now_iso(), utc_now_iso()),
-            )
+    with pytest.raises(sqlite3.IntegrityError), db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO mcp_audit_events (
+                event_id, event_type, timestamp, decision, token_id, created_at
+            ) VALUES (?, 'identity_authenticated', ?, 'authenticated', 'mct_inexistente', ?)
+            """,
+            ("ev_fk_bad", utc_now_iso(), utc_now_iso()),
+        )
 
 
 def test_audit_allows_null_token_id_when_no_credential(tmp_path: Path) -> None:
@@ -539,16 +535,15 @@ def test_audit_event_id_uniqueness(tmp_path: Path) -> None:
         event_id="ev_dup_001",
     )
     db = store.db
-    with pytest.raises(sqlite3.IntegrityError):
-        with db.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO mcp_audit_events (
-                    event_id, event_type, timestamp, decision, created_at
-                ) VALUES (?, 'request_received', ?, 'received', ?)
-                """,
-                ("ev_dup_001", utc_now_iso(), utc_now_iso()),
-            )
+    with pytest.raises(sqlite3.IntegrityError), db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO mcp_audit_events (
+                event_id, event_type, timestamp, decision, created_at
+            ) VALUES (?, 'request_received', ?, 'received', ?)
+            """,
+            ("ev_dup_001", utc_now_iso(), utc_now_iso()),
+        )
 
 
 def test_audit_update_and_delete_blocked(tmp_path: Path) -> None:
@@ -582,7 +577,7 @@ def test_audit_list_and_get(tmp_path: Path) -> None:
         project_id="prj_aud",
         token_id=None,
     )
-    ev2 = store.record_event(
+    store.record_event(
         event_type=AuditEventType.AUTHORIZATION_DENIED,
         decision=AuditDecision.DENIED,
         client_id_institutional="cli-aud",
