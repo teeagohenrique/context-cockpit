@@ -1,11 +1,11 @@
 # ADR-019 — Governed Access Layer e Cockpit Context MCP
 
-- **Status:** Aprovado (parcial — Etapa D implementada e verificada)
+- **Status:** Aprovado (Etapa D implementada e verificada; Etapa E implementada e verificada)
 - **Data:** 18 de dezembro de 2026
 - **Branch:** `docs/adr-governed-access-layer-mcp` (a partir de `main` `b1c642e`)
 - **Relacionado a:** `ADR-014` (fronteira read-only), `ADR-016` (revalidação de evidências por trecho), `docs/DOMAIN_MODEL.md`, `docs/architecture/CONTRACTS.md`, `docs/architecture/ARCHITECTURE_OVERVIEW.md`, `pyproject.toml` (dependências atuais), `database/schema.sql` (`user_version = 21` apos migration 021)
 
-> **Nota normativa de abertura:** A aprovacao deste ADR consolida a arquitetura e os principios de governanca abaixo. A Etapa D (Governed Access Layer) foi implementada e verificada (D0-D5). A implementacao do servidor MCP, a adocao do SDK oficial, a autenticacao Windows e outras infraestruturas permanecem como etapas futuras, sujeitas a decisao humana explicita e validacao tecnica (Etapa E em diante).
+> **Nota normativa de abertura:** A aprovacao deste ADR consolida a arquitetura e os principios de governanca abaixo. A Etapa D (Governed Access Layer) foi implementada e verificada (D0-D5). A Etapa E (servidor MCP stdio como adaptador fino da GA) foi implementada e verificada. O servidor MCP e uma porta de entrada para a GA, nao uma segunda implementacao de governanca. A autenticacao Windows e outras infraestruturas permanecem como etapas futuras, sujeitas a decisao humana explicita e validacao tecnica (Etapa F em diante).
 
 ---
 
@@ -354,7 +354,7 @@ request_received
 | **B** | A aprovada | Contratos revisados + semântica epistemológica (5 dimensões) | Contratos assinados por humano |
 | **C** | B aprovada | Prova isolada: SDK `mcp`, `stdio`, autenticação Windows | 5 critérios C1-C5 aprovados |
 | **D** | C aprovada | `Governed Access Layer` + auditoria append-only | IMPLEMENTADO E VERIFICADO (D0-D5). Testes de rejeição fail-closed passam; auditoria não reescreve registros. Commit 56662b7. |
-| **E** | D aprovada | `get_project_brief` + consulta de estado do envelope | `LOCAL_ONLY` respeitado; não vazamento entre projetos; `envelope_hash` verificado |
+| **E** | D aprovada | Servidor MCP stdio como adaptador fino da GA (`get_project_brief`, `get_envelope_state`) | IMPLEMENTADO E VERIFICADO nesta sessão. Servidor MCP stdio via SDK `mcp` 2.3.0; credencial via `COCKPIT_MCP_TOKEN` removida do ambiente após leitura (`os.environ.pop`); exatamente duas ferramentas read-only; todas as operações atravessam a GA; anti-oráculo preservado; auditoria de transporte com `AuditPersistenceError` fail-closed; revogação mid-session efetiva na mesma `ClientSession`; encerramento real do subprocesso por EOF; `TRANSPORT_WRITE_COMPLETED` não emitido (limitação observável do SDK 2.3.0 documentada). Resultados desta sessão: suíte focada 150 passed; regressão completa 629 passed, 1 skipped. Commit pendente (working tree, sem commit/push/fetch). |
 | **F** | E aprovada | `get_governed_knowledge` | Tags epistemológicas contextuais; não promove `hypothesis`→`verified_fact` |
 | **G** | F aprovada | Avaliação de `get_compiled_context` | Nova decisão de segurança explícita (aprovação humana) |
 
@@ -374,7 +374,7 @@ request_received
 |---|---|---|---|
 | 1 | Mecanismo de provisionamento de credencial no Windows (handshake vs. variável de ambiente vs. processo filho) | Etapa C | Sim — provisao no lancamento; limitação residual: processos sob mesmo usuario/nivel de integridade nao sao isolados somente por ACL NTFS ou variaveis de ambiente (etapa C). Nao afirmar isolamento que nao foi demonstrado. |
 | 2 | Tabela concreta de auditoria de leitura (campos, nomes de triggers, migration futura) | Etapa D | Sim — `mcp_audit_events` implementada na migration 021 (`database/migrations/021_governed_access_layer.sql`) com triggers append-only, persistida via `AuditStore` (`src/cockpit/access/audit.py`). |
-| 3 | Adoção definitiva do SDK `mcp` (versão 2.3.0 observada localmente, não em `pyproject.toml`) | Etapa C | Sim — SDK `mcp` 2.3.0 validado na Etapa C (experimentos de protocolo e seguranca). Nao adotado definitivamente em `pyproject.toml`; servidor MCP nao implementado (etapa E em diante). |
+| 3 | Adoção definitiva do SDK `mcp` (versão 2.3.0 observada localmente, não em `pyproject.toml`) | Etapa C | Sim — SDK `mcp` 2.3.0 validado na Etapa C (experimentos de protocolo e seguranca). Nao adotado definitivamente em `pyproject.toml`; servidor MCP stdio implementado na Etapa E como adaptador fino da GA (`src/cockpit/mcp/server.py`). |
 | 4 | Política definitiva para múltiplos envelopes `AUTHORIZED` simultâneos | Etapa D | Sim — resolvido como `AMBIGUOUS` (fail-closed) em `src/cockpit/access/governed_access.py` (_compute_operational_authorization) e coberto por teste em `tests/test_access_d3.py` (multiplos authorized ambiguo). |
 | 5 | Contratos de resposta detalhados (campos opcionais vs. obrigatórios) | Etapa D/E | Sim — contratos B v4 implementados e testados em `src/cockpit/access/` (disclosure `{allowed, reason_code, policy}`, anti-oraculo cross-project, DISPATCHED nao autoriza nova execucao, ordenacao por envelope_version, integridade invalida, multiplos AUTHORIZED -> AMBIGUOUS). |
 | 6 | Mitigação completa de *prompt injection* | Pós-ADR (investigação específica) | Sim — permanece EXPLICITAMENTE EM ABERTO e NAO MITIGADA. Nao mitigada no estado atual; pendente de projeto e validacao (Seção 5). |
@@ -401,9 +401,18 @@ request_received
 | 16 | `win_acl.py` helpers DACL/AppContainer | `src/cockpit/harness/win_acl.py:537-566, 588-605` |
 | 17 | `env_contract.py` 10-key env | `src/cockpit/harness/env_contract.py:29-66, 229-266` |
 | 18 | SDK `mcp` 2.3.0 instalado (MIT) | `pip show mcp` (esta sessão, sem rede) |
-| 19 | `mcp` não em `pyproject.toml` | `pyproject.toml:11-25` |
+| 19 | `mcp` declarado como extra opcional `mcp` em `pyproject.toml` ([project.optional-dependencies], `mcp==2.3.0`) | `pyproject.toml:15-27` |
 | 20 | Nenhuma importação de `mcp` no Cockpit | Select-String vazio em `src\**\*.py` |
 | 21 | 5 dimensões epistemológicas reais | `src/cockpit/domain/models.py:132` (Evidence), `:648` (EngineeringMemoryEntry), `:509` (MissionEnvelope); `src/cockpit/domain/enums.py:28` (VerificationState), `:210-215` (MemoryValidityStatus), `:218-221` (MemoryReviewState), `:255-258` (SignalConfidence) |
+| 22 | Servidor MCP stdio implementado | `src/cockpit/mcp/server.py` |
+| 23 | Exatamente duas ferramentas MCP (`get_project_brief`, `get_envelope_state`) | `src/cockpit/mcp/server.py:MCP_TOOLS` |
+| 24 | Credencial via `COCKPIT_MCP_TOKEN` removida do ambiente após leitura | `src/cockpit/mcp/server.py:_load_startup_token` |
+| 25 | `record_delivery_event` converte falha de persistência em `AuditPersistenceError` | `src/cockpit/access/governed_access.py:record_delivery_event` |
+| 26 | `declared_actor` não persistido em `mcp_audit_events` | `tests/test_access_d4.py:test_declared_actor_nao_eh_persistido_na_auditoria` |
+| 27 | Revogação mid-session nega chamadas futuras | `tests/test_mcp_integration.py:test_revogacao_mid_session_nega_chamada_futura` |
+| 28 | Nenhum import proibido no servidor MCP | `tests/test_mcp_imports.py:test_servidor_mcp_nao_importa_modulos_proibidos` |
+| 29 | Dependência MCP como extra opcional com lockfile | `pyproject.toml:[project.optional-dependencies]mcp`; `requirements-ci.txt:mcp==2.3.0` |
+| 30 | Suite completa executável: 629 passed, 1 skipped (regressão completa desta sessão, 591.08s); suíte focada Etapa E + regressões D: 150 passed (38.01s). | Regressão completa executada nesta sessão. |
 
 ### Checklist de autoverificação (concluído antes de finalizar)
 
@@ -416,22 +425,30 @@ request_received
 | 5 | Nenhuma instrução para gravar `delivery_outcome_unknown` em banco falho | Confirmado (substituído por `audit_outcome_persisted` / ausência inferida, sem gravar em falha) |
 | 6 | *Prompt injection* classificado como não mitigado / pendente | Confirmado (Seção 5) |
 | 7 | Todas as evidências preservam `arquivo:linha` e símbolos reais | Confirmado (Índice de evidências acima) |
-| 8 | Testes D2: 27/27 PASS | Confirmado (`tests/test_access_d2.py`) |
-| 9 | Testes D3: 42/42 PASS | Confirmado (`tests/test_access_d3.py`) |
-| 10 | Testes D4: 18/18 PASS | Confirmado (`tests/test_access_d4.py`) |
-| 11 | Testes D5: 11/11 PASS | Confirmado (`tests/test_access_d5.py`) |
-| 12 | Suite completa executavel: 46/46 arquivos, 585/585 PASS | Confirmado (regressao em lotes) |
+| 8 | Testes D2-D5 + imports MCP + integração MCP + pinned deps + migrações: 150 passed | Confirmado nesta sessão (suíte focada, 38.01s). |
+| 9 | Regressão completa: 629 passed, 1 skipped | Confirmado nesta sessão (591.08s). |
+| 10 | Testes de integração MCP: 13 passed | Confirmado nesta sessão (29.68s). |
+| 11 | Servidor MCP stdio funciona com cliente real | Confirmado (`tests/test_mcp_integration.py`, 13 passed). |
+| 12 | Revogação mid-session efetiva na mesma ClientSession | Confirmado (`tests/test_mcp_integration.py::test_revogacao_mid_session_na_mesma_clientsession`). |
+| 13 | Dependência MCP declarada como extra opcional e coberta pelo teste de pins | Confirmado (`tests/test_pinned_dependencies.py`, extra `("api", "dev", "mcp")`). |
+| 14 | `TRANSPORT_WRITE_COMPLETED` não emitido | Confirmado (ausência do evento na auditoria; limitação do SDK 2.3.0 documentada). |
+| 15 | Encerramento real do subprocesso por EOF | Confirmado (`tests/test_mcp_integration.py::test_encerramento_por_eof_termina_subprocesso`). |
 
 ---
 
-## Confirmação Git Final (apos consolidacao da Etapa D)
+## Confirmação Git Final (apos implementacao da Etapa E, sem consolidacao)
 
 | Item | Valor |
 |---|---|
 | Branch | `docs/adr-governed-access-layer-mcp` |
-| Commit 1 (codigo Etapa D) | `56662b7` — 22 arquivos (migration 021, schema, database.py, pacote access, testes D2-D5) |
-| Commit 2 (documentacao ADR-019) | commit de atualizacao deste ADR |
-| `git status --short` | vazio (apos os dois commits) |
-| `git log -n 3 --stat` | dois commits separados, sem push |
+| Último commit local | `eedec20 docs(ADR-019): atualizar apos consolidacao da Etapa D` |
+| Commit anterior | `56662b7 feat(GA): etapa D ...` |
+| Base | `b1c642e (origin/main, main)`. A branch está 2 commits à frente de `origin/main`. |
+| Upstream | A branch não tem upstream. Nenhum `fetch` foi realizado. |
+| `git status --short` | arquivos modificados e novos da Etapa E (working tree, não consolidado) |
+| Alterações staged | Nenhuma. |
+| Commit realizado nesta sessão | Não. |
+| Push realizado | Não. |
+| Fetch realizado | Não. |
 
-A Etapa D foi implementada, testada e consolidada em dois commits locais. Nao houve push. A Etapa E nao foi iniciada.
+A Etapa D foi implementada, testada e consolidada em dois commits locais. A Etapa E foi implementada e testada nesta sessão (working tree com alterações, aguardando consolidação via commit — commit não realizado por deliberação). Não houve push nem fetch.
