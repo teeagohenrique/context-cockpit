@@ -18,7 +18,7 @@ CONTRIBUTING = ROOT / "CONTRIBUTING.md"
 
 EXPECTED_REGEN_CMD = (
     "uv pip compile pyproject.toml requirements-ci-build.in "
-    "--extra api --extra dev --universal --generate-hashes "
+    "--extra api --extra dev --extra mcp --universal --generate-hashes "
     "--python-version 3.11 --no-annotate -o requirements-ci.txt"
 )
 
@@ -79,7 +79,7 @@ def test_requirements_ci_pins_all_pyproject_dependencies_with_compatible_version
     expected_specs.extend(pyproject_data.get("build-system", {}).get("requires", []))
     project = pyproject_data.get("project", {})
     expected_specs.extend(project.get("dependencies", []))
-    for extra in ("api", "dev"):
+    for extra in ("api", "dev", "mcp"):
         expected_specs.extend(project.get("optional-dependencies", {}).get(extra, []))
 
     pinned = _parse_requirements_ci(REQUIREMENTS_CI.read_text(encoding="utf-8"))

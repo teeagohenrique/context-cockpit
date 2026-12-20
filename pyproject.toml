@@ -23,6 +23,9 @@ dev = [
     "pytest-cov>=5.0",
     "ruff>=0.8.0",
 ]
+mcp = [
+    "mcp==2.3.0",
+]
 
 [project.scripts]
 cockpit = "cockpit.__main__:main"

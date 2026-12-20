@@ -14,10 +14,9 @@ Não implementa servidor MCP, adaptador stdio, OpenCode, transporte ou execuçã
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+import contextlib
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
+from sqlite3 import Error as SqliteError
 
 import pytest
 
@@ -27,10 +26,13 @@ from cockpit.access.credentials import (
     CredentialStore,
 )
 from cockpit.access.governed_access import (
-    GovernedAccessLayer,
+    INTERNAL_AUDIT_PERSISTENCE_FAILED,
+    INTERNAL_RESOURCE_NOT_FOUND,
     PUBLIC_AUTH_FAILED,
     PUBLIC_SCOPE_DENIED,
-    INTERNAL_RESOURCE_NOT_FOUND,
+    AuditPersistenceError,
+    GovernedAccessError,
+    GovernedAccessLayer,
 )
 from cockpit.access.models import (
     AccessPurpose,
@@ -39,20 +41,15 @@ from cockpit.access.models import (
     AuditEventType,
 )
 from cockpit.domain.models import (
-    ContextItem,
-    ContextItemType,
     Decision,
     LifecycleState,
-    MissionEnvelope,
     Project,
     Stage,
     StageStatus,
-    utc_now_iso,
 )
 from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.mission_envelope import MissionEnvelopeService
-
 
 # ---------------------------------------------------------------------------
 # Fixtures e helpers
@@ -490,14 +487,14 @@ def test_falha_auditoria_pos_transporte_sem_reenvio_automatico(tmp_path: Path) -
         # Falhar apenas no evento de transporte (delivery).
         et = kwargs.get("event_type")
         if et in (AuditEventType.TRANSPORT_WRITE_COMPLETED, AuditEventType.TRANSPORT_WRITE_FAILED):
-            raise RuntimeError("Falha simulada ao persistir resultado do transporte")
+            raise SqliteError("Falha simulada ao persistir resultado do transporte")
         return original_record(*args, **kwargs)
 
     ga.audit.record_event = record_event_falha_resultado
 
     try:
         # Registro manual de tentativa (simulando adaptador que já tentou escrever).
-        try:
+        with contextlib.suppress(AuditPersistenceError):
             ga.record_delivery_event(
                 event_type=AuditEventType.DELIVERY_ATTEMPTED,
                 decision=AuditDecision.ATTEMPTED,
@@ -510,11 +507,10 @@ def test_falha_auditoria_pos_transporte_sem_reenvio_automatico(tmp_path: Path) -
                 delivery_result=AuditDeliveryResult.NOT_ATTEMPTED,
                 policy="LOCAL_ONLY",
             )
-        except RuntimeError:
-            pass
 
         # Tentativa de registrar resultado falha na persistência.
-        try:
+        with contextlib.suppress(AuditPersistenceError):
+            # Falha esperada - não deve haver reenvio automático.
             ga.record_delivery_event(
                 event_type=AuditEventType.TRANSPORT_WRITE_COMPLETED,
                 decision=AuditDecision.COMPLETED,
@@ -527,9 +523,6 @@ def test_falha_auditoria_pos_transporte_sem_reenvio_automatico(tmp_path: Path) -
                 delivery_result=AuditDeliveryResult.COMPLETED,
                 policy="LOCAL_ONLY",
             )
-        except RuntimeError:
-            # Falha esperada - não deve haver reenvio automático.
-            pass
     finally:
         ga.audit.record_event = original_record
 
@@ -628,7 +621,6 @@ def test_segredos_em_metadados_sanitizados(tmp_path: Path) -> None:
 def test_mensagem_erro_sem_conteudo_sensivel(tmp_path: Path) -> None:
     """Mensagens públicas de erro não expõem segredos ou detalhes internos."""
     db = _make_db(tmp_path)
-    store = CredentialStore(db)
     ga = _make_ga(db)
 
     token_invalido = CredentialStore.generate_opaque_token()
@@ -849,12 +841,150 @@ def test_raw_token_scrubbing_em_campos_textuais_nao_confiaveis(tmp_path: Path) -
         )
 
 
-def test_raw_token_scrubbing_em_declared_actor(tmp_path: Path) -> None:
-    """Token bruto em declared_actor também deve ser scrubado."""
+# ============================================================================
+# Ressalva 1 da Etapa D — record_delivery_event converte falha de
+# persistência em AuditPersistenceError
+# ============================================================================
+
+def test_record_delivery_event_falha_persistencia_levanta_audit_persistence_error(
+    tmp_path: Path,
+) -> None:
+    """Falha na persistência do evento de transporte deve ser convertida
+    em AuditPersistenceError, não vazar sqlite3.Error bruto."""
     db = _make_db(tmp_path)
     store = CredentialStore(db)
     repo = CockpitRepository(db)
-    project = repo.create_project(Project(name="Scrub Actor", north_star="x"))
+    project = repo.create_project(Project(name="Transporte", north_star="x"))
+    project_id = project.id
+    token, cred = _issue_credential(
+        store,
+        project_id=project_id,
+        purposes=[AccessPurpose.PROJECT_BRIEF_READ.value],
+        tools=["get_project_brief"],
+    )
+    ga = _make_ga(db)
+
+    # Injetar falha de persistência apenas no evento de transporte.
+    original_record = ga.audit.record_event
+    call_count = {"n": 0}
+
+    def record_event_com_falha_no_transporte(*args, **kwargs):
+        call_count["n"] += 1
+        et = kwargs.get("event_type")
+        if et in (
+            AuditEventType.TRANSPORT_WRITE_COMPLETED,
+            AuditEventType.TRANSPORT_WRITE_FAILED,
+        ):
+            raise SqliteError("Falha simulada de persistência de transporte")
+        return original_record(*args, **kwargs)
+
+    ga.audit.record_event = record_event_com_falha_no_transporte
+
+    try:
+        # A tentativa de transporte (DELIVERY_ATTEMPTED) deve ser aceita.
+        ga.record_delivery_event(
+            event_type=AuditEventType.DELIVERY_ATTEMPTED,
+            decision=AuditDecision.ATTEMPTED,
+            token_id=cred.token_id,
+            client_id_institutional=project_id,
+            project_id=project_id,
+            tool="get_project_brief",
+            request_id="req_transporte",
+            purpose=AccessPurpose.PROJECT_BRIEF_READ.value,
+            delivery_result=AuditDeliveryResult.NOT_ATTEMPTED,
+            policy="LOCAL_ONLY",
+        )
+
+        # A conclusão de transporte deve converter a falha de persistência
+        # em AuditPersistenceError, não deixar vazar sqlite3.Error.
+        try:
+            ga.record_delivery_event(
+                event_type=AuditEventType.TRANSPORT_WRITE_COMPLETED,
+                decision=AuditDecision.COMPLETED,
+                token_id=cred.token_id,
+                client_id_institutional=project_id,
+                project_id=project_id,
+                tool="get_project_brief",
+                request_id="req_transporte",
+                purpose=AccessPurpose.PROJECT_BRIEF_READ.value,
+                delivery_result=AuditDeliveryResult.COMPLETED,
+                policy="LOCAL_ONLY",
+            )
+            raise AssertionError("Deveria ter levantado AuditPersistenceError")
+        except AuditPersistenceError as exc:
+            assert exc.reason_code == INTERNAL_AUDIT_PERSISTENCE_FAILED
+            assert exc.__cause__ is not None
+            # Não deixa vazar sqlite3.Error bruto.
+            assert not isinstance(exc, SqliteError)
+        finally:
+            ga.audit.record_event = original_record
+    finally:
+        ga.audit.record_event = original_record
+
+    # Não houve retry: apenas uma tentativa de cada tipo de evento.
+    eventos = ga.audit.list_events(request_id="req_transporte")
+    tentativas = [
+        e
+        for e in eventos
+        if e.event_type == AuditEventType.DELIVERY_ATTEMPTED
+    ]
+    conclusoes = [
+        e
+        for e in eventos
+        if e.event_type == AuditEventType.TRANSPORT_WRITE_COMPLETED
+    ]
+    assert len(tentativas) == 1, "Não deve haver retry de DELIVERY_ATTEMPTED"
+    assert len(conclusoes) == 0, "Falha de persistência não produz falso TRANSPORT_WRITE_COMPLETED"
+
+
+def test_record_delivery_event_evento_invalido_levanta_governed_access_error(
+    tmp_path: Path,
+) -> None:
+    """Erros de validação de domínio continuam seguindo o contrato de domínio."""
+    db = _make_db(tmp_path)
+    store = CredentialStore(db)
+    repo = CockpitRepository(db)
+    project = repo.create_project(Project(name="Validação", north_star="x"))
+    project_id = project.id
+    token, cred = _issue_credential(
+        store,
+        project_id=project_id,
+        purposes=[AccessPurpose.PROJECT_BRIEF_READ.value],
+        tools=["get_project_brief"],
+    )
+    ga = _make_ga(db)
+
+    try:
+        ga.record_delivery_event(
+            event_type=AuditEventType.REQUEST_RECEIVED,  # não é evento de transporte
+            decision=AuditDecision.RECEIVED,
+            token_id=cred.token_id,
+            client_id_institutional=project_id,
+            project_id=project_id,
+            tool="get_project_brief",
+            request_id="req_invalido",
+            purpose=AccessPurpose.PROJECT_BRIEF_READ.value,
+            delivery_result=AuditDeliveryResult.NOT_ATTEMPTED,
+            policy="LOCAL_ONLY",
+        )
+        raise AssertionError("Deveria ter levantado GovernedAccessError")
+    except GovernedAccessError:
+        pass  # contrato de domínio preservado
+
+
+def test_declared_actor_nao_eh_persistido_na_auditoria(tmp_path: Path) -> None:
+    """declared_actor nao e um campo da tabela mcp_audit_events.
+
+    O campo existe em AuthContext (models.py:302) mas nao e enviado para
+    AuditStore.record_event() nem persistido em mcp_audit_events.
+    Portanto nao ha scrubbing de raw_token sobre declared_actor na auditoria;
+    o campo simplesmente nao chega ao banco. Este teste confirma a ausencia
+    do campo na trilha de auditoria persistida.
+    """
+    db = _make_db(tmp_path)
+    store = CredentialStore(db)
+    repo = CockpitRepository(db)
+    project = repo.create_project(Project(name="Declared Actor", north_star="x"))
     project_id = project.id
     raw_token = CredentialStore.generate_opaque_token()
     token, cred = store.issue_credential(
@@ -871,13 +1001,16 @@ def test_raw_token_scrubbing_em_declared_actor(tmp_path: Path) -> None:
     dec = ga.get_project_brief(
         raw_token=token,
         project_id=project_id,
-        request_id="req_scrub_actor",
+        request_id="req_declared_actor",
         declared_actor=declared_actor_com_token,
     )
     assert dec.allowed is True
 
+    # confirmed: declared_actor nao aparece como coluna na tabela de auditoria.
     eventos = ga.audit.list_events()
     for e in eventos:
+        # Os campos textualemente persistidos sao os 7 campos do _record_audit_event.
+        # declared_actor nao esta entre eles.
         campos_texto = [
             e.event_id, e.event_type.value, e.decision.value,
             e.reason_code or "", e.policy or "",

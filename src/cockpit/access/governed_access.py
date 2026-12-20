@@ -31,7 +31,6 @@ from cockpit.access.models import (
     CredentialState,
     DisclosureDecision,
 )
-from cockpit.domain.models import utc_now_iso
 from cockpit.domain.security import detect_secrets, redact_secrets
 from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
@@ -868,17 +867,14 @@ class GovernedAccessLayer:
         - Mais de 1 AUTHORIZED íntegro → AMBIGUOUS (fail-closed).
         - Integridade inválida → NONE com integrity_invalid.
         """
-        USEABLE_STATUSES = {MissionEnvelopeStatus.AUTHORIZED}
-
         # Filtra envelopes íntegros e em status AUTHORIZED.
         eligible_authorized = []
         all_terminal = True
         any_envelopes = len(envelopes) > 0
 
         for env in envelopes:
-            if env.status == MissionEnvelopeStatus.AUTHORIZED:
-                if self._envelope_integrity(env) == "valid":
-                    eligible_authorized.append(env)
+            if env.status == MissionEnvelopeStatus.AUTHORIZED and self._envelope_integrity(env) == "valid":
+                eligible_authorized.append(env)
             if env.status not in {
                 MissionEnvelopeStatus.COMPLETED,
                 MissionEnvelopeStatus.REJECTED,
@@ -953,7 +949,7 @@ class GovernedAccessLayer:
         self,
         *,
         event_type: AuditEventType,
-        decision: AccessDecision,
+        decision: AuditDecision,
         token_id: str | None = None,
         client_id_institutional: str | None = None,
         project_id: str | None = None,
@@ -981,16 +977,22 @@ class GovernedAccessLayer:
                 "record_delivery_event só aceita eventos de transporte."
             )
 
-        self.audit.record_event(
-            event_type=event_type,
-            decision=decision,
-            token_id=token_id,
-            client_id_institutional=client_id_institutional,
-            project_id=project_id,
-            tool=tool,
-            request_id=request_id,
-            purpose=purpose,
-            reason_code=reason_code,
-            policy=policy or self.egress_policy.mode.value,
-            delivery_result=delivery_result,
-        )
+        try:
+            self.audit.record_event(
+                event_type=event_type,
+                decision=decision,
+                token_id=token_id,
+                client_id_institutional=client_id_institutional,
+                project_id=project_id,
+                tool=tool,
+                request_id=request_id,
+                purpose=purpose,
+                reason_code=reason_code,
+                policy=policy or self.egress_policy.mode.value,
+                delivery_result=delivery_result,
+            )
+        except Exception as exc:  # falha de persistência = falha de auditoria
+            raise AuditPersistenceError(
+                reason_code=INTERNAL_AUDIT_PERSISTENCE_FAILED,
+                public_message="Falha na persistência de auditoria de transporte. Operação bloqueada.",
+            ) from exc
