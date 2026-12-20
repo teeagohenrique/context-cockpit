@@ -37,7 +37,7 @@ Esta ADR estabelece a **Governed Access Layer** como fronteira institucional de 
 |---|---|---|
 | Mecanismo de provisionamento de credencial no Windows (handshake vs. variável de ambiente vs. processo filho) | `[DECISÃO HUMANA PENDENTE]` | handshake vs. env var vs. processo filho não definido |
 | Tabela concreta de auditoria de leitura (campos, nomes de triggers, migration futura) | `[DECISÃO HUMANA PENDENTE]` | Design da tabela própria ainda não definido |
-| Adoção definitiva do SDK `mcp` | `[VALIDAÇÃO TÉCNICA OBRIGATÓRIA — ETAPA C]` | `pip show mcp` (local, MIT); não em `pyproject.toml`; adoção condicionada à prova |
+| Adoção definitiva do SDK `mcp` | `[ADOTADO COMO EXTRA OPCIONAL NA ETAPA E]` | Extra opcional `mcp = ["mcp==2.3.0"]` em `pyproject.toml`, pinado com hashes em `requirements-ci.txt` |
 | Contratos de resposta detalhados (campos opcionais vs. obrigatórios) | `[DECISÃO HUMANA PENDENTE]` | Detalhamento dos envelopes de resposta ainda em aberto |
 | Política para múltiplos envelopes `AUTHORIZED` simultâneos | `[DECISÃO HUMANA PENDENTE]` | Lacuna documentada na matriz de estados; não coberta por teste existente |
 | Mitigação de *prompt injection* | `[DECISÃO HUMANA PENDENTE]` | Classificada como não mitigada / pendente de projeto e validação |
@@ -77,7 +77,7 @@ Esta ADR estabelece a **Governed Access Layer** como fronteira institucional de 
                        ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │ 5. CockpitRepository + SQLite                                       │
-│  Único gateway de leitura ao banco (`user_version = 20`);           │
+│  Único gateway de leitura ao banco (`user_version = 21`);           │
 │  registros de governança append-only                                │
 └─────────────────────────────────────────────────────────────────────┘
 ```
@@ -436,23 +436,10 @@ request_received
 
 ---
 
-## Confirmação Git Final (apos consolidacao da Etapa E e higiene de CI da Etapa D)
+## Confirmação Git Final (marcos históricos da implementação)
 
-| Item | Valor |
+| Marco | Commits |
 |---|---|
-| Branch | `docs/adr-governed-access-layer-mcp` |
-| HEAD | `6288f5e fix(access): resolve Stage D ruff lint issues and F811 in access tests` |
-| Commit 5 (higiene CI Etapa D) | `6288f5e` — 6 arquivos (audit.py, credentials.py, models.py, test_access_d2.py, test_access_d3.py, test_access_d5.py) |
-| Commit 4 (documentacao ADR-019) | `6ad48ae` — 1 arquivo (docs/ADR/ADR-019-governed-access-layer-mcp.md) |
-| Commit 3 (implementacao Etapa E) | `222cb33` — 11 arquivos (MCP server, testes, dependencias) |
-| Commit 2 (documentacao Etapa D) | `eedec20 docs(ADR-019): atualizar apos consolidacao da Etapa D` |
-| Commit 1 (implementacao Etapa D) | `56662b7 feat(GA): etapa D ...` |
-| Base | `b1c642e (origin/main, main)`. A branch está 5 commits à frente de `origin/main`. |
-| Upstream | A branch não tem upstream configurado. Nenhum `fetch` foi realizado. |
-| `git status --short` | working tree limpo |
-| Alterações staged | Nenhuma. |
-| Commit realizado nesta sessão | Sim (commits 3, 4 e 5). |
-| Push realizado | Não. |
-| Fetch realizado | Não. |
-
-A Etapa D foi implementada, testada e consolidada em dois commits locais (`56662b7` e `eedec20`). A Etapa E foi implementada, testada e consolidada nos commits `222cb33` (implementacao) e `6ad48ae` (documentacao). A higiene de CI da Etapa D foi consolidada no commit `6288f5e` (47 erros Ruff resolvidos). Working tree limpo. Nao houve push nem fetch.
+| Etapa D — Governed Access Layer e schema v21 | `56662b7`, `eedec20` |
+| Etapa E — MCP stdio e atualização do ADR-019 | `222cb33`, `6ad48ae` |
+| Higiene de CI da Etapa D | `6288f5e` |
