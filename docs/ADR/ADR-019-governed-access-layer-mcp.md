@@ -354,7 +354,7 @@ request_received
 | **B** | A aprovada | Contratos revisados + semântica epistemológica (5 dimensões) | Contratos assinados por humano |
 | **C** | B aprovada | Prova isolada: SDK `mcp`, `stdio`, autenticação Windows | 5 critérios C1-C5 aprovados |
 | **D** | C aprovada | `Governed Access Layer` + auditoria append-only | IMPLEMENTADO E VERIFICADO (D0-D5). Testes de rejeição fail-closed passam; auditoria não reescreve registros. Commit 56662b7. |
-| **E** | D aprovada | Servidor MCP stdio como adaptador fino da GA (`get_project_brief`, `get_envelope_state`) | IMPLEMENTADO E VERIFICADO nesta sessão. Servidor MCP stdio via SDK `mcp` 2.3.0; credencial via `COCKPIT_MCP_TOKEN` removida do ambiente após leitura (`os.environ.pop`); exatamente duas ferramentas read-only; todas as operações atravessam a GA; anti-oráculo preservado; auditoria de transporte com `AuditPersistenceError` fail-closed; revogação mid-session efetiva na mesma `ClientSession`; encerramento real do subprocesso por EOF; `TRANSPORT_WRITE_COMPLETED` não emitido (limitação observável do SDK 2.3.0 documentada). Resultados desta sessão: suíte focada 150 passed; regressão completa 629 passed, 1 skipped. Commit pendente (working tree, sem commit/push/fetch). |
+| **E** | D aprovada | Servidor MCP stdio como adaptador fino da GA (`get_project_brief`, `get_envelope_state`) | IMPLEMENTADO E VERIFICADO nesta sessão. Servidor MCP stdio via SDK `mcp` 2.3.0; credencial via `COCKPIT_MCP_TOKEN` removida do ambiente após leitura (`os.environ.pop`); exatamente duas ferramentas read-only; todas as operações atravessam a GA; anti-oráculo preservado; auditoria de transporte com `AuditPersistenceError` fail-closed; revogação mid-session efetiva na mesma `ClientSession`; encerramento real do subprocesso por EOF; `TRANSPORT_WRITE_COMPLETED` não emitido (limitação observável do SDK 2.3.0 documentada). Resultados desta sessão: suíte focada 150 passed; regressão completa 629 passed, 1 skipped. Consolidado nos commits `222cb33` (implementação) e `6ad48ae` (documentação). Higiene de CI da Etapa D consolidada no commit `6288f5e`. |
 | **F** | E aprovada | `get_governed_knowledge` | Tags epistemológicas contextuais; não promove `hypothesis`→`verified_fact` |
 | **G** | F aprovada | Avaliação de `get_compiled_context` | Nova decisão de segurança explícita (aprovação humana) |
 
@@ -436,19 +436,23 @@ request_received
 
 ---
 
-## Confirmação Git Final (apos implementacao da Etapa E, sem consolidacao)
+## Confirmação Git Final (apos consolidacao da Etapa E e higiene de CI da Etapa D)
 
 | Item | Valor |
 |---|---|
 | Branch | `docs/adr-governed-access-layer-mcp` |
-| Último commit local | `eedec20 docs(ADR-019): atualizar apos consolidacao da Etapa D` |
-| Commit anterior | `56662b7 feat(GA): etapa D ...` |
-| Base | `b1c642e (origin/main, main)`. A branch está 2 commits à frente de `origin/main`. |
-| Upstream | A branch não tem upstream. Nenhum `fetch` foi realizado. |
-| `git status --short` | arquivos modificados e novos da Etapa E (working tree, não consolidado) |
+| HEAD | `6288f5e fix(access): resolve Stage D ruff lint issues and F811 in access tests` |
+| Commit 5 (higiene CI Etapa D) | `6288f5e` — 6 arquivos (audit.py, credentials.py, models.py, test_access_d2.py, test_access_d3.py, test_access_d5.py) |
+| Commit 4 (documentacao ADR-019) | `6ad48ae` — 1 arquivo (docs/ADR/ADR-019-governed-access-layer-mcp.md) |
+| Commit 3 (implementacao Etapa E) | `222cb33` — 11 arquivos (MCP server, testes, dependencias) |
+| Commit 2 (documentacao Etapa D) | `eedec20 docs(ADR-019): atualizar apos consolidacao da Etapa D` |
+| Commit 1 (implementacao Etapa D) | `56662b7 feat(GA): etapa D ...` |
+| Base | `b1c642e (origin/main, main)`. A branch está 5 commits à frente de `origin/main`. |
+| Upstream | A branch não tem upstream configurado. Nenhum `fetch` foi realizado. |
+| `git status --short` | working tree limpo |
 | Alterações staged | Nenhuma. |
-| Commit realizado nesta sessão | Não. |
+| Commit realizado nesta sessão | Sim (commits 3, 4 e 5). |
 | Push realizado | Não. |
 | Fetch realizado | Não. |
 
-A Etapa D foi implementada, testada e consolidada em dois commits locais. A Etapa E foi implementada e testada nesta sessão (working tree com alterações, aguardando consolidação via commit — commit não realizado por deliberação). Não houve push nem fetch.
+A Etapa D foi implementada, testada e consolidada em dois commits locais (`56662b7` e `eedec20`). A Etapa E foi implementada, testada e consolidada nos commits `222cb33` (implementacao) e `6ad48ae` (documentacao). A higiene de CI da Etapa D foi consolidada no commit `6288f5e` (47 erros Ruff resolvidos). Working tree limpo. Nao houve push nem fetch.
