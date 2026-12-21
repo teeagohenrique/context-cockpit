@@ -709,6 +709,24 @@ class CockpitRepository:
             ).fetchall()
         return [self._row_to_skill(r) for r in rows]
 
+    def list_project_skills_state(self, project_id: str) -> dict[str, tuple[Skill, bool]]:
+        """Retorna skills associadas ao projeto (habilitadas ou não) com flag enabled."""
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*, ps.enabled AS project_enabled
+                FROM project_skills ps
+                INNER JOIN skills s ON s.id = ps.skill_id
+                WHERE ps.project_id = ?
+                ORDER BY s.id ASC
+                """,
+                (project_id,),
+            ).fetchall()
+        return {
+            str(row["id"]): (self._row_to_skill(row), bool(row["project_enabled"]))
+            for row in rows
+        }
+
     # --- Packages & Package Items ---
 
     def next_package_version(self, stage_id: str) -> int:
@@ -907,6 +925,19 @@ class CockpitRepository:
     def get_package(self, package_id: str) -> Package | None:
         with self.db.transaction() as conn:
             row = conn.execute("SELECT * FROM packages WHERE id = ?", (package_id,)).fetchone()
+        return self._row_to_package(row) if row else None
+
+    def get_package_for_project(self, project_id: str, package_id: str) -> Package | None:
+        """Busca pacote restrito ao project_id via JOIN com stages (isolamento SQL)."""
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT p.* FROM packages p
+                INNER JOIN stages s ON p.stage_id = s.id
+                WHERE p.id = ? AND s.project_id = ?
+                """,
+                (package_id, project_id),
+            ).fetchone()
         return self._row_to_package(row) if row else None
 
     def list_packages_for_stage(self, stage_id: str) -> list[Package]:

@@ -14,6 +14,7 @@ OpenCode.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from typing import Any
@@ -33,7 +34,13 @@ from cockpit.access.models import (
     CredentialState,
     DisclosureDecision,
 )
+from cockpit.domain.models import LifecycleState, PackageStatus
 from cockpit.domain.security import detect_secrets, redact_secrets
+from cockpit.export.renderer import (
+    SnapshotHashStatus,
+    render_package_markdown,
+    verify_snapshot_integrity,
+)
 from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.egress_governance import (
@@ -56,6 +63,7 @@ TOOL_PURPOSE_MAP: dict[str, str] = {
     "get_project_brief": AccessPurpose.PROJECT_BRIEF_READ.value,
     "get_envelope_state": AccessPurpose.ENVELOPE_STATE_READ.value,
     "get_governed_knowledge": AccessPurpose.GOVERNED_KNOWLEDGE_READ.value,
+    "get_compiled_context": AccessPurpose.COMPILED_CONTEXT_READ.value,
 }
 
 # Constantes de validação para get_governed_knowledge (V1).
@@ -83,6 +91,10 @@ INTERNAL_INVALID_REQUEST = "invalid_request"
 INTERNAL_AMBIGUOUS = "ambiguous_authorization"
 INTERNAL_SECRET_DETECTED = "secret_detected"
 INTERNAL_AUDIT_PERSISTENCE_FAILED = "audit_persistence_failed"
+INTERNAL_ENVELOPE_NOT_AUTHORIZED = "envelope_not_authorized"
+INTERNAL_ENVELOPE_MISSING_PACKAGE = "envelope_missing_package"
+INTERNAL_PACKAGE_NOT_APPROVED = "package_not_approved"
+INTERNAL_PAYLOAD_TOO_LARGE = "payload_too_large"
 
 
 class GovernedAccessError(Exception):
@@ -91,6 +103,76 @@ class GovernedAccessError(Exception):
 
 class DisclosureBlockedError(GovernedAccessError):
     """Revelação bloqueada por controles de conteúdo ou política."""
+
+
+def serialize_disclosure_decision(
+    decision: Any, *, is_error: bool = False
+) -> dict[str, Any]:
+    """Serializa uma ``DisclosureDecision`` no formato exato do envelope MCP."""
+    return {
+        "allowed": decision.allowed,
+        "reason_code": decision.reason_code,
+        "policy": decision.policy,
+        "data": decision.data,
+        "metadata_minimal": getattr(decision, "metadata_minimal", {}) or {},
+        "project_id": getattr(decision, "project_id", None),
+        "tool": getattr(decision, "tool", None),
+        "purpose": getattr(decision, "purpose", None),
+        "is_error": is_error,
+    }
+
+
+def _converge_mcp_envelope_bytes(
+    *,
+    reason_code: str | None,
+    policy: str,
+    data: Any,
+    base_meta: dict[str, Any],
+) -> tuple[bool, int]:
+    """Calcula em forma fechada O(1) o tamanho UTF-8 exato do envelope JSON MCP.
+
+    Seja ``B`` o tamanho em bytes UTF-8 do envelope quando ``payload_bytes = 0``
+    (1 dígito ASCII). Para qualquer inteiro não negativo ``N`` com ``d`` dígitos,
+    o tamanho exato é ``S(d) = (B - 1) + d``. Como ``B >= 2``, o ponto fixo
+    ``N = (B - 1) + d`` com ``d = len(str(N))`` é atingido em no máximo 2 passos
+    (``d0`` ou ``d0 + 1``) e validado por uma serialização final exata.
+    """
+    probe = DisclosureDecision(
+        allowed=True,
+        reason_code=reason_code,
+        policy=policy,
+        data=data,
+        metadata_minimal={**base_meta, "payload_bytes": 0},
+    )
+    base_bytes_with_zero = len(
+        json.dumps(
+            serialize_disclosure_decision(probe, is_error=False),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    fixed_without_digits = base_bytes_with_zero - 1
+    digits = len(str(max(fixed_without_digits, 1)))
+    candidate_size = fixed_without_digits + digits
+    if len(str(candidate_size)) != digits:
+        digits = len(str(candidate_size))
+        candidate_size = fixed_without_digits + digits
+
+    verified = DisclosureDecision(
+        allowed=True,
+        reason_code=reason_code,
+        policy=policy,
+        data=data,
+        metadata_minimal={**base_meta, "payload_bytes": candidate_size},
+    )
+    actual_bytes = len(
+        json.dumps(
+            serialize_disclosure_decision(verified, is_error=False),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    if actual_bytes != candidate_size:
+        return False, actual_bytes
+    return True, actual_bytes
 
 
 class AuditPersistenceError(GovernedAccessError):
@@ -283,6 +365,57 @@ class GovernedAccessLayer:
                 tool="get_governed_knowledge",
                 request_id=request_id,
                 declared_actor=declared_actor,
+                pre_read_validator=_validate_params,
+                _read_callable=_read,
+            )
+        except AuditPersistenceError:
+            return DisclosureDecision(
+                allowed=False,
+                reason_code=INTERNAL_AUDIT_PERSISTENCE_FAILED,
+                policy=self.egress_policy.mode.value,
+            )
+
+    def get_compiled_context(
+        self,
+        *,
+        raw_token: str,
+        project_id: str,
+        request_id: str,
+        envelope_id: str | None = None,
+        package_id: str | None = None,
+        declared_actor: str | None = None,
+    ) -> DisclosureDecision:
+        """Consulta governada de contexto compilado congelado e aprovado (V1).
+
+        Serve exclusivamente ``Package`` aprovado e íntegro no SQLite (sem
+        compilação live, sem acesso a filesystem/Git, sem seleção N3 dinâmica).
+        """
+
+        def _validate_params() -> str | None:
+            valid = self._validate_compiled_context_params(envelope_id, package_id)
+            return None if valid else INTERNAL_INVALID_REQUEST
+
+        def _read(
+            auth_ctx: AuthContext,
+            *,
+            project_id: str,
+            envelope_id: str | None = None,
+        ) -> tuple[Any, dict[str, Any]]:
+            return self._read_compiled_context(
+                auth_ctx,
+                project_id=project_id,
+                envelope_id=envelope_id,
+                package_id=package_id,
+            )
+
+        try:
+            return self._execute_protected_operation(
+                raw_token=raw_token,
+                project_id=project_id,
+                tool="get_compiled_context",
+                request_id=request_id,
+                declared_actor=declared_actor,
+                envelope_id=envelope_id,
                 pre_read_validator=_validate_params,
                 _read_callable=_read,
             )
@@ -562,6 +695,95 @@ class GovernedAccessLayer:
                     "tool": tool,
                 },
             )
+
+        if metadata.get("package_not_found") and disclosure.allowed:
+            disclosure = DisclosureDecision(
+                allowed=False,
+                reason_code=INTERNAL_RESOURCE_NOT_FOUND,
+                policy=disclosure.policy,
+                data=None,
+                metadata_minimal={
+                    "project_id": project_id,
+                    "tool": tool,
+                    "resource": "package",
+                },
+            )
+
+        denial_reason = metadata.get("denial_reason_code")
+        if denial_reason and disclosure.allowed:
+            disclosure = DisclosureDecision(
+                allowed=False,
+                reason_code=str(denial_reason),
+                policy=disclosure.policy,
+                data=None,
+                metadata_minimal={
+                    "project_id": project_id,
+                    "tool": tool,
+                },
+            )
+
+        if disclosure.allowed and metadata.get("enforce_max_egress_bytes"):
+            op_meta = {
+                k: v
+                for k, v in metadata.items()
+                if k != "enforce_max_egress_bytes"
+            }
+            base_meta = {
+                **disclosure.metadata_minimal,
+                **op_meta,
+                "reason_code": disclosure.reason_code,
+            }
+            base_meta.pop("enforce_max_egress_bytes", None)
+            converged, encoded_size = _converge_mcp_envelope_bytes(
+                reason_code=disclosure.reason_code,
+                policy=disclosure.policy,
+                data=disclosure.data,
+                base_meta=base_meta,
+            )
+
+            if not converged or encoded_size > self.egress_policy.max_egress_bytes:
+                denied_meta_full = {
+                    "project_id": project_id,
+                    "tool": tool,
+                    **op_meta,
+                    "reason_code": INTERNAL_PAYLOAD_TOO_LARGE,
+                }
+                if converged:
+                    denied_meta_full["payload_bytes"] = encoded_size
+                denied_decision = DisclosureDecision(
+                    allowed=False,
+                    reason_code=INTERNAL_PAYLOAD_TOO_LARGE,
+                    policy=disclosure.policy,
+                    data=None,
+                    metadata_minimal=denied_meta_full,
+                )
+                denied_bytes = len(
+                    json.dumps(
+                        serialize_disclosure_decision(denied_decision, is_error=False),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                )
+                if denied_bytes > self.egress_policy.max_egress_bytes:
+                    denied_decision = DisclosureDecision(
+                        allowed=False,
+                        reason_code=INTERNAL_PAYLOAD_TOO_LARGE,
+                        policy=disclosure.policy,
+                        data=None,
+                        metadata_minimal={
+                            "project_id": project_id,
+                            "tool": tool,
+                            "reason_code": INTERNAL_PAYLOAD_TOO_LARGE,
+                        },
+                    )
+                disclosure = denied_decision
+            else:
+                disclosure = DisclosureDecision(
+                    allowed=True,
+                    reason_code=disclosure.reason_code,
+                    policy=disclosure.policy,
+                    data=disclosure.data,
+                    metadata_minimal={**base_meta, "payload_bytes": encoded_size},
+                )
 
         # 6. Persistir DISCLOSURE_AUTHORIZED / DISCLOSURE_DENIED ANTES da entrega.
         decision_event_type = (
@@ -1263,6 +1485,339 @@ class GovernedAccessLayer:
             "state": "NONE",
             "reason": "all_envelopes_terminal",
             "eligible_count": 0,
+        }
+
+    # ------------------------------------------------------------------
+    # Leitura de contexto compilado congelado (get_compiled_context)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_compiled_context_params(
+        envelope_id: str | None,
+        package_id: str | None,
+    ) -> bool:
+        """Valida XOR estrito entre envelope_id e package_id sem coerção de whitespace."""
+        if envelope_id is not None and (
+            not isinstance(envelope_id, str) or not envelope_id.strip()
+        ):
+            return False
+        if package_id is not None and (
+            not isinstance(package_id, str) or not package_id.strip()
+        ):
+            return False
+        return (envelope_id is not None) ^ (package_id is not None)
+
+    def _read_compiled_context(
+        self,
+        auth_ctx: AuthContext,
+        *,
+        project_id: str,
+        envelope_id: str | None = None,
+        package_id: str | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Resolve Package aprovado e íntegro, re-renderiza Markdown e monta manifesto."""
+        _ = auth_ctx
+        envelope_meta: dict[str, Any] | None = None
+
+        if envelope_id is not None:
+            envelope = self.repo.get_mission_envelope(envelope_id.strip())
+            if envelope is None or envelope.project_id != project_id:
+                return None, {"envelope_not_found": True}
+            if not envelope.verify_integrity():
+                return None, {"integrity_invalid": True}
+            if envelope.status != MissionEnvelopeStatus.AUTHORIZED:
+                return None, {"denial_reason_code": INTERNAL_ENVELOPE_NOT_AUTHORIZED}
+            resolved_package_id = (envelope.package_id or "").strip()
+            if not resolved_package_id:
+                return None, {"denial_reason_code": INTERNAL_ENVELOPE_MISSING_PACKAGE}
+
+            package = self.repo.get_package_for_project(project_id, resolved_package_id)
+            if package is None:
+                return None, {"package_not_found": True}
+            if package.status != PackageStatus.APPROVED:
+                return None, {"denial_reason_code": INTERNAL_PACKAGE_NOT_APPROVED}
+            if not self._is_package_integrity_valid(package):
+                return None, {"integrity_invalid": True}
+
+            env_context_hash = (envelope.context_hash or "").strip()
+            if env_context_hash:
+                if env_context_hash != package.content_hash:
+                    return None, {"integrity_invalid": True}
+                context_hash_bound = True
+            else:
+                context_hash_bound = False
+
+            resolution_mode = "envelope"
+            envelope_meta = {
+                "id": envelope.id,
+                "status": envelope.status.value,
+                "version": envelope.envelope_version,
+                "context_hash_bound": context_hash_bound,
+            }
+        else:
+            assert package_id is not None
+            package = self.repo.get_package_for_project(project_id, package_id.strip())
+            if package is None:
+                return None, {"package_not_found": True}
+            if package.status != PackageStatus.APPROVED:
+                return None, {"denial_reason_code": INTERNAL_PACKAGE_NOT_APPROVED}
+            if not self._is_package_integrity_valid(package):
+                return None, {"integrity_invalid": True}
+            resolution_mode = "direct_package"
+
+        snapshot = package.snapshot
+        rendered_markdown = render_package_markdown(snapshot)
+        premise_manifest = self._build_premise_manifest(snapshot)
+        drift = self._compute_compiled_context_drift(project_id, snapshot)
+
+        payload = {
+            "project_id": project_id,
+            "resolution_mode": resolution_mode,
+            "envelope": envelope_meta,
+            "package": {
+                "id": package.id,
+                "stage_id": package.stage_id,
+                "version": package.version,
+                "route": package.route.value,
+                "status": package.status.value,
+                "content_hash": package.content_hash,
+                "approved_at": package.approved_at,
+                "schema_version": package.schema_version,
+                "compiler_version": package.compiler_version,
+                "budget": snapshot.get("budget"),
+            },
+            "epistemic": {
+                "integrity": "valid",
+                "verification": "not_applicable",
+                "validity": "approved",
+                "approval": {
+                    "approved_by": package.approved_by,
+                    "approved_at": package.approved_at,
+                },
+                "confidence": None,
+            },
+            "markdown": rendered_markdown,
+            "premise_manifest": premise_manifest,
+            "drift": drift,
+        }
+        return payload, {
+            "enforce_max_egress_bytes": True,
+            "resolution_mode": resolution_mode,
+            "package_id": package.id,
+            "envelope_id": envelope_meta["id"] if envelope_meta else None,
+            "content_hash": package.content_hash,
+            "context_hash_bound": (
+                envelope_meta["context_hash_bound"] if envelope_meta else None
+            ),
+            "drift_check_status": drift["drift_check_status"],
+            "drift_detected": drift["drift_detected"],
+            "drifted_count": len(drift["items"]),
+        }
+
+    @staticmethod
+    def _is_package_integrity_valid(package: Any) -> bool:
+        """Verifica hash não vazio, igualdade com snapshot e integridade canônica."""
+        if not isinstance(package.content_hash, str) or not package.content_hash.strip():
+            return False
+        snapshot = package.snapshot
+        if not isinstance(snapshot, dict):
+            return False
+        if snapshot.get("content_hash") != package.content_hash:
+            return False
+        return verify_snapshot_integrity(snapshot) == SnapshotHashStatus.VALID
+
+    @staticmethod
+    def _build_premise_manifest(snapshot: dict[str, Any]) -> dict[str, Any]:
+        """Constrói manifesto enxuto a partir das seções reais do snapshot."""
+        return {
+            "constraints": [
+                {
+                    "id": item.get("id"),
+                    "title": item.get("title"),
+                    "mandatory": bool(item.get("mandatory", False)),
+                    "content_hash": item.get("content_hash"),
+                }
+                for item in (snapshot.get("constraints") or [])
+                if isinstance(item, dict)
+            ],
+            "acceptance_criteria": [
+                {
+                    "id": item.get("id"),
+                    "title": item.get("title"),
+                    "mandatory": bool(item.get("mandatory", False)),
+                    "content_hash": item.get("content_hash"),
+                }
+                for item in (snapshot.get("acceptance_criteria") or [])
+                if isinstance(item, dict)
+            ],
+            "hard_facts": [
+                {
+                    "id": item.get("id"),
+                    "title": item.get("title"),
+                    "mandatory": bool(item.get("mandatory", False)),
+                    "version": item.get("version"),
+                    "content_hash": item.get("content_hash"),
+                    "verification_state": item.get("verification_state"),
+                }
+                for item in (snapshot.get("hard_facts") or [])
+                if isinstance(item, dict)
+            ],
+            "narrative_summary": [
+                {
+                    "id": item.get("id"),
+                    "title": item.get("title"),
+                    "version": item.get("version"),
+                    "content_hash": item.get("content_hash"),
+                }
+                for item in (snapshot.get("narrative_summary") or [])
+                if isinstance(item, dict)
+            ],
+            "decisions": [
+                {
+                    "id": dec.get("id"),
+                    "approved_at": dec.get("approved_at"),
+                    "content_hash": None,
+                }
+                for dec in (snapshot.get("decisions") or [])
+                if isinstance(dec, dict)
+            ],
+            "skills": [
+                {
+                    "id": skl.get("id"),
+                    "name": skl.get("name"),
+                    "included_level": skl.get("included_level"),
+                    "body_included": bool(skl.get("body_included", False)),
+                    "commit_sha": (
+                        skl.get("commit_sha")
+                        if isinstance(skl.get("commit_sha"), str)
+                        and _GIT_COMMIT_SHA_RE.match(skl.get("commit_sha"))
+                        else None
+                    ),
+                    "content_hash": skl.get("content_hash"),
+                    "untrusted": True,
+                }
+                for skl in (snapshot.get("skills") or [])
+                if isinstance(skl, dict)
+            ],
+            "evidence": {
+                "status": "not_represented_in_snapshot",
+                "items": [],
+            },
+            "engineering_memories": {
+                "status": "not_considered",
+                "items": [],
+            },
+        }
+
+    def _compute_compiled_context_drift(
+        self,
+        project_id: str,
+        snapshot: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Compara premissas congeladas do snapshot com o estado atual no banco (informativo)."""
+        try:
+            current_items = {
+                item.id: item for item in self.repo.list_context_items(project_id)
+            }
+            current_decisions = {
+                dec.id: dec for dec in self.repo.list_decisions(project_id)
+            }
+            current_skills = self.repo.list_project_skills_state(project_id)
+        except Exception:
+            return {
+                "drift_check_status": "unavailable",
+                "drift_detected": None,
+                "drifted_count": 0,
+                "informative_only": True,
+                "items": [],
+            }
+
+        drift_items: list[dict[str, Any]] = []
+
+        for section in ("constraints", "acceptance_criteria", "hard_facts", "narrative_summary"):
+            for entry in snapshot.get(section) or []:
+                if not isinstance(entry, dict):
+                    continue
+                item_id = entry.get("id")
+                if not isinstance(item_id, str):
+                    continue
+                reasons: list[str] = []
+                cur_item = current_items.get(item_id)
+                if cur_item is None:
+                    reasons.append("missing_in_project")
+                else:
+                    if cur_item.lifecycle_state.value != "approved":
+                        reasons.append("lifecycle_not_approved")
+                    snap_version = entry.get("version")
+                    if snap_version is not None and cur_item.version != snap_version:
+                        reasons.append("version_changed")
+                    snap_hash = entry.get("content_hash")
+                    if snap_hash and cur_item.content_hash != snap_hash:
+                        reasons.append("content_hash_changed")
+                if reasons:
+                    drift_items.append(
+                        {
+                            "entity_type": "context_item",
+                            "entity_id": item_id,
+                            "reasons": reasons,
+                        }
+                    )
+
+        for entry in snapshot.get("decisions") or []:
+            if not isinstance(entry, dict):
+                continue
+            dec_id = entry.get("id")
+            if not isinstance(dec_id, str):
+                continue
+            reasons = []
+            cur_dec = current_decisions.get(dec_id)
+            if cur_dec is None:
+                reasons.append("missing_in_project")
+            elif cur_dec.lifecycle_state.value != "approved":
+                reasons.append("lifecycle_not_approved")
+            if reasons:
+                drift_items.append(
+                    {
+                        "entity_type": "decision",
+                        "entity_id": dec_id,
+                        "reasons": reasons,
+                    }
+                )
+
+        for entry in snapshot.get("skills") or []:
+            if not isinstance(entry, dict):
+                continue
+            skl_id = entry.get("id")
+            if not isinstance(skl_id, str):
+                continue
+            reasons = []
+            skill_state = current_skills.get(skl_id)
+            if skill_state is None:
+                reasons.append("missing_in_project")
+            else:
+                cur_skl, enabled = skill_state
+                if not enabled:
+                    reasons.append("disabled_in_project")
+                if cur_skl.review_state != LifecycleState.APPROVED:
+                    reasons.append("review_not_approved")
+                snap_hash = entry.get("content_hash")
+                if snap_hash and cur_skl.content_hash != snap_hash:
+                    reasons.append("content_hash_changed")
+            if reasons:
+                drift_items.append(
+                    {
+                        "entity_type": "skill",
+                        "entity_id": skl_id,
+                        "reasons": reasons,
+                    }
+                )
+
+        return {
+            "drift_check_status": "complete",
+            "drift_detected": bool(drift_items),
+            "drifted_count": len(drift_items),
+            "informative_only": True,
+            "items": drift_items,
         }
 
     # ------------------------------------------------------------------

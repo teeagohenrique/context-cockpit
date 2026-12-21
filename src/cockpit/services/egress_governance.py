@@ -111,7 +111,7 @@ class EgressPolicy(BaseModel):
     allowed_endpoints: tuple[str, ...] = ()
     restricted_paths: tuple[str, ...] = ()
     forbidden_paths: tuple[str, ...] = ()
-    max_egress_bytes: int = Field(default=524_288, ge=1)
+    max_egress_bytes: int = Field(default=524_288, ge=2048)
 
     def normalized_endpoints(self) -> tuple[str, ...]:
         normalized: list[str] = []

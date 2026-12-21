@@ -46,11 +46,17 @@ SRC = ROOT / "src"
 
 MCP_SERVER_CMD = [sys.executable, "-m", "cockpit.mcp.server"]
 
-EXPECTED_TOOLS = {"get_project_brief", "get_envelope_state", "get_governed_knowledge"}
+EXPECTED_TOOLS = {
+    "get_project_brief",
+    "get_envelope_state",
+    "get_governed_knowledge",
+    "get_compiled_context",
+}
 EXPECTED_TITLES = {
     "get_project_brief": "Resumo do projeto",
     "get_envelope_state": "Estado do envelope de missão",
     "get_governed_knowledge": "Conhecimento institucional governado",
+    "get_compiled_context": "Get Compiled Context",
 }
 
 
@@ -193,7 +199,7 @@ async def test_protocolo_inicializar_listar_ferramentas_e_schema_sem_credencial(
         listed = await session.list_tools()
 
     assert {t.name for t in listed.tools} == EXPECTED_TOOLS
-    assert len(listed.tools) == 3
+    assert len(listed.tools) == 4
 
     for tool in listed.tools:
         assert tool.title == EXPECTED_TITLES[tool.name]
@@ -201,7 +207,10 @@ async def test_protocolo_inicializar_listar_ferramentas_e_schema_sem_credencial(
         assert tool.annotations.title == EXPECTED_TITLES[tool.name]
         assert tool.annotations.read_only_hint is True
         assert tool.annotations.destructive_hint is False
-        assert tool.annotations.idempotent_hint is True
+        if tool.name == "get_compiled_context":
+            assert tool.annotations.idempotent_hint is None
+        else:
+            assert tool.annotations.idempotent_hint is True
         assert tool.annotations.open_world_hint is False
         schema = tool.input_schema
         nomes = _property_names(schema)
@@ -216,6 +225,7 @@ async def test_protocolo_inicializar_listar_ferramentas_e_schema_sem_credencial(
         assert set(schema["properties"]) <= {
             "project_id",
             "envelope_id",
+            "package_id",
             "request_id",
             "kind",
             "limit",
