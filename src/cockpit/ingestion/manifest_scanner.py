@@ -12,11 +12,22 @@ from typing import Any
 from cockpit.domain.enums import CandidateStatus, ContextItemType
 from cockpit.domain.models import DiscoveredCandidate
 from cockpit.domain.security import compute_content_hash, detect_secrets
+from cockpit.services.repo_root_guard import (
+    RepoRootValidationError,
+    read_regular_file_secure,
+    resolve_contained_path,
+    validate_trusted_source_root,
+)
+
+
+class InvalidManifestError(ValueError):
+    """Manifesto estruturalmente inválido (ex.: raiz não-objeto em package.json)."""
 
 _IGNORED_DIRS: frozenset[str] = frozenset(
     {".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", ".mypy_cache", ".pytest_cache"}
 )
 _TARGET_MANIFESTS: tuple[str, ...] = ("pyproject.toml", "package.json")
+MAX_MANIFEST_BYTES = 1_048_576  # 1 MiB para arquivos de manifesto (pyproject.toml / package.json)
 
 
 @dataclass
@@ -35,14 +46,12 @@ def _is_ignored_name(name: str) -> bool:
 
 
 def _resolve_within_root(path: Path, root: Path) -> Path | None:
-    """Resolve o caminho e recusa qualquer arquivo/symlink que escape da pasta raiz autorizada."""
+    """Resolve o caminho dentro de ``root`` rejeitando traversal, symlinks e junctions."""
     try:
-        resolved = path.resolve(strict=True)
-    except OSError:
+        rel = path.relative_to(root)
+        return resolve_contained_path(root, rel)
+    except (RepoRootValidationError, OSError, ValueError):
         return None
-    if not resolved.is_relative_to(root):
-        return None
-    return resolved
 
 
 def _iter_manifest_files(root: Path) -> tuple[list[tuple[Path, str]], list[str]]:
@@ -56,10 +65,10 @@ def _iter_manifest_files(root: Path) -> tuple[list[tuple[Path, str]], list[str]]
             continue
         if child.is_dir():
             resolved_dir = _resolve_within_root(child, root)
-            if resolved_dir is None:
-                skipped.append(f"{child.name} (symlink fora da raiz autorizada)")
+            if resolved_dir is None or not resolved_dir.is_dir():
+                skipped.append(f"{child.name} (symlink ou caminho inválido fora da raiz autorizada)")
                 continue
-            dirs_to_check.append(child)
+            dirs_to_check.append(resolved_dir)
 
     for directory in dirs_to_check:
         for manifest_name in _TARGET_MANIFESTS:
@@ -116,7 +125,7 @@ def _make_candidate(
 def _extract_from_pyproject(
     project_id: str, source_root: str, file_path: Path, relative_path: str
 ) -> tuple[list[DiscoveredCandidate], list[str]]:
-    raw_bytes = file_path.read_bytes()
+    raw_bytes = read_regular_file_secure(Path(source_root), relative_path, max_bytes=MAX_MANIFEST_BYTES)
     file_hash = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
     data: dict[str, Any] = tomllib.loads(raw_bytes.decode("utf-8"))
 
@@ -194,11 +203,11 @@ def _extract_from_pyproject(
 def _extract_from_package_json(
     project_id: str, source_root: str, file_path: Path, relative_path: str
 ) -> tuple[list[DiscoveredCandidate], list[str]]:
-    raw_bytes = file_path.read_bytes()
+    raw_bytes = read_regular_file_secure(Path(source_root), relative_path, max_bytes=MAX_MANIFEST_BYTES)
     file_hash = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
     raw_loaded = json.loads(raw_bytes.decode("utf-8"))
     if not isinstance(raw_loaded, dict):
-        raise ValueError("package.json deve conter um objeto JSON na raiz.")
+        raise InvalidManifestError("package.json deve conter um objeto JSON na raiz.")
     data: dict[str, Any] = raw_loaded
 
     candidates: list[DiscoveredCandidate] = []
@@ -254,9 +263,7 @@ def _extract_from_package_json(
 
 def scan_project_manifests(project_id: str, root_dir: str | Path) -> ScanReport:
     """Inspeciona pyproject.toml e package.json de forma 100% read-only dentro da raiz autorizada."""
-    root = Path(root_dir).resolve(strict=True)
-    if not root.is_dir():
-        raise ValueError(f"Diretório raiz inválido: {root_dir}")
+    root = validate_trusted_source_root(root_dir)
 
     report = ScanReport(source_root=str(root))
     manifest_files, skipped = _iter_manifest_files(root)
@@ -270,7 +277,14 @@ def scan_project_manifests(project_id: str, root_dir: str | Path) -> ScanReport:
                 cands, blocked = _extract_from_package_json(project_id, str(root), file_path, rel_path)
             else:
                 continue
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, json.JSONDecodeError, ValueError) as exc:
+        except (
+            RepoRootValidationError,
+            InvalidManifestError,
+            OSError,
+            UnicodeDecodeError,
+            tomllib.TOMLDecodeError,
+            json.JSONDecodeError,
+        ) as exc:
             report.skipped_files.append(f"{rel_path} (manifesto inválido: {exc})")
             continue
         report.candidates.extend(cands)
@@ -295,14 +309,27 @@ def infer_manifest_selector(relative_path: str, title: str, excerpt: str) -> str
 
 
 def extract_manifest_selector_excerpt(
-    file_path: Path, relative_path: str, selector: str
+    file_path: Path,
+    relative_path: str,
+    selector: str,
+    *,
+    source_root: str | Path | None = None,
 ) -> tuple[str | None, str | None, str | None]:
-    """Lê o arquivo uma única vez e extrai (file_hash, excerpt, excerpt_hash) para o selector dado."""
-    if not file_path.is_file():
-        return None, None, None
+    """Lê o arquivo uma única vez via primitiva segura e extrai (file_hash, excerpt, excerpt_hash)."""
     try:
-        raw_bytes = file_path.read_bytes()
-    except OSError:
+        if source_root is not None:
+            raw_bytes = read_regular_file_secure(
+                source_root, relative_path, max_bytes=MAX_MANIFEST_BYTES
+            )
+        else:
+            rel_parts = Path(relative_path.replace("\\", "/")).parts
+            inferred_root = file_path
+            for _ in rel_parts:
+                inferred_root = inferred_root.parent
+            raw_bytes = read_regular_file_secure(
+                inferred_root, relative_path, max_bytes=MAX_MANIFEST_BYTES
+            )
+    except (RepoRootValidationError, OSError, ValueError):
         return None, None, None
 
     file_hash = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"

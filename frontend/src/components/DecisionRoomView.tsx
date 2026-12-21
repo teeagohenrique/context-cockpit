@@ -35,6 +35,19 @@ interface Props {
 const EMPTY_SKILLS: ProjectSkillRecord[] = [];
 const EMPTY_RESOURCE_SELECTIONS: Record<string, ResourceSelectionInput[]> = {};
 
+export function generateApprovalIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `apr_${crypto.randomUUID()}`;
+  }
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `apr_${hex}`;
+  }
+  throw new Error("Fonte criptográfica indisponível para gerar Idempotency-Key.");
+}
+
 export function DecisionRoomView({
   focus,
   coverage,
@@ -152,14 +165,11 @@ export function DecisionRoomView({
   const preflightPassed = preflightChecks.filter((c) => c.ok).length;
 
   // UUID único por intenção de aprovação (mantido em retries da mesma intenção; renovado ao mudar rota/fingerprint/justificativa)
-  const idempotencyKey = useMemo(() => {
-    const uid =
-      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    return `apr_${uid}`;
+  const idempotencyKey = useMemo(
+    () => generateApprovalIdempotencyKey(),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedRoute, activeRouteData?.compilation_fingerprint, rationale]);
+    [selectedRoute, activeRouteData?.compilation_fingerprint, rationale]
+  );
 
   const handleApprove = async () => {
     if (!rationale.trim() || !canApproveActive || !activeRouteData) return;

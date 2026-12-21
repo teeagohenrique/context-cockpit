@@ -2,18 +2,29 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import os
 import re
-import stat
 import subprocess
-import sys
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from cockpit.domain.security import detect_secrets
+from cockpit.services.repo_root_guard import (
+    FileSizeLimitExceededError,
+    RepoRootValidationError,
+    validate_trusted_source_root,
+)
+from cockpit.services.repo_root_guard import (
+    UnsupportedPlatformError as GuardUnsupportedPlatformError,
+)
+from cockpit.services.repo_root_guard import (
+    _read_windows_secure as _guard_read_windows_secure,
+)
+from cockpit.services.repo_root_guard import (
+    read_regular_file_secure as _guard_read_regular_file_secure,
+)
 
 MAX_RESOURCE_BYTES = 65_536
 MAX_SELECTED_RESOURCES_PER_SKILL = 5
@@ -137,10 +148,12 @@ def _resolve_git_context(source_root: Path, commit_sha: str) -> tuple[Path, str]
     """Valida que source_root pertence a um repositório Git com commit_sha verificável."""
     if not commit_sha or not commit_sha.strip():
         raise GitOriginError("commit_sha obrigatório para verificação N3.")
-    if not source_root.exists() or not source_root.is_dir():
-        raise GitOriginError("source_root inexistente ou inválido.")
+    try:
+        validated_root = validate_trusted_source_root(source_root)
+    except (RepoRootValidationError, OSError, ValueError) as exc:
+        raise GitOriginError("source_root inexistente ou inválido.") from exc
 
-    top = _run_git(source_root, "rev-parse", "--show-toplevel")
+    top = _run_git(validated_root, "rev-parse", "--show-toplevel")
     if top.returncode != 0 or not top.stdout.strip():
         raise GitOriginError("source_root não pertence a um repositório Git verificável.")
     repo_root = Path(top.stdout.strip()).resolve()
@@ -182,172 +195,24 @@ def _git_read_blob(repo_root: Path, blob_oid: str) -> bytes:
     return cat.stdout
 
 
-def _read_regular_file_secure(root: Path, rel_segments: list[str], max_bytes: int) -> bytes:
-    """Lê no máximo max_bytes + 1 bytes sem seguir symlinks ou reparse points."""
-    if sys.platform == "win32":
-        return _read_windows_secure(root, rel_segments, max_bytes)
-    if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
-        return _read_posix_secure(root, rel_segments, max_bytes)
-    raise UnsupportedPlatformError(f"Plataforma sem abertura segura comprovada: {sys.platform}")
-
-
-def _assert_safe_posix_segment(seg: str) -> str:
-    if not seg or seg in {".", ".."} or "/" in seg or "\\" in seg or "\x00" in seg:
-        raise UnsafeFileHandleError(f"Segmento de caminho inválido: {seg!r}")
-    return seg
-
-
-def _read_posix_secure(root: Path, rel_segments: list[str], max_bytes: int) -> bytes:
-    dir_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
-    cur_fd = os.open(root, dir_flags)
-    try:
-        for seg in rel_segments[:-1]:
-            safe_seg = _assert_safe_posix_segment(seg)
-            next_fd = os.open(safe_seg, dir_flags, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = next_fd
-        safe_leaf = _assert_safe_posix_segment(rel_segments[-1])
-        file_fd = os.open(safe_leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=cur_fd)
-    except OSError as exc:
-        raise UnsafeFileHandleError(f"Falha ao abrir caminho seguro: {exc}") from exc
-    finally:
-        os.close(cur_fd)
-
-    try:
-        st = os.fstat(file_fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise UnsafeFileHandleError("Objeto aberto não é um arquivo regular.")
-        with os.fdopen(file_fd, "rb", closefd=True) as stream:
-            return stream.read(max_bytes + 1)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.close(file_fd)
-        raise
-
-
 def _read_windows_secure(root: Path, rel_segments: list[str], max_bytes: int) -> bytes:
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
-    GENERIC_READ = 0x80000000
-    FILE_SHARE_READ = 0x00000001
-    OPEN_EXISTING = 3
-    FILE_ATTRIBUTE_DIRECTORY = 0x00000010
-    FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
-    FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
-    FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
-    FILE_TYPE_DISK = 0x0001
-    INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
-
-    class BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", wintypes.FILETIME),
-            ("ftLastAccessTime", wintypes.FILETIME),
-            ("ftLastWriteTime", wintypes.FILETIME),
-            ("dwVolumeSerialNumber", wintypes.DWORD),
-            ("nFileSizeHigh", wintypes.DWORD),
-            ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD),
-            ("nFileIndexHigh", wintypes.DWORD),
-            ("nFileIndexLow", wintypes.DWORD),
-        ]
-
-    kernel32.CreateFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.LPVOID,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-    ]
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    kernel32.GetFileInformationByHandle.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(BY_HANDLE_FILE_INFORMATION),
-    ]
-    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
-    kernel32.GetFileType.argtypes = [wintypes.HANDLE]
-    kernel32.GetFileType.restype = wintypes.DWORD
-    kernel32.GetFinalPathNameByHandleW.argtypes = [
-        wintypes.HANDLE,
-        wintypes.LPWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-    ]
-    kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    def _open_handle(path: Path, *, is_dir: bool) -> int:
-        flags = FILE_FLAG_OPEN_REPARSE_POINT | (FILE_FLAG_BACKUP_SEMANTICS if is_dir else 0)
-        handle = kernel32.CreateFileW(
-            str(path),
-            GENERIC_READ,
-            FILE_SHARE_READ,
-            None,
-            OPEN_EXISTING,
-            flags,
-            None,
-        )
-        if handle == INVALID_HANDLE_VALUE:
-            err = ctypes.get_last_error()
-            raise UnsafeFileHandleError(f"Erro ao abrir handle seguro ({err}): {path}")
-        return handle
-
-    def _assert_not_reparse(handle: int, *, expect_dir: bool) -> None:
-        info = BY_HANDLE_FILE_INFORMATION()
-        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
-            raise UnsafeFileHandleError("Falha ao consultar atributos do handle aberto.")
-        attrs = info.dwFileAttributes
-        if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
-            raise UnsafeFileHandleError("Symlink, junction ou reparse point rejeitado.")
-        is_dir = bool(attrs & FILE_ATTRIBUTE_DIRECTORY)
-        if expect_dir and not is_dir:
-            raise UnsafeFileHandleError("Segmento intermediário não é diretório.")
-        if not expect_dir and is_dir:
-            raise UnsafeFileHandleError("Alvo esperado como arquivo regular é diretório.")
-
-    # Verifica cada diretório intermediário sem seguir reparse points
-    cur_path = root.resolve()
-    for seg in rel_segments[:-1]:
-        cur_path = cur_path / seg
-        h_dir = _open_handle(cur_path, is_dir=True)
-        try:
-            _assert_not_reparse(h_dir, expect_dir=True)
-        finally:
-            kernel32.CloseHandle(h_dir)
-
-    target_path = cur_path / rel_segments[-1]
-    h_file = _open_handle(target_path, is_dir=False)
-    fd_wrapped = False
+    """Wrapper compatível para leitura segura Win32 com conversão para UnsafeFileHandleError."""
     try:
-        if kernel32.GetFileType(h_file) != FILE_TYPE_DISK:
-            raise UnsafeFileHandleError("Objeto aberto não é arquivo de disco.")
-        _assert_not_reparse(h_file, expect_dir=False)
+        return _guard_read_windows_secure(root, rel_segments, max_bytes)
+    except RepoRootValidationError as exc:
+        raise UnsafeFileHandleError(str(exc)) from exc
 
-        buf = ctypes.create_unicode_buffer(32768)
-        nchars = kernel32.GetFinalPathNameByHandleW(h_file, buf, len(buf), 0)
-        if nchars == 0 or nchars >= len(buf):
-            raise UnsafeFileHandleError("Falha ao resolver caminho final do handle.")
-        final_str = buf.value
-        if final_str.startswith("\\\\?\\"):
-            final_str = final_str[4:]
-        resolved_root = str(root.resolve())
-        if not Path(final_str).is_relative_to(Path(resolved_root)):
-            raise UnsafeFileHandleError("Handle aberto escapou de source_root.")
 
-        fd = msvcrt.open_osfhandle(h_file, os.O_RDONLY)
-        fd_wrapped = True
-        with os.fdopen(fd, "rb", closefd=True) as stream:
-            return stream.read(max_bytes + 1)
-    finally:
-        if not fd_wrapped:
-            kernel32.CloseHandle(h_file)
+def _read_regular_file_secure(root: Path, rel_segments: list[str], max_bytes: int) -> bytes:
+    """Lê no máximo max_bytes bytes sem seguir symlinks ou reparse points."""
+    try:
+        return _guard_read_regular_file_secure(root, rel_segments, max_bytes=max_bytes)
+    except FileSizeLimitExceededError as exc:
+        raise ResourceTooLargeError(str(exc)) from exc
+    except GuardUnsupportedPlatformError as exc:
+        raise UnsupportedPlatformError(str(exc)) from exc
+    except (RepoRootValidationError, OSError, ValueError) as exc:
+        raise UnsafeFileHandleError(str(exc)) from exc
 
 
 def load_verified_skill_resource(
