@@ -597,5 +597,67 @@ def test_cli_rejects_non_local_host(capsys) -> None:
     assert "loopback" in captured.err.lower()
 
 
+def test_stage_graph_separates_hash_state_from_verification_state_for_evidence(
+    tmp_path: Path,
+) -> None:
+    from cockpit.domain.enums import EvidenceSourceType
+    from cockpit.domain.models import Evidence
+    from cockpit.repositories.database import Database
+    from cockpit.repositories.store import CockpitRepository
+
+    db_file = tmp_path / "graph_evidence_hash_state.db"
+    app = create_app(db_file)
+    client = TestClient(app)
+
+    prj = client.post(
+        "/api/projects",
+        json={"name": "Graph Hash State", "north_star": "Separar hash registrado de conferência"},
+    ).json()
+    stg = client.post(
+        f"/api/projects/{prj['id']}/stages",
+        json={
+            "title": "Etapa 1",
+            "objective": "Validar nós de evidência",
+            "scope": ["graph"],
+            "done_criteria": ["hashState explícito"],
+        },
+    ).json()
+
+    repo = CockpitRepository(Database(db_file))
+    ev_hashed = repo.create_evidence(
+        Evidence(
+            project_id=prj["id"],
+            source_type=EvidenceSourceType.LOCAL_FILE,
+            locator="pyproject.toml",
+            content_hash="sha256:abc123",
+            verification_method="manifest_scanner_v1",
+        )
+    )
+    ev_unhashed = repo.create_evidence(
+        Evidence(
+            project_id=prj["id"],
+            source_type=EvidenceSourceType.LOCAL_FILE,
+            locator="README.md",
+            content_hash=None,
+            verification_method="manual",
+        )
+    )
+
+    graph = client.get(f"/api/stages/{stg['id']}/graph?budget_limit=1200&route=focus").json()
+    nodes_by_id = {n["id"]: n for n in graph["nodes"]}
+
+    hashed_node = nodes_by_id[ev_hashed.id]
+    assert hashed_node["nodeType"] == "evidence"
+    assert hashed_node["hashState"] == "hashed"
+    assert "integrityState" not in hashed_node
+    assert hashed_node["verificationState"] == "not_applicable"
+
+    unhashed_node = nodes_by_id[ev_unhashed.id]
+    assert unhashed_node["nodeType"] == "evidence"
+    assert unhashed_node["hashState"] == "unhashed"
+    assert "integrityState" not in unhashed_node
+    assert unhashed_node["verificationState"] == "not_applicable"
+
+
 
 

@@ -33,6 +33,7 @@ export interface GraphNode {
     | "evidence";
   lifecycleState: string;
   verificationState: string;
+  hashState?: "hashed" | "unhashed" | null;
   mandatory: boolean;
   selected: boolean;
   includedLevel?: string | null;
