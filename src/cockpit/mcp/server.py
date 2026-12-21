@@ -6,8 +6,8 @@ não implementa políticas institucionais, não acessa SQLite diretamente e não
 cria decisões de autorização próprias. Toda operação atravessa a GA.
 
 Exposição:
-- exatamente duas ferramentas read-only: ``get_project_brief`` e
-  ``get_envelope_state``.
+- exatamente três ferramentas read-only: ``get_project_brief``,
+  ``get_envelope_state`` e ``get_governed_knowledge``.
 - credencial lida da variável de ambiente ``COCKPIT_MCP_TOKEN`` no startup e
   removida imediatamente de ``os.environ``.
 
@@ -74,7 +74,7 @@ _READ_ONLY_TOOL_HINTS: dict[str, bool] = {
     "openWorldHint": False,
 }
 
-# Ferramentas expostas pelo adaptador MCP (exatamente duas, read-only).
+# Ferramentas expostas pelo adaptador MCP (exatamente três, read-only).
 # A fonte única de verdade ferramenta -> finalidade é ``TOOL_PURPOSE_MAP`` (GA);
 # o adaptador não mantém mapa próprio.
 MCP_TOOLS: list[dict[str, Any]] = [
@@ -124,10 +124,49 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "get_governed_knowledge",
+        "title": "Conhecimento institucional governado",
+        "description": (
+            "Consulta conhecimento institucional governado (decisions, memories, evidence) "
+            "de um projeto, sob políticas da GA. Read-only nos dados de domínio; gera "
+            "registro append-only na auditoria MCP."
+        ),
+        "annotations": _READ_ONLY_TOOL_HINTS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "string",
+                    "description": "Identificador do projeto dentro do escopo autorizado.",
+                },
+                "request_id": {
+                    "type": "string",
+                    "description": "Identificador de correlação da requisição.",
+                },
+                "kind": {
+                    "type": "string",
+                    "description": "Categoria de conhecimento solicitada (decisions, memories ou evidence).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Quantidade máxima de registros retornados (1 a 100; padrão 50).",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 50,
+                },
+            },
+            "required": ["project_id", "request_id", "kind"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
-# Campos estruturalmente permitidos por ferramenta, derivados do MESMO
+# Campos e tipos estruturalmente permitidos por ferramenta, derivados do MESMO
 # ``inputSchema`` publicado (uma única definição para schema e validação).
+_TOOL_PROPERTIES: dict[str, dict[str, Any]] = {
+    tool["name"]: tool["inputSchema"]["properties"] for tool in MCP_TOOLS
+}
 _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
     tool["name"]: frozenset(tool["inputSchema"]["properties"]) for tool in MCP_TOOLS
 }
@@ -140,22 +179,42 @@ def _validate_structure(name: str, arguments: Any) -> str | None:
     """Validação ESTRUTURAL dos argumentos (responsabilidade do adaptador).
 
     Retorna uma mensagem de erro, ou ``None`` se a estrutura é válida. O
-    ``additionalProperties: false`` do schema não é imposto pelo SDK em
-    runtime, então a rejeição é feita aqui, antes de qualquer chamada à GA.
-    Não valida semântica (autenticação, autorização, regras de domínio): isso
-    pertence à GA. Nunca ecoa valores recebidos (podem ser credenciais).
+    ``additionalProperties: false`` e os tipos do schema são verificados aqui,
+    antes de qualquer chamada à GA. Não valida semântica (``kind`` válido,
+    intervalo de ``limit``, autenticação, autorização, regras de domínio):
+    isso pertence à GA. Nunca ecoa valores recebidos (podem ser credenciais).
     """
     if not isinstance(arguments, dict):
         return "Argumentos devem ser um objeto."
     if set(arguments) - _ALLOWED_FIELDS[name]:
         return "Argumentos não declarados no schema da ferramenta."
-    for field in _REQUIRED_FIELDS[name]:
+
+    props = _TOOL_PROPERTIES[name]
+    required = _REQUIRED_FIELDS[name]
+
+    for field in required:
         value = arguments.get(field)
-        if not isinstance(value, str) or not value:
-            return "project_id e request_id são obrigatórios."
-    for value in arguments.values():
-        if value is not None and not isinstance(value, str):
-            return "Argumentos devem ser strings."
+        expected_type = props[field].get("type")
+        if expected_type == "string":
+            if not isinstance(value, str) or not value.strip():
+                return f"Campo obrigatório '{field}' deve ser uma string não vazia."
+        elif expected_type == "integer":
+            if isinstance(value, bool) or not isinstance(value, int):
+                return f"Campo obrigatório '{field}' deve ser um inteiro."
+        elif value is None:
+            return f"Campo obrigatório '{field}' é obrigatório."
+
+    for field, value in arguments.items():
+        if value is None:
+            if field in required:
+                return f"Campo obrigatório '{field}' não pode ser nulo."
+            continue
+        expected_type = props[field].get("type")
+        if expected_type == "string" and not isinstance(value, str):
+            return f"Campo '{field}' deve ser uma string."
+        if expected_type == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
+            return f"Campo '{field}' deve ser um inteiro."
+
     return None
 
 
@@ -183,9 +242,19 @@ def _build_tool_handlers(
             request_id=arguments["request_id"],
         )
 
+    def _governed_knowledge(arguments: dict[str, Any]) -> Any:
+        return ga.get_governed_knowledge(
+            raw_token=raw_token,
+            project_id=arguments["project_id"],
+            kind=arguments["kind"],
+            limit=arguments.get("limit"),
+            request_id=arguments["request_id"],
+        )
+
     return {
         "get_project_brief": _project_brief,
         "get_envelope_state": _envelope_state,
+        "get_governed_knowledge": _governed_knowledge,
     }
 
 
@@ -403,7 +472,7 @@ def create_mcp_server() -> Any:
 
     async def _call_tool_handler(context: Any, params: Any) -> CallToolResult:
         name = params.name
-        arguments = params.arguments or {}
+        arguments = {} if params.arguments is None else params.arguments
         handler = handlers.get(name)
         purpose = TOOL_PURPOSE_MAP.get(name)
 
@@ -481,8 +550,8 @@ def create_mcp_server() -> Any:
         version=MCP_SERVER_VERSION,
         instructions=(
             "Servidor MCP stdio da Governed Access Layer do Cockpit de Contexto. "
-            "Expõe get_project_brief e get_envelope_state. Toda operação "
-            "atravessa a GA; não é um segundo gateway institucional."
+            "Expõe get_project_brief, get_envelope_state e get_governed_knowledge. "
+            "Toda operação atravessa a GA; não é um segundo gateway institucional."
         ),
         on_list_tools=_list_tools_handler,
         on_call_tool=_call_tool_handler,

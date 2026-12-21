@@ -34,7 +34,7 @@ from cockpit.domain.models import Project
 from cockpit.mcp import server as mcp_server
 
 SERVER_PY = Path(mcp_server.__file__)
-TOOL_NAMES = ("get_project_brief", "get_envelope_state")
+TOOL_NAMES = ("get_project_brief", "get_envelope_state", "get_governed_knowledge")
 EXTRA_KEYS = ("extra", "token", "raw_token")
 
 EXPECTED_HINTS = {
@@ -46,7 +46,15 @@ EXPECTED_HINTS = {
 EXPECTED_TITLES = {
     "get_project_brief": "Resumo do projeto",
     "get_envelope_state": "Estado do envelope de missão",
+    "get_governed_knowledge": "Conhecimento institucional governado",
 }
+
+
+def _valid_args(tool_name: str) -> dict[str, Any]:
+    base: dict[str, Any] = {"project_id": "p", "request_id": "r"}
+    if tool_name == "get_governed_knowledge":
+        base["kind"] = "decisions"
+    return base
 
 
 @pytest.fixture
@@ -131,6 +139,7 @@ def test_cada_ferramenta_e_encaminhada_somente_ao_seu_metodo_da_ga() -> None:
     handlers["get_project_brief"]({"project_id": "p", "request_id": "r"})
     ga.get_project_brief.assert_called_once_with(raw_token="tok", project_id="p", request_id="r")
     ga.get_envelope_state.assert_not_called()
+    ga.get_governed_knowledge.assert_not_called()
 
     ga.reset_mock()
     handlers["get_envelope_state"](
@@ -140,6 +149,17 @@ def test_cada_ferramenta_e_encaminhada_somente_ao_seu_metodo_da_ga() -> None:
         raw_token="tok", project_id="p", envelope_id="e", request_id="r"
     )
     ga.get_project_brief.assert_not_called()
+    ga.get_governed_knowledge.assert_not_called()
+
+    ga.reset_mock()
+    handlers["get_governed_knowledge"](
+        {"project_id": "p", "request_id": "r", "kind": "memories", "limit": 10}
+    )
+    ga.get_governed_knowledge.assert_called_once_with(
+        raw_token="tok", project_id="p", kind="memories", limit=10, request_id="r"
+    )
+    ga.get_project_brief.assert_not_called()
+    ga.get_envelope_state.assert_not_called()
 
 
 @pytest.mark.anyio
@@ -149,7 +169,7 @@ async def test_ferramenta_desconhecida_retorna_tool_not_found_sem_chamar_a_ga(
     ga = _spy_ga()
     async with _connected(ga, monkeypatch) as session:
         result = await session.call_tool(
-            "get_governed_knowledge", {"project_id": "p", "request_id": "r"}
+            "ferramenta_inexistente", {"project_id": "p", "request_id": "r"}
         )
     assert result.is_error
     assert _payload(result)["reason_code"] == "tool_not_found"
@@ -176,7 +196,7 @@ async def test_campo_extra_ou_credencial_e_rejeitado_antes_da_ga(
     monkeypatch: pytest.MonkeyPatch, tool_name: str, extra_key: str
 ) -> None:
     ga = _spy_ga()
-    arguments = {"project_id": "p", "request_id": "r", extra_key: "fake"}
+    arguments = {**_valid_args(tool_name), extra_key: "fake"}
     async with _connected(ga, monkeypatch) as session:
         result = await session.call_tool(tool_name, arguments)
     assert result.is_error
@@ -198,6 +218,98 @@ async def test_obrigatorios_ausentes_continuam_rejeitados_antes_da_ga(
     assert _payload(faltando_request)["reason_code"] == "invalid_request"
     assert _payload(faltando_projeto)["reason_code"] == "invalid_request"
     assert ga.mock_calls == []
+
+
+@pytest.mark.anyio
+async def test_kind_ausente_ou_strings_em_branco_sao_rejeitados_antes_da_ga(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ga = _spy_ga()
+    async with _connected(ga, monkeypatch) as session:
+        sem_kind = await session.call_tool(
+            "get_governed_knowledge", {"project_id": "p", "request_id": "r"}
+        )
+        espacos = await session.call_tool(
+            "get_governed_knowledge",
+            {"project_id": "   ", "request_id": "r", "kind": "decisions"},
+        )
+        kind_vazio = await session.call_tool(
+            "get_governed_knowledge",
+            {"project_id": "p", "request_id": "r", "kind": "  "},
+        )
+    for res in (sem_kind, espacos, kind_vazio):
+        assert res.is_error
+        assert _payload(res)["reason_code"] == "invalid_request"
+    assert ga.mock_calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad_limit", [True, False, "50", 3.14, ["x"]])
+async def test_limit_tipo_invalido_ou_bool_rejeitado_antes_da_ga_sem_ecoar(
+    monkeypatch: pytest.MonkeyPatch, bad_limit: Any
+) -> None:
+    ga = _spy_ga()
+    async with _connected(ga, monkeypatch) as session:
+        result = await session.call_tool(
+            "get_governed_knowledge",
+            {"project_id": "p", "request_id": "r", "kind": "decisions", "limit": bad_limit},
+        )
+    assert result.is_error
+    payload = _payload(result)
+    assert payload["reason_code"] == "invalid_request"
+    if isinstance(bad_limit, str):
+        assert bad_limit not in json.dumps(payload)
+    assert ga.mock_calls == []
+
+
+@pytest.mark.anyio
+async def test_limit_valido_e_omitido_encaminhados_corretamente_a_ga(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ga = _spy_ga()
+    ga.get_governed_knowledge.return_value = _denied()
+    async with _connected(ga, monkeypatch) as session:
+        await session.call_tool(
+            "get_governed_knowledge",
+            {"project_id": "p", "request_id": "r1", "kind": "evidence"},
+        )
+        assert ga.get_governed_knowledge.call_args.kwargs["limit"] is None
+        await session.call_tool(
+            "get_governed_knowledge",
+            {"project_id": "p", "request_id": "r2", "kind": "evidence", "limit": 25},
+        )
+        assert ga.get_governed_knowledge.call_args.kwargs["limit"] == 25
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("out_of_range", [0, -5, 101])
+async def test_limit_fora_do_intervalo_rejeitado_pela_ga_real(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, out_of_range: int
+) -> None:
+    ga = create_governed_access_layer(tmp_path / "f2_range.db")
+    project = ga.repo.create_project(Project(name="Range", north_star="Segurança"))
+    ga.credentials.issue_credential(
+        raw_token="token-teste-adaptador",
+        client_id_institutional="cliente_range",
+        allowed_purposes=[AccessPurpose.GOVERNED_KNOWLEDGE_READ.value],
+        allowed_projects=[project.id],
+        allowed_tools=["get_governed_knowledge"],
+    )
+    async with _connected(ga, monkeypatch) as session:
+        result = await session.call_tool(
+            "get_governed_knowledge",
+            {
+                "project_id": project.id,
+                "request_id": f"r_{out_of_range}",
+                "kind": "decisions",
+                "limit": out_of_range,
+            },
+        )
+    assert result.is_error
+    payload = _payload(result)
+    assert payload["allowed"] is False
+    assert payload["reason_code"] == "invalid_request"
+    assert payload["data"] is None
 
 
 @pytest.mark.anyio
@@ -257,6 +369,31 @@ async def test_credencial_sem_escopo_continua_negada_apesar_de_read_only_hint(
         assert all(t.annotations and t.annotations.read_only_hint for t in listed.tools)
         result = await session.call_tool(
             "get_project_brief", {"project_id": project.id, "request_id": "r1"}
+        )
+    assert result.is_error
+    payload = _payload(result)
+    assert payload["allowed"] is False
+    assert payload["reason_code"] == "scope_denied"
+    assert payload["data"] is None
+
+
+@pytest.mark.anyio
+async def test_credencial_sem_escopo_negada_em_get_governed_knowledge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ga = create_governed_access_layer(tmp_path / "f2_escopo_gk.db")
+    project = ga.repo.create_project(Project(name="Alvo GK", north_star="Segurança"))
+    ga.credentials.issue_credential(
+        raw_token="token-teste-adaptador",
+        client_id_institutional="cliente_sem_escopo_gk",
+        allowed_purposes=[AccessPurpose.GOVERNED_KNOWLEDGE_READ.value],
+        allowed_projects=["outro_projeto"],
+        allowed_tools=["get_governed_knowledge"],
+    )
+    async with _connected(ga, monkeypatch) as session:
+        result = await session.call_tool(
+            "get_governed_knowledge",
+            {"project_id": project.id, "request_id": "r_gk", "kind": "decisions"},
         )
     assert result.is_error
     payload = _payload(result)
