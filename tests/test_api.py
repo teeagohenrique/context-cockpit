@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from cockpit.api.app import create_app
+from session_test_helpers import authenticate_client_via_bootstrap
 
 
 def _load_seed_module():
@@ -607,7 +608,7 @@ def test_stage_graph_separates_hash_state_from_verification_state_for_evidence(
 
     db_file = tmp_path / "graph_evidence_hash_state.db"
     app = create_app(db_file)
-    client = TestClient(app)
+    client = authenticate_client_via_bootstrap(TestClient(app), app)
 
     prj = client.post(
         "/api/projects",

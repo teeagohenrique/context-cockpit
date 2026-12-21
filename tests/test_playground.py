@@ -17,6 +17,7 @@ from cockpit.domain.models import Project, Skill
 from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.governance import GovernanceService
+from session_test_helpers import authenticate_client_via_bootstrap
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
@@ -156,6 +157,7 @@ def test_cli_rejects_symlink_pointing_to_official_db(
     except OSError:
         pytest.skip("Criação de symlink requer privilégio no ambiente Windows atual.")
 
+    official, pg = _make_playground_env(tmp_path)
     with (
         patch("scripts.playground.DEFAULT_DB_PATH", official),
         patch("scripts.playground.PLAYGROUND_DB_PATH", pg),
@@ -174,6 +176,7 @@ def test_cli_rejects_symlink_or_reparse_point_on_playground_target(
 ) -> None:
     official, pg = _make_playground_env(tmp_path)
 
+    official, pg = _make_playground_env(tmp_path)
     with (
         patch("scripts.playground.DEFAULT_DB_PATH", official),
         patch("scripts.playground.PLAYGROUND_DB_PATH", pg),
@@ -191,6 +194,7 @@ def test_cli_accepts_cockpit_db_path_equivalent_to_playground(tmp_path: Path) ->
     official, pg = _make_playground_env(tmp_path)
     pg_variant = Path(str(pg).replace("cockpit-playground.db", "./cockpit-playground.db"))
 
+    official, pg = _make_playground_env(tmp_path)
     with (
         patch("scripts.playground.DEFAULT_DB_PATH", official),
         patch("scripts.playground.PLAYGROUND_DB_PATH", pg),
@@ -214,6 +218,7 @@ def test_official_sentinel_remains_intact_after_seed_and_reset(tmp_path: Path) -
     ).data
     assert sentinel is not None
 
+    official, pg = _make_playground_env(tmp_path)
     with (
         patch("scripts.playground.DEFAULT_DB_PATH", official),
         patch("scripts.playground.PLAYGROUND_DB_PATH", pg),
@@ -245,6 +250,7 @@ def test_seed_is_idempotent_and_preserves_post_seed_manual_data(tmp_path: Path) 
         )
     )
 
+    official, pg = _make_playground_env(tmp_path)
     with (
         patch("scripts.playground.DEFAULT_DB_PATH", official),
         patch("scripts.playground.PLAYGROUND_DB_PATH", pg),
@@ -277,6 +283,7 @@ def test_seed_refuses_preexisting_project_partial_or_divergent_state(
     # Caso 1: projeto pré-existente antes da primeira seed
     gov = GovernanceService(CockpitRepository(Database(pg)))
     gov.register_project(Project(id="prj_user", name="Prévio", north_star="Não apagar"))
+    official, pg = _make_playground_env(tmp_path)
     with (
         patch("scripts.playground.DEFAULT_DB_PATH", official),
         patch("scripts.playground.PLAYGROUND_DB_PATH", pg),
@@ -286,6 +293,7 @@ def test_seed_refuses_preexisting_project_partial_or_divergent_state(
 
     # Caso 2: alteração manual em registro reservado da seed gera conflito sem sobrescrever
     pg.unlink()
+    official, pg = _make_playground_env(tmp_path)
     with (
         patch("scripts.playground.DEFAULT_DB_PATH", official),
         patch("scripts.playground.PLAYGROUND_DB_PATH", pg),
@@ -313,6 +321,7 @@ def test_seed_refuses_preexisting_project_partial_or_divergent_state(
             north_star="Incompleto",
         )
     )
+    official, pg = _make_playground_env(tmp_path)
     with (
         patch("scripts.playground.DEFAULT_DB_PATH", official),
         patch("scripts.playground.PLAYGROUND_DB_PATH", pg),
@@ -323,6 +332,7 @@ def test_seed_refuses_preexisting_project_partial_or_divergent_state(
 
     # Caso 4: alteração em campo secundário (description do projeto) também é detectada
     pg.unlink()
+    official, pg = _make_playground_env(tmp_path)
     with (
         patch("scripts.playground.DEFAULT_DB_PATH", official),
         patch("scripts.playground.PLAYGROUND_DB_PATH", pg),
@@ -380,6 +390,7 @@ def test_reset_aborts_on_partial_removal_failure_without_recreating_db(
             raise PermissionError("Arquivo em uso pelo servidor.")
         orig_unlink(self, missing_ok=missing_ok)
 
+    official, pg = _make_playground_env(tmp_path)
     with (
         patch("scripts.playground.DEFAULT_DB_PATH", official),
         patch("scripts.playground.PLAYGROUND_DB_PATH", pg),
@@ -421,7 +432,6 @@ def test_importing_config_and_playground_does_not_create_official_db(tmp_path: P
 
 def test_api_endpoints_work_with_seeded_playground_scenario(tmp_path: Path) -> None:
     from cockpit.api.app import create_app
-
     official, pg = _make_playground_env(tmp_path)
     with (
         patch("scripts.playground.DEFAULT_DB_PATH", official),
@@ -429,7 +439,8 @@ def test_api_endpoints_work_with_seeded_playground_scenario(tmp_path: Path) -> N
     ):
         assert playground.main(["seed"], env={}) == 0
 
-    client = TestClient(create_app(pg))
+    app = create_app(pg)
+    client = authenticate_client_via_bootstrap(TestClient(app), app)
 
     projects_res = client.get("/api/projects")
     assert projects_res.status_code == 200

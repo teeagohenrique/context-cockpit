@@ -7,11 +7,13 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from cockpit.api.app import create_app
+from session_test_helpers import authenticate_client_via_bootstrap
 
 
 def test_evolution_snapshots_routes_crud_and_compare(tmp_path: Path) -> None:
     app = create_app(tmp_path / "api_l4.db")
     with TestClient(app) as client:
+        authenticate_client_via_bootstrap(client, app)
         # Projeto inexistente -> 404
         assert client.get("/api/projects/prj_nope/evolution-snapshots").status_code == 404
         assert (
@@ -128,6 +130,7 @@ def test_evolution_snapshots_routes_crud_and_compare(tmp_path: Path) -> None:
 def test_operational_signals_and_recommendation_routes(tmp_path: Path) -> None:
     app = create_app(tmp_path / "api_l4_signals.db")
     with TestClient(app) as client:
+        authenticate_client_via_bootstrap(client, app)
         assert client.get("/api/projects/prj_missing/signals").status_code == 404
 
         p1 = client.post(

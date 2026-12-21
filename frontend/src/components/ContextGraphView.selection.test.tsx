@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ContextGraphView } from "./ContextGraphView";
+import { SESSION_EXPIRED_MESSAGE, SessionAuthError } from "../api";
 import { I18nProvider } from "../contexts/I18nContext";
 import type { GraphNode, StageGraphResponse } from "../types";
 
@@ -154,6 +155,41 @@ describe("ContextGraphView — painel de detalhes", () => {
     expect(await screen.findByText(/O trecho mudou\. Substitua o item\./i)).toBeInTheDocument();
     expect(screen.getByText(/requires-python = ">=3\.11"/i)).toBeInTheDocument();
     expect(screen.getByText(/requires-python = ">=3\.12"/i)).toBeInTheDocument();
+  });
+
+  it("captura falha 401 (SessionAuthError) na confirmação de evidência, exibe mensagem de sessão expirada e libera busy", async () => {
+    const node = makeNode("review_required");
+    const onConfirmItemEvidence = vi.fn().mockRejectedValue(new SessionAuthError());
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (event: PromiseRejectionEvent) => {
+      unhandledRejections.push(event.reason);
+    };
+    window.addEventListener("unhandledrejection", onUnhandled);
+
+    try {
+      render(
+        <ContextGraphView
+          graph={makeGraph([node])}
+          route="focus"
+          budgetLimit={1200}
+          onRouteChange={vi.fn()}
+          onBudgetChange={vi.fn()}
+          onUpdateItemState={vi.fn().mockResolvedValue(undefined)}
+          onConfirmItemEvidence={onConfirmItemEvidence}
+        />
+      );
+
+      tapNode(node);
+      const btn = screen.getByRole("button", { name: /Continua válido/i });
+      fireEvent.click(btn);
+
+      expect(await screen.findByText(SESSION_EXPIRED_MESSAGE)).toBeInTheDocument();
+      expect(btn).not.toBeDisabled();
+      await Promise.resolve();
+      expect(unhandledRejections).toHaveLength(0);
+    } finally {
+      window.removeEventListener("unhandledrejection", onUnhandled);
+    }
   });
 
   it("permite aposentar item em review_required com justificativa pela tela", async () => {

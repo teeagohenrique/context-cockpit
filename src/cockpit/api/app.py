@@ -392,7 +392,6 @@ def create_app(
                     },
                 )
         return await call_next(request)
-        return await call_next(request)
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
@@ -404,7 +403,7 @@ def create_app(
     def list_projects() -> list[dict[str, Any]]:
         return [p.model_dump() for p in repo.list_projects()]
 
-    @app.post("/api/projects")
+    @app.post("/api/projects", dependencies=[Depends(session_manager.require_session)])
     def create_project(body: ProjectCreateRequest) -> dict[str, Any]:
         res = gov.register_project(
             Project(name=body.name, north_star=body.north_star, description=body.description)
@@ -420,7 +419,10 @@ def create_app(
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
         return [s.model_dump() for s in repo.list_stages(project_id)]
 
-    @app.post("/api/projects/{project_id}/stages")
+    @app.post(
+        "/api/projects/{project_id}/stages",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def create_stage(project_id: str, body: StageCreateRequest) -> dict[str, Any]:
         res = gov.register_stage(
             Stage(
@@ -445,7 +447,10 @@ def create_app(
     def list_items(project_id: str) -> list[dict[str, Any]]:
         return [i.model_dump() for i in repo.list_context_items(project_id)]
 
-    @app.post("/api/projects/{project_id}/items")
+    @app.post(
+        "/api/projects/{project_id}/items",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def create_item(project_id: str, body: ContextItemCreateRequest) -> dict[str, Any]:
         res = gov.register_context_item(
             ContextItem(
@@ -463,7 +468,10 @@ def create_app(
         )
         return res.model_dump()
 
-    @app.patch("/api/items/{item_id}/state")
+    @app.patch(
+        "/api/items/{item_id}/state",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def update_item_state(item_id: str, body: ItemStateUpdateRequest) -> dict[str, Any]:
         res = gov.update_context_item_state(
             item_id,
@@ -477,7 +485,10 @@ def create_app(
         assert res.data is not None
         return res.data.model_dump()
 
-    @app.post("/api/items/{item_id}/confirm-evidence")
+    @app.post(
+        "/api/items/{item_id}/confirm-evidence",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def confirm_item_evidence(item_id: str) -> Any:
         res = gov.confirm_item_evidence_revalidation(item_id, actor="human")
         if res.status.value == "not_found":
@@ -486,7 +497,10 @@ def create_app(
             return JSONResponse(status_code=409, content=res.model_dump())
         return res.model_dump()
 
-    @app.post("/api/items/{item_id}/retire")
+    @app.post(
+        "/api/items/{item_id}/retire",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def retire_item(item_id: str, body: ItemRetireRequest) -> dict[str, Any]:
         res = gov.retire_context_item(
             item_id,
@@ -506,7 +520,10 @@ def create_app(
     def list_decisions(project_id: str) -> list[dict[str, Any]]:
         return [d.model_dump() for d in repo.list_decisions(project_id)]
 
-    @app.post("/api/projects/{project_id}/decisions")
+    @app.post(
+        "/api/projects/{project_id}/decisions",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def create_decision(project_id: str, body: DecisionCreateRequest) -> dict[str, Any]:
         res = gov.register_decision(
             Decision(
@@ -530,7 +547,10 @@ def create_app(
     def list_evidence(project_id: str) -> list[dict[str, Any]]:
         return [e.model_dump() for e in repo.list_evidence(project_id)]
 
-    @app.post("/api/projects/{project_id}/verify-sources")
+    @app.post(
+        "/api/projects/{project_id}/verify-sources",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def verify_sources(project_id: str) -> dict[str, Any]:
         return gov.verify_local_sources(project_id).model_dump()
 
@@ -547,7 +567,10 @@ def create_app(
         enabled_ids = {s.id for s in repo.list_enabled_skills_for_project(project_id)}
         return [{**s.model_dump(), "enabled": s.id in enabled_ids} for s in all_skills]
 
-    @app.post("/api/projects/{project_id}/skills/{skill_id}/toggle")
+    @app.post(
+        "/api/projects/{project_id}/skills/{skill_id}/toggle",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def toggle_project_skill(
         project_id: str, skill_id: str, body: SkillToggleRequest
     ) -> dict[str, Any]:
@@ -797,7 +820,11 @@ def create_app(
             ) from exc
         return saved.model_dump()
 
-    @app.post("/api/projects/{project_id}/skills/{skill_id}/resources/revoke", status_code=201)
+    @app.post(
+        "/api/projects/{project_id}/skills/{skill_id}/resources/revoke",
+        status_code=201,
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def revoke_skill_resource(
         project_id: str,
         skill_id: str,
@@ -1013,7 +1040,10 @@ def create_app(
 
     # --- Compilação, Aprovação, Pacotes, Diff e Resultados ---
 
-    @app.post("/api/stages/{stage_id}/compile")
+    @app.post(
+        "/api/stages/{stage_id}/compile",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def compile_stage(stage_id: str, body: CompileRequest) -> dict[str, Any]:
         _validate_stage_resource_commits(stage_id, body.resource_selections)
         raw_selections = {
@@ -1111,7 +1141,10 @@ def create_app(
     def list_outcomes(package_id: str) -> list[dict[str, Any]]:
         return [o.model_dump() for o in repo.list_outcomes(package_id)]
 
-    @app.patch("/api/decisions/{decision_id}/revoke")
+    @app.patch(
+        "/api/decisions/{decision_id}/revoke",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def revoke_decision(decision_id: str, body: DecisionRevokeRequest) -> dict[str, Any]:
         res = gov.revoke_decision(decision_id, body.rationale)
         if res.status.value == "not_found":
@@ -1120,7 +1153,10 @@ def create_app(
             raise HTTPException(status_code=422, detail=res.message)
         return res.model_dump()
 
-    @app.post("/api/packages/{package_id}/outcomes")
+    @app.post(
+        "/api/packages/{package_id}/outcomes",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def create_outcome(package_id: str, body: OutcomeCreateRequest) -> dict[str, Any]:
         res = gov.record_outcome(
             Outcome(
@@ -1146,7 +1182,10 @@ def create_app(
 
     # --- Marco 4A: Bootstrap Determinístico e Revisão Humana (ADR-013/014) ---
 
-    @app.patch("/api/projects/{project_id}/source-root")
+    @app.patch(
+        "/api/projects/{project_id}/source-root",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def set_project_source_root(
         project_id: str, body: ProjectSourceRootRequest
     ) -> dict[str, Any]:
@@ -1158,7 +1197,10 @@ def create_app(
         assert res.data is not None
         return res.data.model_dump()
 
-    @app.post("/api/projects/{project_id}/candidates/scan")
+    @app.post(
+        "/api/projects/{project_id}/candidates/scan",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def scan_project_candidates(project_id: str) -> dict[str, Any]:
         res = gov.scan_registered_project_manifests(project_id)
         if res.status.value == "not_found":
@@ -1181,7 +1223,10 @@ def create_app(
             raise HTTPException(status_code=404, detail=res.message)
         return res.model_dump()
 
-    @app.post("/api/candidates/{candidate_id}/promote")
+    @app.post(
+        "/api/candidates/{candidate_id}/promote",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def promote_candidate(
         candidate_id: str, body: CandidatePromoteRequest
     ) -> dict[str, Any]:
@@ -1203,7 +1248,10 @@ def create_app(
             raise HTTPException(status_code=422, detail=res.message)
         return res.model_dump()
 
-    @app.post("/api/candidates/{candidate_id}/dismiss")
+    @app.post(
+        "/api/candidates/{candidate_id}/dismiss",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def dismiss_candidate(
         candidate_id: str, body: CandidateDismissRequest | None = None
     ) -> dict[str, Any]:
@@ -1217,7 +1265,10 @@ def create_app(
             raise HTTPException(status_code=409, detail=res.message)
         return res.model_dump()
 
-    @app.post("/api/harness/execute-python")
+    @app.post(
+        "/api/harness/execute-python",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     async def execute_python_in_harness(body: HarnessExecutePythonRequest) -> dict[str, Any]:
         harness_enabled = (
             os.environ.get("COCKPIT_HARNESS_ENABLED", "").strip().lower() in {"1", "true"}
@@ -1337,7 +1388,7 @@ def create_app(
             "cleanup_errors_count": len(res.cleanup_errors),
         }
 
-    app.include_router(create_l2_router(repo))
+    app.include_router(create_l2_router(repo, session_manager=session_manager))
     app.include_router(
         create_l3_router(
             repo,
@@ -1349,7 +1400,7 @@ def create_app(
             session_manager=session_manager,
         )
     )
-    app.include_router(create_evolution_router(repo))
+    app.include_router(create_evolution_router(repo, session_manager=session_manager))
 
     @app.post("/api/session/logout", dependencies=[Depends(session_manager.require_session)])
     def logout_session(request: Request) -> JSONResponse:

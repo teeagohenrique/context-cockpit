@@ -46,6 +46,7 @@ from cockpit.services.observability_correlation import (
     record_run_skill_usage,
 )
 from cockpit.services.operational_signals import OperationalSignalService
+from session_test_helpers import authenticate_client_via_bootstrap
 
 
 def _setup_repo(tmp_path: Path) -> tuple[Database, CockpitRepository]:
@@ -583,7 +584,7 @@ def test_http_observability_route_and_existing_routes_compatibility(tmp_path: Pa
     db, repo = _setup_repo(tmp_path)
     _seed_project_and_envelope(repo, project_id="prj_1", envelope_id="env_1")
     app = create_app(db_path=tmp_path / "cockpit.db")
-    client = TestClient(app)
+    client = authenticate_client_via_bootstrap(TestClient(app), app)
 
     res_missing = client.get("/api/projects/prj_missing/observability")
     assert res_missing.status_code == 404
