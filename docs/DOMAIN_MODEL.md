@@ -2,7 +2,7 @@
 
 - **Base de referência verificada:** `main` após a Etapa G (`PRAGMA user_version = 21`, migrations `002`–`021`); o SHA da `main` não é fixado neste documento para evitar uma referência que envelhece a cada integração.
 - **Escopo:** **34 tabelas SQLite** e **30 triggers** (28 triggers append-only — 14 `no_update` + 14 `no_delete` — e 2 triggers `BEFORE INSERT` de validação referencial em `proposal_attempts` e `run_skill_usages`), agrupados por domínio funcional sem duplicar o DDL literal de `database/schema.sql`.
-- **Documentos relacionados:** [`docs/architecture/ARCHITECTURE_OVERVIEW.md`](architecture/ARCHITECTURE_OVERVIEW.md), [`docs/architecture/CONTRACTS.md`](architecture/CONTRACTS.md) e [`docs/CONTRATO_TECNICO_6_4D.md`](CONTRATO_TECNICO_6_4D.md).
+- **Documentos relacionados:** [`docs/ADR/ADR-018-governanca-n3-e-autorizacao-recursos.md`](ADR/ADR-018-governanca-n3-e-autorizacao-recursos.md), [`docs/ADR/ADR-019-governed-access-layer-mcp.md`](ADR/ADR-019-governed-access-layer-mcp.md) e [`docs/CONTRATO_TECNICO_6_4D.md`](CONTRATO_TECNICO_6_4D.md).
 
 ---
 
