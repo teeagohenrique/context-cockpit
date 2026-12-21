@@ -1,13 +1,13 @@
 # Cockpit de Contexto — Contratos Arquiteturais Fundamentais
 
 **Versão:** 1.3 (Especificação Pré-Implementação — C1–C9, GoalBudget e Refinamentos Operacionais; texto original preservado abaixo)
-**Data:** 16 de dezembro de 2026 (reconciliado em 18 de dezembro de 2026 com `main` @ `4243d1a`, `user_version = 20`)
+**Data:** 16 de dezembro de 2026 (reconciliado em 21 de dezembro de 2026 com `main` @ `ddc939f` / `ddc939fd189998c4aea412ae626d3c1becdbe0a2`, pós-Etapa G, `PRAGMA user_version = 21`)
 **Referências superiores:** [`docs/VISION.md`](../VISION.md) (v2.0), [`docs/ROADMAP.md`](../ROADMAP.md), [`ARCHITECTURE_OVERVIEW.md`](ARCHITECTURE_OVERVIEW.md), [`CONTRATO_6_4B_PERSISTENCIA_TENTATIVAS.md`](CONTRATO_6_4B_PERSISTENCIA_TENTATIVAS.md) e [`docs/CONTRATO_TECNICO_6_4D.md`](../CONTRATO_TECNICO_6_4D.md)
 **Status:** Especificação conceitual preservada integralmente; consulte a matriz abaixo para distinguir o que está **Implementado** na `main` do que permanece **Parcial** ou **Planejado**.
 
 ---
 
-## Matriz de Reconciliação C1–C9 (`main` @ `4243d1a`, `user_version = 20`)
+## Matriz de Reconciliação C1–C9 (`main` @ `ddc939f`, pós-Etapa G, `PRAGMA user_version = 21`)
 
 > O texto original dos Contratos 1 a 9 abaixo é mantido sem edições inline para preservar rastreabilidade histórica. A situação real de implementação na `main` é a seguinte:
 

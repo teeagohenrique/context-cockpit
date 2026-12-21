@@ -1,6 +1,6 @@
 # Context Cockpit — Visão Arquitetural Consolidada
 
-- **Base de referência verificada:** `main` @ `4243d1a` (`PRAGMA user_version = 20`, Etapas 6.3 e 6.4 integradas)
+- **Base de referência verificada:** `main` @ `ddc939f` (`ddc939fd189998c4aea412ae626d3c1becdbe0a2`, pós-Etapa G, `PRAGMA user_version = 21`, Etapas 6.3, 6.4 e Governed Access Layer / MCP integradas)
 - **Documentos relacionados:** [`docs/DOMAIN_MODEL.md`](../DOMAIN_MODEL.md), [`CONTRACTS.md`](CONTRACTS.md), [`CONTRATO_6_4B_PERSISTENCIA_TENTATIVAS.md`](CONTRATO_6_4B_PERSISTENCIA_TENTATIVAS.md), [`docs/CONTRATO_TECNICO_6_4D.md`](../CONTRATO_TECNICO_6_4D.md) e [`docs/PROJETO_INSTITUCIONAL_REINO.md`](../PROJETO_INSTITUCIONAL_REINO.md).
 
 ---
@@ -19,11 +19,11 @@ Os cinco papéis abaixo representam **responsabilidades arquiteturais** distribu
 
 ---
 
-## 2. SQLite e Persistência Local-First (`PRAGMA user_version = 20`)
+## 2. SQLite e Persistência Local-First (`PRAGMA user_version = 21`)
 
 - **Infraestrutura central:** `data/cockpit.db` (SQLite local, ignorado pelo Git) é a fonte única de continuidade, memória, rastreabilidade e governança, operando a **custo operacional zero** no modo `LOCAL_ONLY`.
 - **Concorrência e atomicidade:** `Database.transaction()` e `Database.immediate_transaction()` (`src/cockpit/repositories/database.py`) utilizam `BEGIN IMMEDIATE` para serializar escritas sem manter transações abertas durante chamadas lentas a agentes externos.
-- **Migrações e integridade:** evoluções de schema seguem migrations sequenciais (`002`–`020`, `PRAGMA user_version = 20`, 31 tabelas). Existem **24 triggers** equivalentes entre `database/schema.sql` e `database/migrations/`: **22 triggers append-only** (11 `no_update` + 11 `no_delete` em `skill_resource_authorizations`, `skill_resource_revocations`, `mission_envelope_transitions`, `engineering_memory_events`, `workspace_integration_events`, `evolution_snapshots`, `operational_recommendation_decisions`, `egress_authorizations`, `egress_decisions`, `proposal_attempts` e `run_skill_usages`) e **2 triggers `BEFORE INSERT`** de validação referencial (`trg_pa_validate_egress_refs` e `trg_rsu_validate_links`).
+- **Migrações e integridade:** evoluções de schema seguem migrations sequenciais (`002`–`021`, `PRAGMA user_version = 21`, 34 tabelas). Existem **30 triggers** equivalentes entre `database/schema.sql` e `database/migrations/`: **28 triggers append-only** (14 `no_update` + 14 `no_delete` em `skill_resource_authorizations`, `skill_resource_revocations`, `mission_envelope_transitions`, `engineering_memory_events`, `workspace_integration_events`, `evolution_snapshots`, `operational_recommendation_decisions`, `egress_authorizations`, `egress_decisions`, `proposal_attempts`, `run_skill_usages`, `mcp_client_credentials`, `mcp_client_credential_revocations` e `mcp_audit_events`) e **2 triggers `BEFORE INSERT`** de validação referencial (`trg_pa_validate_egress_refs` e `trg_rsu_validate_links`).
 - **Acesso mediado:** agentes não acessam o SQLite diretamente; recebem apenas o contexto compilado e autorizado pelo Control Plane após validação de políticas, segredos e `forbidden_paths`.
 
 ---
@@ -102,6 +102,6 @@ Cada etapa possui significado próprio e **nenhuma implica automaticamente a seg
 | [`ADR-018`](../ADR/ADR-018-governanca-n3-e-autorizacao-recursos.md) | Implementado | Incorporado (migrations `009`–`010`, `skill_resource_governance.py`) |
 
 ### Maturidade Atual vs. Horizonte
-- **Implementado na `main` (`4243d1a`):** L1–L4, N3 (`ADR-018`), Execution Runtime Windows (`5B`), `Agent Gateway` + `AgentProposalService` (`6.1–6.2`), Governança de Egresso Cloud (`6.3`, `user_version = 19`) e Observabilidade (`6.4A–D`, `user_version = 20`).
+- **Implementado na `main` (`ddc939f`, pós-Etapa G, `user_version = 21`):** L1–L4, N3 (`ADR-018`), Execution Runtime Windows (`5B`), `Agent Gateway` + `AgentProposalService` (`6.1–6.2`), Governança de Egresso Cloud (`6.3`, `user_version = 19`), Observabilidade (`6.4A–D`, `user_version = 20`) e Governed Access Layer / MCP read-only (Etapa G, PR #39, `user_version = 21`).
 - **Planejado:** Etapas `6.5` (Experimentação e Evolução Governada), `6.6` (Eficiência e Destilação Determinística) e `7.0` (Observatório Real e UI Normal ↔ Fantasia).
 - **Experimental / Condicional:** grafo mínimo em SQLite (read-only), colaboração progressiva estilo Swarm, segundo Harness externo, RAG e provedores cloud adicionais atrás da Etapa 6.3.

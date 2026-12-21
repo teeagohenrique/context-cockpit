@@ -1,8 +1,8 @@
 # Contrato Técnico Consolidado — Etapa 6.4D (Observabilidade, Sinais e Snapshots)
 
-> **Status:** `IMPLEMENTADO E VALIDADO LOCALMENTE (485 passed, 2 skipped, 0 failed; cobertura 6.4D 94%; Ruff e git diff --check limpos) — AGUARDANDO PUSH, CHECKS DO GITHUB E MERGE`
-> **Base exata verificada:** `feat/stage-6-4-observability` @ `dc244ee724799e053845534af7a6a65d75b879de` (PR #33 aberto sobre `main` @ `e2a5659`)
-> **Schema:** `PRAGMA user_version = 20` (zero migration; `database/schema.sql`, Etapa 6.3 e contratos 6.4A–C inalterados)
+> **Status:** `Implementado e integrado via PR #33 (user_version = 20 à época)`
+> **Base original da implementação (à época):** `feat/stage-6-4-observability` @ `dc244ee724799e053845534af7a6a65d75b879de` (PR #33, então aberta sobre `main` @ `e2a5659` e posteriormente integrada)
+> **Schema (à época):** `PRAGMA user_version = 20` (zero migration na 6.4D; `database/schema.sql`, Etapa 6.3 e contratos 6.4A–C inalterados naquele marco)
 > **Fronteira semântica explícita:** métricas operacionais verificáveis (`proposal_first_pass_rate`, taxas técnicas, latência, egresso, telemetria NDJSON) **não** equivalem a competência de agente ou qualidade final de engenharia.
 
 ---

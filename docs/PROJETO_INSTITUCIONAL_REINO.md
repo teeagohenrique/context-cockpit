@@ -1,7 +1,7 @@
 # Projeto Institucional — Reino da Inteligência v1
 
-> **Documento de referência conceitual e de apresentação (alinhado pós-Etapa 6.4).**
-> **Base de referência verificada:** `main` @ `2cdd5ff` (`2cdd5ff01fe59fd997f7429acdbe4e9e2977fb7a`), `PRAGMA user_version = 20` (Etapas 6.3 e 6.4 integradas).
+> **Documento de referência conceitual e de apresentação (alinhado pós-Etapa G).**
+> **Base de referência verificada:** `main` @ `ddc939f` (`ddc939fd189998c4aea412ae626d3c1becdbe0a2`, pós-Etapa G), `PRAGMA user_version = 21` (Etapas 6.3, 6.4 e Governed Access Layer / MCP integradas).
 > **Princípio-guia:** **O Modo Fantasia (*Reino da Inteligência*) e o Modo Normal são exclusivamente duas apresentações de interface (UI) sobre 100% a mesma plataforma, backend técnico neutro, APIs e banco SQLite.** Primeiro existe a capacidade técnica real; depois escolhemos como apresentá-la na UI.
 
 ---
@@ -16,6 +16,8 @@ Antes de propor novas capacidades, os seguintes fatos foram verificados diretame
 | **Suítes de teste** | Backend: `487` itens no `pytest` (`485 passed, 2 skipped` no Windows; `>= 80%` cobertura no CI). Frontend: `17` suítes / `67` testes no Vitest. |
 | **Hardware local medido** | CPU com `8` threads lógicas; `7,88 GB` de RAM total (`0,73 GB` livres na medição); GPU `NVIDIA GeForce MX110` (`2048 MiB` / `2 GB` VRAM). **Decisão operacional atual:** o Cockpit utiliza agentes generativos `ON` (nuvem) e processamento local determinístico. O suporte à execução de LLMs locais está fora do escopo atual, mas poderá ser reavaliado em fases futuras, mediante análise de viabilidade técnica, segurança e custos. Não existe fallback automático entre os modos `ON` e `OFF`; qualquer mudança de modalidade exige nova avaliação e autorização. |
 | **Autenticação local atual** | `api/session_auth.py` implementa `bootstrap_code` único em memória → cookie `HttpOnly; SameSite=Strict`, CSRF e `POST /api/session/logout`. `SessionContext.to_audit_dict()` (chamado em `api/app.py` e `api/l3_routes.py`) separa `declared_actor` e `authenticated_principal`, mantendo `human_confirmation_evidence = None` até haver canal independente de confirmação humana. |
+
+> *Nota de atualização (pós-Etapa G):* posteriormente à medição acima, a Etapa G (Governed Access Layer / MCP read-only, PR #39, `PRAGMA user_version = 21`) foi integrada na `main`. A tabela acima preserva integralmente o registro histórico da Fase 0.
 
 ---
 
@@ -212,7 +214,7 @@ Hoje **nenhum** habitante emite `AgentRunEvent` (essa tabela/contrato ainda não
 
 ### Trajetória completa de 1 missão — **Fluxo-Alvo Futuro**
 
-> **Aviso de escopo:** o traçado abaixo é um **cenário de referência (fluxo-alvo)** para a camada narrativa da UI. A barreira pré-egresso da Etapa 6.3 e a correlação/observabilidade da Etapa 6.4 já estão implementadas na `main` (`2cdd5ff`), enquanto a apresentação unificada **Modo Fantasia ↔ Modo Normal** permanece planejada para a Etapa 7.0.
+> **Aviso de escopo:** o traçado abaixo é um **cenário de referência (fluxo-alvo)** para a camada narrativa da UI. A barreira pré-egresso da Etapa 6.3, a correlação/observabilidade da Etapa 6.4 e a Governed Access Layer read-only (Etapa G) já estão implementadas na `main`, enquanto a apresentação unificada **Modo Fantasia ↔ Modo Normal** permanece planejada para a Etapa 7.0.
 
 1. `session.opened` → `mission.received` (Chanceler da Sessão → Orquestrador / Primeiro-Ministro)
 2. `boundary.checked` → `envelope.sealed` (Guardião das Fronteiras → Planejador do Gabinete)

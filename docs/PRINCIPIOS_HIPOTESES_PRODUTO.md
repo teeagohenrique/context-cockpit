@@ -1,6 +1,6 @@
 # Princípios e Hipóteses do Produto — Cockpit de Contexto
 
-**Status:** Documento estratégico vigente (reconciliado com `VISION.md` v2.0 e `main` pós-6.4, `user_version = 20`)
+**Status:** Documento estratégico vigente (reconciliado com `VISION.md` v2.0 e `main` @ `ddc939f` / `ddc939fd189998c4aea412ae626d3c1becdbe0a2`, pós-Etapa G, `user_version = 21`)
 **Natureza:** Princípios, hipóteses, invariantes de governança e critérios de evolução do produto
 **Escopo:** Orientação estratégica; integra os 5 papéis, 5 invariantes, *autocorreção antes da escalada*, *autoaperfeiçoamento ≠ autogovernança* e modos **Modo Normal ↔ Modo Fantasia (*Reino da Inteligência*)** apenas na UI. Não constitui autorização automática de implementação de itens experimentais.
 
