@@ -1,6 +1,6 @@
 # ADR-019 — Governed Access Layer e Cockpit Context MCP
 
-- **Status:** Aprovado (Etapa D implementada e verificada; Etapa E implementada e verificada)
+- **Status:** Aprovado (Etapas D, E e F implementadas e verificadas)
 - **Data:** 18 de dezembro de 2026
 - **Branch:** `docs/adr-governed-access-layer-mcp` (a partir de `main` `b1c642e`)
 - **Relacionado a:** `ADR-014` (fronteira read-only), `ADR-016` (revalidação de evidências por trecho), `docs/DOMAIN_MODEL.md`, `docs/architecture/CONTRACTS.md`, `docs/architecture/ARCHITECTURE_OVERVIEW.md`, `pyproject.toml` (dependências atuais), `database/schema.sql` (`user_version = 21` apos migration 021)
@@ -355,7 +355,7 @@ request_received
 | **C** | B aprovada | Prova isolada: SDK `mcp`, `stdio`, autenticação Windows | 5 critérios C1-C5 aprovados |
 | **D** | C aprovada | `Governed Access Layer` + auditoria append-only | IMPLEMENTADO E VERIFICADO (D0-D5). Testes de rejeição fail-closed passam; auditoria não reescreve registros. Commit 56662b7. |
 | **E** | D aprovada | Servidor MCP stdio como adaptador fino da GA (`get_project_brief`, `get_envelope_state`) | IMPLEMENTADO E VERIFICADO nesta sessão. Servidor MCP stdio via SDK `mcp` 2.3.0; credencial via `COCKPIT_MCP_TOKEN` removida do ambiente após leitura (`os.environ.pop`); exatamente duas ferramentas read-only; todas as operações atravessam a GA; anti-oráculo preservado; auditoria de transporte com `AuditPersistenceError` fail-closed; revogação mid-session efetiva na mesma `ClientSession`; encerramento real do subprocesso por EOF; `TRANSPORT_WRITE_COMPLETED` não emitido (limitação observável do SDK 2.3.0 documentada). Resultados desta sessão: suíte focada 150 passed; regressão completa 629 passed, 1 skipped. Consolidado nos commits `222cb33` (implementação) e `6ad48ae` (documentação). Higiene de CI da Etapa D consolidada no commit `6288f5e`. |
-| **F** | E aprovada | `get_governed_knowledge` | Tags epistemológicas contextuais; não promove `hypothesis`→`verified_fact` |
+| **F** | E aprovada | `get_governed_knowledge` | IMPLEMENTADO E VERIFICADO (F1 `5e54e91`, F2 `90b6e22`, F3 C4+C5). Três ferramentas read-only (`get_project_brief`, `get_envelope_state`, `get_governed_knowledge`); contrato V1 (`decisions`, `memories`, `evidence`); `hypothesis` preservado; `Evidence.locator` e `commit_sha` sanitizados; `detect_secrets` fail-closed; Ruff `All checks passed!`; focados `115 passed`; regressão `700 passed, 2 skipped`. |
 | **G** | F aprovada | Avaliação de `get_compiled_context` | Nova decisão de segurança explícita (aprovação humana) |
 
 **Nota (Ressalva 1):** A Etapa A define os requisitos e propriedades de segurança (modelo de ameaça, identidade, autenticação, autorização, revelação e análise de *prompt injection*). A Etapa C valida o mecanismo concreto (SDK, `stdio` e credenciais no Windows).
@@ -436,6 +436,46 @@ request_received
 
 ---
 
+## 9. Consolidação da Etapa F (F1, F2, C4 e C5)
+
+### A. Marcos imutáveis F1 e F2
+- **F1 (`5e54e91cc53518c1d3765d95546d4bff331a1427`):** refatoração do adaptador MCP (`TOOL_PURPOSE_MAP` como fonte única na GA, dispatch explícito via `_build_tool_handlers`, validação estrutural estrita e `ToolAnnotations`).
+- **F2 (`90b6e22800a4373134c1afd79ff365b26dd18770`):** implementação de `get_governed_knowledge` V1 na `GovernedAccessLayer`, consultas SQL read-only parametrizadas em `CockpitRepository`, registro da terceira ferramenta no adaptador MCP e suíte de testes (`tests/test_governed_knowledge.py`, `tests/test_mcp_adapter.py`, `tests/test_mcp_integration.py`).
+
+### B. Contrato V1 de `get_governed_knowledge`
+- **Categorias disponíveis (`kind`):** `decisions`, `memories`, `evidence`. `relations` e `engineering_memory_events` permanecem fora da V1 (sem alterações em `schema.sql`, migrations ou `PRAGMA user_version = 21`).
+- **Limites e paginação:** `limit` opcional inteiro (rejeita `bool`), intervalo `1..100`, padrão `50`; consulta SQL filtrada por `project_id` e elegibilidade antes de `LIMIT (limit + 1)` para calcular `truncated`, com `id ASC` como desempate determinístico.
+- **Proveniência:** representada por `source_method` e `entity_id` (sem campo `line` fixo e sem divulgar `source_root`).
+- **Decisions:** elegibilidade `lifecycle_state = approved`; `epistemic.approval = None` (elegibilidade institucional de compilação não equivale a aprovação humana autenticada).
+- **Memories:** elegibilidade `validity_status = active` e `review_state = approved` no SQL; `verify_integrity()` executado apenas nas `rows[:limit]` divulgadas (falha nega integralmente com `integrity_invalid`; falha somente na sentinela `limit + 1` não nega e retorna `truncated = true`); `memory_type` preservado sem promover `hypothesis` → `verified_fact`.
+- **Evidence:** `epistemic.integrity` = `"not_verified"` quando `content_hash` está presente e `"not_applicable"` quando ausente (sem `verify_integrity()` em tempo de leitura); `epistemic.verification = None`; `locator` sanitizado por política multiplataforma fail-closed; `commit_sha` validado contra `^[0-9a-fA-F]{7,40}$`; `source_root` nunca divulgado; `detect_secrets` fail-closed (`secret_detected`) sobre o payload final.
+
+### C. Evidências C4 (Smoke test real MCP — 21 de dezembro de 2026)
+- **Versões observadas:** `opencode v2.3.0` (`opencode --version`) e SDK Python `mcp==2.3.0`.
+- **Ambiente isolado:** banco SQLite descartável em `%TEMP%`, sem uso de `data/cockpit.db`, com um único token efêmero de escopo mínimo revogado e removido ao término.
+- **Sequência MCP stdio executada (`python -m cockpit.mcp.server` via `stdio_client`/`ClientSession`):**
+  1. `initialize` → `server_name="cockpit-ga"`, `server_version="1.0.0"`, `protocolVersion="2025-11-25"`.
+  2. `tools/list` → exatamente 3 ferramentas (`get_project_brief`, `get_envelope_state`, `get_governed_knowledge`), todas com `ToolAnnotations` (`readOnlyHint=True`, `destructiveHint=False`, `idempotentHint=True`, `openWorldHint=False`).
+  3. `tools/call` permitido (`get_governed_knowledge`, `kind="decisions"`, `limit=10`) → `isError=False`, `allowed=true`, `returned_count=1`, `truncated=false`, `epistemic.approval=null`, `provenance.source_method="list_governed_decisions"`.
+  4. `tools/call` negado (acesso cross-project fora do escopo) → `isError=True`, `allowed=false`, `reason_code="scope_denied"`, `data=null`.
+  5. Encerramento normal por fechamento de sessão/EOF.
+- **Auditoria observada em `mcp_audit_events`:** chamada permitida registrou `request_received`, `identity_authenticated`, `authorization_granted`, `disclosure_authorized` e `delivery_attempted` (`delivery_result="not_attempted"`); chamada negada registrou `request_received`, `identity_authenticated` e `authorization_denied` (`reason_code="scope_denied"`), sem `delivery_attempted`.
+- **Limitação observada:** `opencode mcp list` falhou no ambiente sandboxed ao tentar abrir a porta de serviço gerenciado `127.0.0.1:28894` (`Managed service port 28894 on 127.0.0.1 is already in use by another process`); a negociação MCP stdio real foi comprovada diretamente com o transporte `stdio_client` do SDK `mcp==2.3.0`.
+
+### D. Transporte
+- Confirmado tanto na inspeção do servidor (`src/cockpit/mcp/server.py`) quanto no smoke test C4: o SDK `mcp==2.3.0` não fornece callback de confirmação de escrita no transporte `stdio_server`, portanto `TRANSPORT_WRITE_COMPLETED` **não é emitido**. O Cockpit registra `DISCLOSURE_AUTHORIZED` e `DELIVERY_ATTEMPTED` antes de retornar o resultado ao SDK; não há evidência de conclusão de escrita no transporte via `TRANSPORT_WRITE_COMPLETED` nessa versão do SDK.
+
+### E. Evidências C5 (Auditoria de dependências, licenciamento e hashes — 21 de dezembro de 2026)
+- **Ferramentas e versões:** `pip-audit 2.10.1`, `pip 26.3`, Python `3.14`.
+- **Auditoria de CVEs:** `python -m pip_audit --disable-pip -r cockpit-context\requirements-ci.txt` → `No known vulnerabilities found` (nenhum CVE conhecido encontrado no escopo de `requirements-ci.txt` na data da auditoria).
+- **Licenças observadas localmente (`python -m pip show`):** `mcp` 2.3.0 (`MIT`), `anyio` 4.16.0 (`MIT`), `jsonschema` 4.26.0 (`MIT`), `pydantic` 2.14.4 (`MIT`), `PyJWT` 2.15.1 (`MIT`), `python-multipart` 0.0.37 (`Apache-2.0`), `sse-starlette` 4.0.1 (`BSD-3-Clause`), `starlette` 1.10.0 (`BSD-3-Clause`), `uvicorn` 0.56.0 (`BSD-3-Clause`), `typing_extensions` 4.16.0 (`PSF-2.0`), `typing-inspection` 0.4.5 (`MIT`), `opentelemetry-api` 1.46.1 (`Apache-2.0`), `pywin32` 312 (`PSF`) — todas compatíveis com a licença MIT do projeto. **Limitação:** `httpx` 0.25.2 apresentou campo `License:` vazio na saída resumida do `pip show`.
+- **Hashes SHA-256 calculados:**
+  - `requirements-ci.txt`: `43EA5464BE2DFF90BAFE8AB3156B21B2441F57208CB3FB88BF5B19F5C2A5D33A`
+  - `pyproject.toml`: `21CF0EE111947D301DF009C5EEDECD0C071A921EDCBBF9FFDB4FC1CDDE1AE8EC`
+  - `mcp==2.3.0` (pins em `requirements-ci.txt:451-453`): `sha256:8b147a50441cf059dc88c684e0aeed3687f0aa0f39c6cde7b90330effd2b34d8` e `sha256:dd0c44c089d16453e8ae31a3877a0054d7a2314caaa81f5e0541b9b1734b2377`.
+
+---
+
 ## Confirmação Git Final (marcos históricos da implementação)
 
 | Marco | Commits |
@@ -443,3 +483,4 @@ request_received
 | Etapa D — Governed Access Layer e schema v21 | `56662b7`, `eedec20` |
 | Etapa E — MCP stdio e atualização do ADR-019 | `222cb33`, `6ad48ae` |
 | Higiene de CI da Etapa D | `6288f5e` |
+| Etapa F — F1 (refatoração MCP) e F2 (`get_governed_knowledge` V1) | `5e54e91`, `90b6e22` |

@@ -46,7 +46,12 @@ SRC = ROOT / "src"
 
 MCP_SERVER_CMD = [sys.executable, "-m", "cockpit.mcp.server"]
 
-EXPECTED_TOOLS = {"get_project_brief", "get_envelope_state"}
+EXPECTED_TOOLS = {"get_project_brief", "get_envelope_state", "get_governed_knowledge"}
+EXPECTED_TITLES = {
+    "get_project_brief": "Resumo do projeto",
+    "get_envelope_state": "Estado do envelope de missão",
+    "get_governed_knowledge": "Conhecimento institucional governado",
+}
 
 
 @pytest.fixture
@@ -127,9 +132,14 @@ def _issue(db: Database, raw_token: str, project_id: str) -> Any:
         allowed_purposes=[
             AccessPurpose.PROJECT_BRIEF_READ.value,
             AccessPurpose.ENVELOPE_STATE_READ.value,
+            AccessPurpose.GOVERNED_KNOWLEDGE_READ.value,
         ],
         allowed_projects=[project_id],
-        allowed_tools=["get_project_brief", "get_envelope_state"],
+        allowed_tools=[
+            "get_project_brief",
+            "get_envelope_state",
+            "get_governed_knowledge",
+        ],
     )
     return cred
 
@@ -183,9 +193,16 @@ async def test_protocolo_inicializar_listar_ferramentas_e_schema_sem_credencial(
         listed = await session.list_tools()
 
     assert {t.name for t in listed.tools} == EXPECTED_TOOLS
-    assert len(listed.tools) == 2
+    assert len(listed.tools) == 3
 
     for tool in listed.tools:
+        assert tool.title == EXPECTED_TITLES[tool.name]
+        assert tool.annotations is not None, tool.name
+        assert tool.annotations.title == EXPECTED_TITLES[tool.name]
+        assert tool.annotations.read_only_hint is True
+        assert tool.annotations.destructive_hint is False
+        assert tool.annotations.idempotent_hint is True
+        assert tool.annotations.open_world_hint is False
         schema = tool.input_schema
         nomes = _property_names(schema)
         assert nomes, f"{tool.name}: schema sem propriedades."
@@ -196,7 +213,13 @@ async def test_protocolo_inicializar_listar_ferramentas_e_schema_sem_credencial(
                 )
         # Nenhum campo extra pode ser aceito (impede o cliente de injetar credencial).
         assert schema.get("additionalProperties") is False, tool.name
-        assert set(schema["properties"]) <= {"project_id", "envelope_id", "request_id"}, tool.name
+        assert set(schema["properties"]) <= {
+            "project_id",
+            "envelope_id",
+            "request_id",
+            "kind",
+            "limit",
+        }, tool.name
 
 
 # ---------------------------------------------------------------------------
@@ -538,3 +561,43 @@ def test_encerramento_por_eof_termina_subprocesso(tmp_path: Path) -> None:
                 proc.stdout.close()
 
     assert proc.returncode == 0, stderr_path.read_text(encoding="utf-8", errors="replace")
+
+
+@pytest.mark.anyio
+async def test_get_governed_knowledge_via_stdio_real_e_audita_entrega(
+    tmp_path: Path,
+) -> None:
+    """Chamada MCP real (subprocesso stdio) para get_governed_knowledge."""
+    raw_token = "token-governed-knowledge-stdio-1234567890"
+    db_path = tmp_path / "mcp_gk.db"
+    db = Database(db_path)
+    project, _ = _create_project_with_authorized_envelope(CockpitRepository(db), "GK Stdio")
+    _issue(db, raw_token, project.id)
+
+    params = _start_params({"COCKPIT_DB_PATH": str(db_path), "COCKPIT_MCP_TOKEN": raw_token})
+    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+        await session.initialize()
+        resultado = await session.call_tool(
+            "get_governed_knowledge",
+            {
+                "project_id": project.id,
+                "kind": "decisions",
+                "limit": 10,
+                "request_id": "req_gk_stdio",
+            },
+        )
+
+    assert resultado.is_error is not True, _text(resultado)
+    corpo = _payload(resultado)
+    assert corpo["allowed"] is True
+    assert corpo["data"]["kind"] == "decisions"
+    assert corpo["data"]["returned_count"] == 1
+    assert corpo["data"]["truncated"] is False
+    item = corpo["data"]["items"][0]
+    assert item["epistemic"]["validity"] == "approved"
+    assert item["provenance"]["source_method"] == "list_governed_decisions"
+
+    tipos = [e.event_type for e in AuditStore(Database(db_path)).list_events(request_id="req_gk_stdio")]
+    assert AuditEventType.DISCLOSURE_AUTHORIZED in tipos
+    assert tipos.count(AuditEventType.DELIVERY_ATTEMPTED) == 1
+    assert AuditEventType.TRANSPORT_WRITE_COMPLETED not in tipos

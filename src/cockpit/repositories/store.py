@@ -322,6 +322,22 @@ class CockpitRepository:
             ).fetchall()
         return [self._row_to_decision(r) for r in rows]
 
+    def list_governed_decisions(self, project_id: str, *, limit: int) -> list[Decision]:
+        """Consulta read-only de decisões elegíveis (approved) com sentinela limit + 1."""
+        if limit < 1:
+            raise ValueError("limit deve ser >= 1.")
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM decisions
+                WHERE project_id = ? AND lifecycle_state = ?
+                ORDER BY approved_at ASC, id ASC
+                LIMIT ?
+                """,
+                (project_id, LifecycleState.APPROVED.value, limit + 1),
+            ).fetchall()
+        return [self._row_to_decision(r) for r in rows]
+
     def update_decision_state(self, decision_id: str, lifecycle_state: LifecycleState) -> Decision | None:
         with self.db.transaction() as conn:
             conn.execute(
@@ -381,6 +397,22 @@ class CockpitRepository:
             rows = conn.execute(
                 "SELECT * FROM evidence WHERE project_id = ? ORDER BY observed_at ASC, id ASC",
                 (project_id,),
+            ).fetchall()
+        return [self._row_to_evidence(r) for r in rows]
+
+    def list_governed_evidence(self, project_id: str, *, limit: int) -> list[Evidence]:
+        """Consulta read-only de evidências do projeto com sentinela limit + 1."""
+        if limit < 1:
+            raise ValueError("limit deve ser >= 1.")
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM evidence
+                WHERE project_id = ?
+                ORDER BY observed_at ASC, id ASC
+                LIMIT ?
+                """,
+                (project_id, limit + 1),
             ).fetchall()
         return [self._row_to_evidence(r) for r in rows]
 
@@ -2242,6 +2274,29 @@ class CockpitRepository:
                 ORDER BY created_at ASC, version ASC
                 """,
                 (project_id,),
+            ).fetchall()
+            return [self._row_to_engineering_memory(row) for row in rows]
+
+    def list_governed_memories(
+        self, project_id: str, *, limit: int
+    ) -> list[EngineeringMemoryEntry]:
+        """Consulta read-only de memórias elegíveis (active + approved) com sentinela limit + 1."""
+        if limit < 1:
+            raise ValueError("limit deve ser >= 1.")
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM engineering_memory
+                WHERE project_id = ? AND validity_status = ? AND review_state = ?
+                ORDER BY created_at ASC, version ASC, id ASC
+                LIMIT ?
+                """,
+                (
+                    project_id,
+                    MemoryValidityStatus.ACTIVE.value,
+                    MemoryReviewState.APPROVED.value,
+                    limit + 1,
+                ),
             ).fetchall()
             return [self._row_to_engineering_memory(row) for row in rows]
 

@@ -14,6 +14,8 @@ OpenCode.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from typing import Any
 
 from cockpit.access.audit import AuditStore
@@ -53,8 +55,17 @@ DEFAULT_EGRESS_POLICY = EgressPolicy(mode=EgressMode.LOCAL_ONLY)
 TOOL_PURPOSE_MAP: dict[str, str] = {
     "get_project_brief": AccessPurpose.PROJECT_BRIEF_READ.value,
     "get_envelope_state": AccessPurpose.ENVELOPE_STATE_READ.value,
-    # get_governed_knowledge fica reservado à Etapa F.
+    "get_governed_knowledge": AccessPurpose.GOVERNED_KNOWLEDGE_READ.value,
 }
+
+# Constantes de validação para get_governed_knowledge (V1).
+GOVERNED_KNOWLEDGE_KINDS: frozenset[str] = frozenset({"decisions", "memories", "evidence"})
+GOVERNED_KNOWLEDGE_DEFAULT_LIMIT = 50
+GOVERNED_KNOWLEDGE_MIN_LIMIT = 1
+GOVERNED_KNOWLEDGE_MAX_LIMIT = 100
+
+_GIT_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 # Códigos de motivo públicos uniformes (anti-oráculo).
 PUBLIC_AUTH_FAILED = "authentication_failed"
@@ -68,6 +79,7 @@ INTERNAL_PURPOSE_MISMATCH = "purpose_mismatch"
 INTERNAL_SCOPE_DENIED = "scope_denied"
 INTERNAL_RESOURCE_NOT_FOUND = "resource_not_found"
 INTERNAL_INTEGRITY_INVALID = "integrity_invalid"
+INTERNAL_INVALID_REQUEST = "invalid_request"
 INTERNAL_AMBIGUOUS = "ambiguous_authorization"
 INTERNAL_SECRET_DETECTED = "secret_detected"
 INTERNAL_AUDIT_PERSISTENCE_FAILED = "audit_persistence_failed"
@@ -226,6 +238,61 @@ class GovernedAccessLayer:
                 policy=self.egress_policy.mode.value,
             )
 
+    def get_governed_knowledge(
+        self,
+        *,
+        raw_token: str,
+        project_id: str,
+        kind: str,
+        limit: int | None = None,
+        request_id: str,
+        declared_actor: str | None = None,
+    ) -> DisclosureDecision:
+        """Consulta governada de conhecimento institucional (V1: decisions, memories, evidence).
+
+        Ordem obrigatória:
+        1. Autenticação da credencial
+        2. Autorização de finalidade e escopo de projeto (anti-oráculo)
+        3. Validação semântica de ``kind`` e ``limit``
+        4. Consulta SQL read-only (``limit + 1``), verificação de integridade,
+           proteção de locator, detecção de segredos e auditoria append-only
+        """
+
+        def _validate_params() -> str | None:
+            valid, _ = self._validate_governed_knowledge_params(kind, limit)
+            return None if valid else INTERNAL_INVALID_REQUEST
+
+        def _read(
+            auth_ctx: AuthContext,
+            *,
+            project_id: str,
+            envelope_id: str | None = None,
+        ) -> tuple[Any, dict[str, Any]]:
+            _, effective_limit = self._validate_governed_knowledge_params(kind, limit)
+            return self._read_governed_knowledge(
+                auth_ctx,
+                project_id=project_id,
+                kind=kind,
+                limit=effective_limit,
+            )
+
+        try:
+            return self._execute_protected_operation(
+                raw_token=raw_token,
+                project_id=project_id,
+                tool="get_governed_knowledge",
+                request_id=request_id,
+                declared_actor=declared_actor,
+                pre_read_validator=_validate_params,
+                _read_callable=_read,
+            )
+        except AuditPersistenceError:
+            return DisclosureDecision(
+                allowed=False,
+                reason_code=INTERNAL_AUDIT_PERSISTENCE_FAILED,
+                policy=self.egress_policy.mode.value,
+            )
+
     # ------------------------------------------------------------------
     # Fluxo crítico integralmente dentro da GA
     # ------------------------------------------------------------------
@@ -239,6 +306,7 @@ class GovernedAccessLayer:
         request_id: str,
         declared_actor: str | None = None,
         envelope_id: str | None = None,
+        pre_read_validator: Callable[[], str | None] | None = None,
         _read_callable: Any,
     ) -> DisclosureDecision:
         """Executa o fluxo crítico de autenticação → autorização → revelação
@@ -413,6 +481,26 @@ class GovernedAccessLayer:
             policy=auth_decision.policy,
         )
 
+        if pre_read_validator is not None:
+            validation_error = pre_read_validator()
+            if validation_error is not None:
+                _record_audit_event(
+                    event_type=AuditEventType.DISCLOSURE_DENIED,
+                    decision=AuditDecision.DENIED,
+                    token_id=auth_ctx.token_id,
+                    client_id_institutional=auth_ctx.client_id_institutional,
+                    purpose=purpose,
+                    reason_code=validation_error,
+                    policy=auth_decision.policy,
+                )
+                return DisclosureDecision(
+                    allowed=False,
+                    reason_code=validation_error,
+                    policy=auth_decision.policy,
+                    data=None,
+                    metadata_minimal={"project_id": project_id, "tool": tool},
+                )
+
         # 4. Montagem do payload via serviços institucionais.
         payload, metadata = _read_callable(
             auth_ctx,
@@ -459,6 +547,19 @@ class GovernedAccessLayer:
                     "project_id": project_id,
                     "tool": tool,
                     "resource": "project",
+                },
+            )
+
+        # Falha de integridade em registro elegível à divulgação (fail-closed).
+        if metadata.get("integrity_invalid"):
+            disclosure = DisclosureDecision(
+                allowed=False,
+                reason_code=INTERNAL_INTEGRITY_INVALID,
+                policy=disclosure.policy,
+                data=None,
+                metadata_minimal={
+                    "project_id": project_id,
+                    "tool": tool,
                 },
             )
 
@@ -833,6 +934,229 @@ class GovernedAccessLayer:
         }
         metadata = {"path": None}
         return payload, metadata
+
+    # ------------------------------------------------------------------
+    # Conhecimento governado (Etapa F2)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_governed_knowledge_params(kind: Any, limit: Any) -> tuple[bool, int]:
+        """Valida semanticamente ``kind`` e ``limit`` (rejeitando ``bool``)."""
+        if not isinstance(kind, str) or kind not in GOVERNED_KNOWLEDGE_KINDS:
+            return False, GOVERNED_KNOWLEDGE_DEFAULT_LIMIT
+        if limit is None:
+            return True, GOVERNED_KNOWLEDGE_DEFAULT_LIMIT
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            return False, GOVERNED_KNOWLEDGE_DEFAULT_LIMIT
+        if limit < GOVERNED_KNOWLEDGE_MIN_LIMIT or limit > GOVERNED_KNOWLEDGE_MAX_LIMIT:
+            return False, GOVERNED_KNOWLEDGE_DEFAULT_LIMIT
+        return True, limit
+
+    @staticmethod
+    def _sanitize_evidence_locator(
+        source_type: str,
+        locator: Any,
+        policy: EgressPolicy,
+    ) -> str | None:
+        """Política multiplataforma fail-closed para ``Evidence.locator``."""
+        if not isinstance(locator, str):
+            return None
+        if source_type in ("local_file", "document"):
+            if (
+                not locator
+                or not locator.strip()
+                or "\x00" in locator
+                or "://" in locator
+                or _WINDOWS_DRIVE_PREFIX_RE.match(locator)
+                or locator.startswith("/")
+                or locator.startswith("\\")
+                or "\\" in locator
+                or ".." in locator.split("/")
+            ):
+                return None
+            classification = classify_path(
+                locator,
+                forbidden_paths=policy.forbidden_paths,
+                restricted_paths=policy.restricted_paths,
+            )
+            return locator if classification == PathClassification.ALLOWED else None
+        if source_type == "git_commit":
+            return locator if _GIT_COMMIT_SHA_RE.fullmatch(locator) else None
+        return None
+
+    def _read_governed_knowledge(
+        self,
+        auth_ctx: AuthContext,
+        *,
+        project_id: str,
+        kind: str,
+        limit: int,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Consulta read-only e montagem epistemológica/proveniência para V1."""
+        project = self.repo.get_project(project_id)
+        if project is None:
+            return None, {"path": None, "resource_not_found": True}
+
+        if kind == "decisions":
+            rows = self.repo.list_governed_decisions(project_id, limit=limit)
+            truncated = len(rows) > limit
+            visible = rows[:limit]
+            items = [self._serialize_governed_decision(d) for d in visible]
+        elif kind == "memories":
+            rows = self.repo.list_governed_memories(project_id, limit=limit)
+            truncated = len(rows) > limit
+            visible = rows[:limit]
+            for mem in visible:
+                try:
+                    valid = mem.verify_integrity()
+                except Exception:
+                    valid = False
+                if not valid:
+                    return None, {"path": None, "integrity_invalid": True}
+            items = [self._serialize_governed_memory(m) for m in visible]
+        else:
+            rows = self.repo.list_governed_evidence(project_id, limit=limit)
+            truncated = len(rows) > limit
+            visible = rows[:limit]
+            items = [self._serialize_governed_evidence(e) for e in visible]
+
+        payload = {
+            "project_id": project_id,
+            "kind": kind,
+            "limit": limit,
+            "returned_count": len(items),
+            "truncated": truncated,
+            "items": items,
+        }
+        return payload, {"path": None}
+
+    @staticmethod
+    def _serialize_governed_decision(decision: Any) -> dict[str, Any]:
+        return {
+            "entity_id": decision.id,
+            "data": {
+                "id": decision.id,
+                "project_id": decision.project_id,
+                "stage_id": decision.stage_id,
+                "statement": decision.statement,
+                "rationale": decision.rationale,
+                "scope": list(decision.scope),
+                "author": decision.author,
+                "lifecycle_state": decision.lifecycle_state.value,
+                "verification_state": decision.verification_state.value,
+                "mandatory": decision.mandatory,
+                "approved_at": decision.approved_at,
+                "supersedes_id": decision.supersedes_id,
+                "package_id": decision.package_id,
+            },
+            "epistemic": {
+                "integrity": None,
+                "verification": decision.verification_state.value,
+                "validity": decision.lifecycle_state.value,
+                "approval": None,
+                "confidence": None,
+            },
+            "provenance": {
+                "source_method": "list_governed_decisions",
+                "entity_id": decision.id,
+            },
+        }
+
+    @staticmethod
+    def _serialize_governed_memory(memory: Any) -> dict[str, Any]:
+        return {
+            "entity_id": memory.id,
+            "data": {
+                "id": memory.id,
+                "project_id": memory.project_id,
+                "memory_type": memory.memory_type.value,
+                "title": memory.title,
+                "summary": memory.summary,
+                "origin_kind": memory.origin_kind,
+                "origin_ref": memory.origin_ref,
+                "author": memory.author,
+                "mission_id": memory.mission_id,
+                "envelope_id": memory.envelope_id,
+                "context_text": memory.context_text,
+                "cause_text": memory.cause_text,
+                "fix_text": memory.fix_text,
+                "applicability_scope": list(memory.applicability_scope),
+                "tags": list(memory.tags),
+                "evidence_ids": list(memory.evidence_ids),
+                "validity_status": memory.validity_status.value,
+                "review_state": memory.review_state.value,
+                "reviewed_by": memory.reviewed_by,
+                "reviewed_at": memory.reviewed_at,
+                "review_rationale": memory.review_rationale,
+                "supersedes_memory_id": memory.supersedes_memory_id,
+                "version": memory.version,
+                "content_hash": memory.content_hash,
+                "created_at": memory.created_at,
+                "updated_at": memory.updated_at,
+            },
+            "epistemic": {
+                "integrity": "valid",
+                "verification": None,
+                "validity": memory.validity_status.value,
+                "approval": {
+                    "review_state": memory.review_state.value,
+                    "reviewed_by": memory.reviewed_by,
+                    "reviewed_at": memory.reviewed_at,
+                },
+                "confidence": None,
+            },
+            "provenance": {
+                "source_method": "list_governed_memories",
+                "entity_id": memory.id,
+            },
+        }
+
+    def _serialize_governed_evidence(self, evidence: Any) -> dict[str, Any]:
+        source_type = evidence.source_type.value
+        safe_locator = self._sanitize_evidence_locator(
+            source_type, evidence.locator, self.egress_policy
+        )
+        safe_commit_sha = (
+            evidence.commit_sha
+            if isinstance(evidence.commit_sha, str)
+            and _GIT_COMMIT_SHA_RE.fullmatch(evidence.commit_sha)
+            else None
+        )
+        integrity_status = (
+            "not_verified"
+            if isinstance(evidence.content_hash, str) and evidence.content_hash.strip()
+            else "not_applicable"
+        )
+        return {
+            "entity_id": evidence.id,
+            "data": {
+                "id": evidence.id,
+                "project_id": evidence.project_id,
+                "source_type": source_type,
+                "locator": safe_locator,
+                "commit_sha": safe_commit_sha,
+                "content_hash": evidence.content_hash,
+                "observed_at": evidence.observed_at,
+                "verification_method": evidence.verification_method,
+                "notes": evidence.notes,
+                "selector": evidence.selector,
+                "excerpt_hash": evidence.excerpt_hash,
+                "revalidated_by": evidence.revalidated_by,
+                "revalidated_at": evidence.revalidated_at,
+                "previous_content_hash": evidence.previous_content_hash,
+            },
+            "epistemic": {
+                "integrity": integrity_status,
+                "verification": None,
+                "validity": None,
+                "approval": None,
+                "confidence": None,
+            },
+            "provenance": {
+                "source_method": "list_governed_evidence",
+                "entity_id": evidence.id,
+            },
+        }
 
     # ------------------------------------------------------------------
     # Helpers internos de envelope
