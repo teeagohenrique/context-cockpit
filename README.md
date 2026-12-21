@@ -109,8 +109,8 @@ flowchart TB
 
 | Area | Choice in Context Cockpit | Rationale & Explicit Trade-off |
 |---|---|---|
-| **Persistence** | Local SQLite (`PRAGMA user_version = 20`) + `BEGIN IMMEDIATE` | Core continuity, memory, auditability, and governance infrastructure at zero operational cost (`LOCAL_ONLY`); enforces atomic transitions (`409 Conflict` on race/hash mismatch) without holding DB transactions open during slow external agent calls. |
-| **Local Auth** | In-memory single-use `bootstrap_code` → `HttpOnly; SameSite=Strict` cookie | Blocks unauthenticated local processes on `127.0.0.1` without persisting secrets to disk; records `human_confirmation_evidence = None` until an independent confirmation channel exists. |
+| **Persistence** | Local SQLite (`PRAGMA user_version = 21`) + `BEGIN IMMEDIATE` | Core continuity, memory, auditability, and governance infrastructure at zero operational cost (`LOCAL_ONLY`); enforces atomic transitions (`409 Conflict` on race/hash mismatch) without holding DB transactions open during slow external agent calls. |
+| **Local Auth** | In-memory single-use `bootstrap_code` → `HttpOnly; SameSite=Strict` cookie | Blocks unauthenticated local processes on `127.0.0.1` for 38/38 mutable/executable HTTP routes (`require_session`) without persisting secrets to disk; local `GET` routes remain unauthenticated at this stage, and `human_confirmation_evidence = None` is recorded until an independent confirmation channel exists. |
 | **Agent Integration** | Neutral `ExternalAgentAdapter` in `proposal_only` + typed `resolution_kind` | Decouples proposal verification from execution authority and replaces repetitive human click-approvals with exception-based escalation (`CONTINUE_AUTONOMOUSLY`, `RETRY_AUTONOMOUSLY`, `BLOCK_EFFECT`, `REQUEST_HUMAN_DECISION`, `STOP_MISSION`). |
 | **Filesystem & Process Containment** | Canonical `repo_root_guard` (`FILE_ATTRIBUTE_REPARSE_POINT` / `is_junction` on Windows) + POSIX `dir_fd` / `O_NOFOLLOW` + Win32 Job Objects | Defends against NTFS directory junctions, symlinks, path traversal, and orphaned child processes at the OS layer rather than trusting prompt instructions. |
 | **Context Retrieval** | Deterministic compilation (ADRs, approved memory, hashes) instead of mandatory RAG | Semantic similarity is not validity or authorization; avoids vector-DB complexity until empirical gaps justify hybrid/semantic retrieval. |
@@ -130,6 +130,27 @@ flowchart TB
 
 ---
 
+## Governed Access Layer & Cockpit Context MCP (ADR-019)
+
+The **Governed Access Layer (GA)** and the thin **MCP stdio** adapter ([ADR-019](docs/ADR/ADR-019-governed-access-layer-mcp.md), Stages D–G) expose read-only institutional context over SQLite without granting write or execution authority:
+
+- **`get_project_brief`** — project summary, active stages, and governance state.
+- **`get_envelope_state`** — current state and integrity metadata of `MissionEnvelope` records.
+- **`get_governed_knowledge`** — V1 read access for `decisions`, `memories`, and `evidence` with explicit epistemic metadata (`integrity`, `verification`, `validity`, `approval`, `confidence`).
+- **`get_compiled_context`** — serves exclusively approved and frozen `Package` snapshots from SQLite (never live compilation), verifying snapshot/package integrity, re-rendering Markdown from the validated snapshot, and attaching `premise_manifest` and indicative `drift`.
+
+All four tools are **read-only over domain data** (`readOnlyHint=True`; `readOnlyHint` is descriptive metadata, not an authorization boundary). Accesses are recorded in the append-only `mcp_audit_events` table, and `get_compiled_context` responses are bounded by `EgressPolicy.max_egress_bytes` (default `524,288` bytes, configured floor `2,048` bytes) applied to the serialized `TextContent.text` payload. Neither `premise_manifest`, `drift`, `EgressPolicy`, nor audit logging grants operational authority.
+
+### Five Explicit Security Boundaries
+
+1. **MCP reading is not authorization:** Delivering governed context never authorizes an agent to modify files, run commands, or perform project operations.
+2. **CI is not real runtime:** Contracts D–G and session hardening are validated by automated suites and CI, and the Stage F C4 smoke test validated MCP stdio protocol calls via the Python SDK; end-to-end validation with a real external client/agent (such as OpenCode) is **still pending**.
+3. **Local threat model:** `38/38` mutable/executable HTTP routes enforce `require_session`, whereas local `GET` routes remain unauthenticated at this stage. Local session auth does not protect against direct access to the SQLite file by processes under the same OS user account, and authentication does not equal mandate-based authorization.
+4. **Path and command enforcement:** `allowed_write_paths` and `forbidden_paths` have identified enforcement in proposal and workspace-isolation flows; `allowed_read_paths` and `allowed_commands` do not yet have runtime enforcement.
+5. **Local harness:** `POST /api/harness/execute-python` (1) requires a valid local session (`require_session`), (2) remains disabled by default via `COCKPIT_HARNESS_ENABLED`, (3) uses AppContainer on Windows (not an absolute isolation guarantee on its own), and (4) does not yet have mandate-based autonomy governance.
+
+---
+
 ## Current Maturity & Roadmap
 
 > Milestones are not declared complete solely because code exists — completion requires automated tests, verified security boundaries, and documented evidence. UI screenshots are intentionally omitted until the Stage 7.0 layout stabilizes.
@@ -141,18 +162,20 @@ flowchart TB
 | **5C — Local Comparative Validation** | Blind A/B experimental protocol v1.0 and baselines (`init-t1`–`init-t4`) | **Paused / Inconclusive** (local execution environment limits) |
 | **6.2 — Gateway, HTTP Boundary & Guard Hardening** | Neutral `agent_gateway.py`, single-use bootstrap `HttpOnly` session, CSRF, atomic SQLite authorization, `AgentProposalService`, canonical `repo_root_guard` (PR #20) | **Implemented on `main`** |
 | **6.3 — Cloud Egress Governance** | Fail-closed `LOCAL_ONLY` / `CLOUD_ALLOWLISTED` policy, data classification, physical exclusion of `forbidden_paths`, single-use seal, append-only egress audit (`user_version = 19`) | **Implemented on `main`** (with documented `OpenCodeAdapter` residual risks) |
-| **6.4 (6.4A–D) — Observability, Correlation & Analytics** | `proposal_attempts`, `run_skill_usages`, `/propose` ↔ `/execute` correlation, fail-closed NDJSON metrics parser, pure `ObservabilitySummary`, `/observability`, signals & anti-false-delta snapshots (`user_version = 20`) | **Implemented on `main`** (`2cdd5ff`; full suite `485 passed, 2 skipped, 0 failed` verified on `8c902bd` / PR #33 CI; `487` collected items and `14` targeted tests confirmed post-merge on `2cdd5ff`; `67` frontend tests) |
+| **6.4 (6.4A–D) — Observability, Correlation & Analytics** | `proposal_attempts`, `run_skill_usages`, `/propose` ↔ `/execute` correlation, fail-closed NDJSON metrics parser, pure `ObservabilitySummary`, `/observability`, signals & anti-false-delta snapshots (`user_version = 20`) | **Implemented on `main`** (PR #33) |
+| **D–G — Governed Access Layer & Context MCP (`ADR-019`)** | Read-only GA + MCP stdio server (`get_project_brief`, `get_envelope_state`, `get_governed_knowledge`, `get_compiled_context`), `mcp_audit_events`, `premise_manifest`, indicative `drift`, `EgressPolicy.max_egress_bytes` (floor `2048`), `user_version = 21`, plus N3/evidence integrity hardening (PR #38) | **Implemented on `main`** (PRs #36–#39; C4 protocol smoke test via Python SDK/stdio; real agent runtime validation pending) |
+| **Control Plane Session Hardening** | `38/38` mutable/executable HTTP routes protected by `require_session`, mandatory `LocalSessionManager` in routers, `fetchWithSession` + `401` UI feedback, introspective route guard | **Implemented on `main`** (PR #40; introspective guard executed on `fastapi==0.168.0`; `>=0.115.12,<1.0` minimum `0.115.12` not executed) |
 | **6.5–6.6 — Experimentation & Deterministic Distillation** | Evidence-gated experimentation, governed evolution, efficiency and deterministic distillation | **Planned** |
 | **7.0 — Real Observatory & Dual UI Modes** | Unified **Normal Mode** ↔ **Fantasy Mode (*Reino da Inteligência*)** UI over the same neutral backend | **Planned** |
-| **Conditional / Experimental Horizon** | Minimal SQLite knowledge/impact graph (read-only, never grants authority), progressive Swarm specialization, second external harness, RAG, additional cloud providers behind 6.3 | **Experimental / Conditional** (evidence-gated) |
+| **Upcoming Horizon (Runtime & Mandate)** | Controlled validation in real MCP stdio runtime, end-to-end integration with a real client/agent, and future `ADR-020` for mandate, contextual authorization, and governed autonomy | **Planned / Next Work** |
 
 ---
 
 ## Tech Stack
 
-- **Backend:** Python 3.11+ (CI validated on 3.12), FastAPI, Pydantic, SQLite (`PRAGMA user_version = 20` migrations)
+- **Backend:** Python 3.11+ (CI validated on 3.12), FastAPI (`>=0.115.12,<1.0`; CI and introspective route guard validated on `fastapi==0.168.0`, minimum `0.115.12` not executed), Pydantic, SQLite (`PRAGMA user_version = 21` migrations)
 - **Frontend:** React, TypeScript, Vite, Vitest
-- **Quality & Security:** Pytest (`487` collected items on `2cdd5ff`; full suite `485 passed, 2 skipped, 0 failed` verified on `8c902bd` / PR #33 CI, `>= 80%` coverage gate in CI), Ruff, Vitest (`17` suites / `67` tests), GitHub Actions CI, CodeQL (Python + JS/TS), OpenSSF Scorecard (`7.1/10`)
+- **Quality & Security:** Continuous verification via `pytest` (`>= 80%` backend coverage gate in CI), `Vitest`, `Ruff`, TypeScript (`tsc`), Vite production build, GitHub Actions CI, CodeQL (Python + JS/TS), and OpenSSF Scorecard
 - **Windows Runtime Isolation:** AppContainer, Win32 ACLs (`win_acl`), Job Objects, `FILE_ATTRIBUTE_REPARSE_POINT`
 
 ---
@@ -221,5 +244,6 @@ Supporting specifications and architectural records live in `docs/` (some intern
 - [Domain Model](docs/DOMAIN_MODEL.md)
 - [Architecture Contracts](docs/architecture/CONTRACTS.md)
 - [Architecture Decision Records (ADRs)](docs/ADR/)
+- [ADR-019: Governed Access Layer & Cockpit Context MCP](docs/ADR/ADR-019-governed-access-layer-mcp.md)
 - [Security Policy](SECURITY.md)
 - [Contributing Guide](CONTRIBUTING.md)
