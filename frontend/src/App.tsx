@@ -15,11 +15,12 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Search,
+  LogOut,
 } from "lucide-react";
 import { BrandLogo } from "./components/BrandLogo";
 import { useTheme } from "./contexts/ThemeContext";
 import { useI18n } from "./contexts/I18nContext";
-import { api } from "./api";
+import { api, SESSION_EXPIRED_MESSAGE, SessionAuthError } from "./api";
 import type {
   CompiledRouteResult,
   OutcomeRecord,
@@ -292,6 +293,27 @@ export default function App() {
     },
   ];
 
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.logout();
+      setProjects([]);
+      setStages([]);
+      setProject(null);
+      setStage(null);
+      setGraph(null);
+      setCompiled(null);
+      setPackages([]);
+      setActivePackage(null);
+      setError(SESSION_EXPIRED_MESSAGE);
+    } catch (err) {
+      if (err instanceof SessionAuthError) {
+        setError(SESSION_EXPIRED_MESSAGE);
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Erro ao encerrar sessão.");
+    }
+  }, []);
+
   const commandItems: CommandPaletteItem[] = useMemo(
     () => [
       {
@@ -352,8 +374,17 @@ export default function App() {
         group: t.common.guide,
         onSelect: () => setGuideOpen(true),
       },
+      {
+        id: "act-logout",
+        label: t.nav.logoutBtn,
+        group: t.nav.groupOperation,
+        keywords: "logout sair sessao",
+        onSelect: () => {
+          void handleLogout();
+        },
+      },
     ],
-    [t, theme, toggleTheme]
+    [t, theme, toggleTheme, handleLogout]
   );
 
   return (
@@ -578,6 +609,17 @@ export default function App() {
                 Ctrl+K
               </kbd>
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                void handleLogout();
+              }}
+              aria-label={t.nav.logoutBtn}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-borderSubtle bg-canvas px-2.5 py-1 text-xs font-sans font-medium text-ink-secondary transition hover:border-rose-500/60 hover:text-rose-600 dark:hover:text-rose-400"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{t.nav.logoutBtn}</span>
+            </button>
             {graph && (
               <>
                 <span className="rounded-md border border-borderSubtle bg-canvas px-2 py-1 text-brand-600 dark:text-accent-cyan">
@@ -623,23 +665,69 @@ export default function App() {
           onNavigate={navigateLegacyTab}
           verifyMessage={verifyMessage}
           onCreateProject={async (name, northStar) => {
-            const created = await api.createProject({ name, north_star: northStar });
+            let created: Project;
+            try {
+              created = await api.createProject({ name, north_star: northStar });
+            } catch (err) {
+              setError(
+                err instanceof SessionAuthError
+                  ? SESSION_EXPIRED_MESSAGE
+                  : err instanceof Error
+                    ? err.message
+                    : "Erro ao criar projeto."
+              );
+              return false;
+            }
             const list = [...projects, created];
             setProjects(list);
-            await selectProjectById(created.id, list);
+            try {
+              await selectProjectById(created.id, list);
+            } catch (err) {
+              setError(
+                err instanceof SessionAuthError
+                  ? SESSION_EXPIRED_MESSAGE
+                  : `Projeto "${created.name}" criado, mas falhou ao carregar dados: ${
+                      err instanceof Error ? err.message : "erro desconhecido"
+                    }`
+              );
+            }
+            return true;
           }}
           onCreateStage={async (title, objective, scope, doneCriteria) => {
-            if (!project) return;
-            const created = await api.createStage(project.id, {
-              title,
-              objective,
-              scope,
-              done_criteria: doneCriteria,
-            });
+            if (!project) return false;
+            let created: Stage;
+            try {
+              created = await api.createStage(project.id, {
+                title,
+                objective,
+                scope,
+                done_criteria: doneCriteria,
+              });
+            } catch (err) {
+              setError(
+                err instanceof SessionAuthError
+                  ? SESSION_EXPIRED_MESSAGE
+                  : err instanceof Error
+                    ? err.message
+                    : "Erro ao criar etapa."
+              );
+              return false;
+            }
             const list = [...stages, created];
             setStages(list);
             setStage(created);
-            await loadStageData(project, created, budgetLimit, route, {});
+            try {
+              await loadStageData(project, created, budgetLimit, route, {});
+            } catch (err) {
+              setError(
+                err instanceof SessionAuthError
+                  ? SESSION_EXPIRED_MESSAGE
+                  : `Etapa "${created.title}" criada, mas falhou ao carregar dados: ${
+                      err instanceof Error ? err.message : "erro desconhecido"
+                    }`
+              );
+            }
+            return true;
           }}
           onCreateItem={async (body) => {
             if (!project || !stage) return { error: "Selecione um projeto e uma etapa." };

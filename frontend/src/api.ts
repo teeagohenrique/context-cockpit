@@ -80,6 +80,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  logout: () => request<{ status: string }>("/session/logout", { method: "POST" }),
   listProjects: () => request<Project[]>("/projects"),
   createProject: (body: { name: string; north_star: string; description?: string }) =>
     request<Project>("/projects", { method: "POST", body: JSON.stringify(body) }),

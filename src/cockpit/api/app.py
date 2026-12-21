@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -301,6 +301,23 @@ class HarnessExecutePythonRequest(BaseModel):
         if "\x00" in value:
             raise ValueError("code must not contain NUL bytes")
         return value
+
+
+_BOOTSTRAP_EXPIRED_HTML = """<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <title>Sessão expirada — Context Cockpit</title>
+</head>
+<body>
+  <main>
+    <h1>Link de acesso expirado ou já utilizado</h1>
+    <p>O código de bootstrap é válido por 300 segundos e pode ser utilizado apenas uma vez.</p>
+    <p>Para acessar novamente o Control Plane, abra a nova URL de bootstrap exibida no terminal do Cockpit.</p>
+  </main>
+</body>
+</html>
+"""
 
 
 def create_app(
@@ -1426,6 +1443,16 @@ def create_app(
                 )
             cookie_val = session_manager.consume_bootstrap(bootstrap)
             if cookie_val is None:
+                accept_header = request.headers.get("accept", "").lower()
+                if "text/html" in accept_header:
+                    return HTMLResponse(
+                        content=_BOOTSTRAP_EXPIRED_HTML,
+                        status_code=401,
+                        headers={
+                            "Cache-Control": "no-store",
+                            "Referrer-Policy": "no-referrer",
+                        },
+                    )
                 raise HTTPException(
                     status_code=401,
                     detail="Código de bootstrap inválido, expirado ou já utilizado.",

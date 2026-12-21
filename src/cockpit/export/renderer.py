@@ -5,7 +5,6 @@ from __future__ import annotations
 import html
 import json
 import math
-import re
 from typing import Any, Protocol
 
 from cockpit import COMPILER_VERSION, SCHEMA_VERSION
@@ -26,6 +25,8 @@ from cockpit.domain.models import (
     Stage,
 )
 from cockpit.domain.security import compute_content_hash
+from cockpit.domain.text_guards import _compile_closing_tag_pattern as _compile_closing_tag_pattern
+from cockpit.domain.text_guards import neutralize_untrusted_tag
 
 
 class TokenEstimator(Protocol):
@@ -45,26 +46,6 @@ class CharDiv4Estimator:
         if not text:
             return 0
         return max(1, math.ceil(len(text) / 4))
-
-
-def _compile_closing_tag_pattern(tag_name: str) -> re.Pattern[str]:
-    """Compila regex para fechamentos de ``tag_name`` sem colisão de prefixo."""
-    return re.compile(rf"</\s*{re.escape(tag_name)}(?:[\s/][^>]*)?>", re.IGNORECASE)
-
-
-_UNTRUSTED_SKILL_CLOSE_RE = _compile_closing_tag_pattern("untrusted_skill")
-_UNTRUSTED_RESOURCE_CLOSE_RE = _compile_closing_tag_pattern("untrusted_skill_resource")
-
-
-def neutralize_untrusted_tag(text: str, tag_name: str) -> str:
-    """Neutraliza fechamentos da tag delimitadora de forma idempotente e case-insensitive."""
-    if tag_name == "untrusted_skill":
-        pattern = _UNTRUSTED_SKILL_CLOSE_RE
-    elif tag_name == "untrusted_skill_resource":
-        pattern = _UNTRUSTED_RESOURCE_CLOSE_RE
-    else:
-        pattern = _compile_closing_tag_pattern(tag_name)
-    return pattern.sub(f"&lt;/{tag_name}&gt;", text)
 
 
 def format_skill_resource_block(skill_name: str, resource: dict[str, Any]) -> str:

@@ -49,6 +49,7 @@ export const en = {
     collapseSidebar: "Collapse sidebar",
     expandSidebar: "Expand sidebar",
     commandPaletteBtn: "Command",
+    logoutBtn: "Log out",
     appearance: "Appearance",
     mainAria: "Main navigation",
     activeProjectAria: "Projeto Ativo",

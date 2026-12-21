@@ -36,6 +36,7 @@ from cockpit.access.models import (
 )
 from cockpit.domain.models import LifecycleState, PackageStatus
 from cockpit.domain.security import detect_secrets, redact_secrets
+from cockpit.domain.text_guards import neutralize_reserved_untrusted_tags
 from cockpit.export.renderer import (
     SnapshotHashStatus,
     render_package_markdown,
@@ -96,6 +97,14 @@ INTERNAL_ENVELOPE_MISSING_PACKAGE = "envelope_missing_package"
 INTERNAL_PACKAGE_NOT_APPROVED = "package_not_approved"
 INTERNAL_PAYLOAD_TOO_LARGE = "payload_too_large"
 
+# Códigos de negação que representam falha operacional/interna do servidor
+# (distintos de negações determinísticas de política, escopo, auth ou validação).
+OPERATIONAL_ERROR_REASON_CODES: frozenset[str] = frozenset({
+    INTERNAL_AUDIT_PERSISTENCE_FAILED,
+    "serialization_failed",
+    "internal_error",
+})
+
 
 class GovernedAccessError(Exception):
     """Erro base da Governed Access Layer."""
@@ -106,9 +115,20 @@ class DisclosureBlockedError(GovernedAccessError):
 
 
 def serialize_disclosure_decision(
-    decision: Any, *, is_error: bool = False
+    decision: Any, *, is_error: bool | None = None
 ) -> dict[str, Any]:
-    """Serializa uma ``DisclosureDecision`` no formato exato do envelope MCP."""
+    """Serializa uma ``DisclosureDecision`` no formato exato do envelope MCP.
+
+    Quando ``is_error`` é omitido (``None``), reflete exclusivamente falhas
+    operacionais (``OPERATIONAL_ERROR_REASON_CODES``), distinguindo-as de
+    negações determinísticas de política/autorização.
+    """
+    if is_error is None:
+        effective_is_error = (not bool(decision.allowed)) and (
+            getattr(decision, "reason_code", None) in OPERATIONAL_ERROR_REASON_CODES
+        )
+    else:
+        effective_is_error = bool(is_error)
     return {
         "allowed": decision.allowed,
         "reason_code": decision.reason_code,
@@ -118,7 +138,7 @@ def serialize_disclosure_decision(
         "project_id": getattr(decision, "project_id", None),
         "tool": getattr(decision, "tool", None),
         "purpose": getattr(decision, "purpose", None),
-        "is_error": is_error,
+        "is_error": effective_is_error,
     }
 
 
@@ -664,7 +684,11 @@ class GovernedAccessLayer:
                     "project_id": project_id,
                     "tool": tool,
                     "resource": "envelope",
-                    "envelope_id": envelope_id,
+                    **(
+                        {"envelope_id": envelope_id}
+                        if tool != "get_envelope_state"
+                        else {}
+                    ),
                 },
             )
 
@@ -1154,7 +1178,6 @@ class GovernedAccessLayer:
                 "line": 1786,
             },
         }
-        metadata = {"path": None}
         return payload, metadata
 
     # ------------------------------------------------------------------
@@ -1248,6 +1271,7 @@ class GovernedAccessLayer:
             "limit": limit,
             "returned_count": len(items),
             "truncated": truncated,
+            "untrusted_content_not_authority": True,
             "items": items,
         }
         return payload, {"path": None}
@@ -1256,14 +1280,15 @@ class GovernedAccessLayer:
     def _serialize_governed_decision(decision: Any) -> dict[str, Any]:
         return {
             "entity_id": decision.id,
+            "untrusted_content_not_authority": True,
             "data": {
                 "id": decision.id,
                 "project_id": decision.project_id,
                 "stage_id": decision.stage_id,
-                "statement": decision.statement,
-                "rationale": decision.rationale,
-                "scope": list(decision.scope),
-                "author": decision.author,
+                "statement": neutralize_reserved_untrusted_tags(decision.statement),
+                "rationale": neutralize_reserved_untrusted_tags(decision.rationale),
+                "scope": [neutralize_reserved_untrusted_tags(s) for s in decision.scope],
+                "author": neutralize_reserved_untrusted_tags(decision.author),
                 "lifecycle_state": decision.lifecycle_state.value,
                 "verification_state": decision.verification_state.value,
                 "mandatory": decision.mandatory,
@@ -1288,28 +1313,31 @@ class GovernedAccessLayer:
     def _serialize_governed_memory(memory: Any) -> dict[str, Any]:
         return {
             "entity_id": memory.id,
+            "untrusted_content_not_authority": True,
             "data": {
                 "id": memory.id,
                 "project_id": memory.project_id,
                 "memory_type": memory.memory_type.value,
-                "title": memory.title,
-                "summary": memory.summary,
-                "origin_kind": memory.origin_kind,
-                "origin_ref": memory.origin_ref,
-                "author": memory.author,
+                "title": neutralize_reserved_untrusted_tags(memory.title),
+                "summary": neutralize_reserved_untrusted_tags(memory.summary),
+                "origin_kind": neutralize_reserved_untrusted_tags(memory.origin_kind),
+                "origin_ref": neutralize_reserved_untrusted_tags(memory.origin_ref),
+                "author": neutralize_reserved_untrusted_tags(memory.author),
                 "mission_id": memory.mission_id,
                 "envelope_id": memory.envelope_id,
-                "context_text": memory.context_text,
-                "cause_text": memory.cause_text,
-                "fix_text": memory.fix_text,
-                "applicability_scope": list(memory.applicability_scope),
-                "tags": list(memory.tags),
+                "context_text": neutralize_reserved_untrusted_tags(memory.context_text),
+                "cause_text": neutralize_reserved_untrusted_tags(memory.cause_text),
+                "fix_text": neutralize_reserved_untrusted_tags(memory.fix_text),
+                "applicability_scope": [
+                    neutralize_reserved_untrusted_tags(s) for s in memory.applicability_scope
+                ],
+                "tags": [neutralize_reserved_untrusted_tags(t) for t in memory.tags],
                 "evidence_ids": list(memory.evidence_ids),
                 "validity_status": memory.validity_status.value,
                 "review_state": memory.review_state.value,
-                "reviewed_by": memory.reviewed_by,
+                "reviewed_by": neutralize_reserved_untrusted_tags(memory.reviewed_by),
                 "reviewed_at": memory.reviewed_at,
-                "review_rationale": memory.review_rationale,
+                "review_rationale": neutralize_reserved_untrusted_tags(memory.review_rationale),
                 "supersedes_memory_id": memory.supersedes_memory_id,
                 "version": memory.version,
                 "content_hash": memory.content_hash,
@@ -1322,7 +1350,7 @@ class GovernedAccessLayer:
                 "validity": memory.validity_status.value,
                 "approval": {
                     "review_state": memory.review_state.value,
-                    "reviewed_by": memory.reviewed_by,
+                    "reviewed_by": neutralize_reserved_untrusted_tags(memory.reviewed_by),
                     "reviewed_at": memory.reviewed_at,
                 },
                 "confidence": None,
@@ -1351,19 +1379,22 @@ class GovernedAccessLayer:
         )
         return {
             "entity_id": evidence.id,
+            "untrusted_content_not_authority": True,
             "data": {
                 "id": evidence.id,
                 "project_id": evidence.project_id,
                 "source_type": source_type,
-                "locator": safe_locator,
+                "locator": neutralize_reserved_untrusted_tags(safe_locator),
                 "commit_sha": safe_commit_sha,
                 "content_hash": evidence.content_hash,
                 "observed_at": evidence.observed_at,
-                "verification_method": evidence.verification_method,
-                "notes": evidence.notes,
-                "selector": evidence.selector,
+                "verification_method": neutralize_reserved_untrusted_tags(
+                    evidence.verification_method
+                ),
+                "notes": neutralize_reserved_untrusted_tags(evidence.notes),
+                "selector": neutralize_reserved_untrusted_tags(evidence.selector),
                 "excerpt_hash": evidence.excerpt_hash,
-                "revalidated_by": evidence.revalidated_by,
+                "revalidated_by": neutralize_reserved_untrusted_tags(evidence.revalidated_by),
                 "revalidated_at": evidence.revalidated_at,
                 "previous_content_hash": evidence.previous_content_hash,
             },
