@@ -23,7 +23,7 @@ def test_fresh_database_initializes_at_v7_and_is_idempotent(tmp_path: Path) -> N
             ).fetchall()
         }
 
-    assert version == 20
+    assert version == 21
     assert {
         "projects",
         "stages",
@@ -46,7 +46,7 @@ def test_fresh_database_initializes_at_v7_and_is_idempotent(tmp_path: Path) -> N
     # Reabrir o banco já em v9 deve ser idempotente
     db_reopened = Database(db_file)
     with db_reopened.transaction() as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 20
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 21
 
 
 def test_migration_v3_to_v4_preserves_historical_outcomes_as_not_assessed(
@@ -95,7 +95,7 @@ def test_migration_v3_to_v4_preserves_historical_outcomes_as_not_assessed(
     # Abrir via Database deve rodar 004, 005, 006, 007, 008 e 009 até user_version = 9
     db = Database(db_file)
     with db.transaction() as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 20
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 21
         row = conn.execute(
             "SELECT context_sufficiency, missing_context_categories FROM outcomes WHERE id = 'out_legacy_1';"
         ).fetchone()

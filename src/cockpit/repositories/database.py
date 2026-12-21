@@ -10,7 +10,7 @@ from pathlib import Path
 
 DEFAULT_SCHEMA_PATH = Path(__file__).resolve().parents[3] / "database" / "schema.sql"
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "database" / "migrations"
-EXPECTED_USER_VERSION = 20
+EXPECTED_USER_VERSION = 21
 _MIGRATION_FILE_RE = re.compile(r"^(\d+)_.*\.sql$")
 
 
