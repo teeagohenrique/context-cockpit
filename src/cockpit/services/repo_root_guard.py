@@ -12,7 +12,7 @@ class RepoRootValidationError(ValueError):
     """Erro determinístico quando ``repo_root`` viola contenção ou usa symlinks."""
 
 
-def _is_symlink_or_reparse_point(path: Path) -> bool:
+def is_symlink_or_reparse_point(path: Path) -> bool:
     """Detecta symlinks (POSIX/Windows) e junctions/reparse points no Windows."""
     if path.is_symlink():
         return True
@@ -28,6 +28,9 @@ def _is_symlink_or_reparse_point(path: Path) -> bool:
         if getattr(st, "st_file_attributes", 0) & reparse_flag:
             return True
     return False
+
+
+_is_symlink_or_reparse_point = is_symlink_or_reparse_point
 
 
 def resolve_trusted_repo_root(

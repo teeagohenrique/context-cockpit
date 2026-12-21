@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ from cockpit.ingestion.manifest_scanner import (
 from cockpit.ingestion.manifest_scanner import scan_project_manifests as _scan_manifests
 from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
 from cockpit.services.compiler import ContextCompiler
+from cockpit.services.repo_root_guard import is_symlink_or_reparse_point
 
 
 class GovernanceService:
@@ -1088,6 +1090,11 @@ class GovernanceService:
                 status=ServiceStatus.INVALID_INPUT,
                 message="Informe um diretório raiz válido.",
             )
+        if "\x00" in raw_str:
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message="Caminho inválido: contém caractere NUL.",
+            )
         findings = detect_secrets(raw_str, "project.source_root")
         if findings:
             rules = [f"{f.rule_name} ({f.field_path})" for f in findings]
@@ -1097,11 +1104,27 @@ class GovernanceService:
                 details={"findings": rules},
             )
         try:
-            resolved = Path(raw_str).resolve(strict=True)
-        except OSError:
+            candidate = Path(os.path.normpath(raw_str))
+            if is_symlink_or_reparse_point(candidate):
+                return ServiceResult(
+                    status=ServiceStatus.INVALID_INPUT,
+                    message="A pasta raiz autorizada não pode ser um symlink ou reparse point.",
+                )
+            resolved = candidate.resolve(strict=True)
+        except FileNotFoundError:
             return ServiceResult(
                 status=ServiceStatus.INVALID_INPUT,
                 message=f"Diretório não encontrado: {raw_str}",
+            )
+        except PermissionError:
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message=f"Sem permissão de acesso ao diretório: {raw_str}",
+            )
+        except (OSError, ValueError):
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message=f"Caminho inválido ou inacessível: {raw_str}",
             )
         if not resolved.is_dir():
             return ServiceResult(
