@@ -3,7 +3,7 @@
 ## Direcionamento Estratégico e Evolução do Produto
 
 **Versão:** 2.0  
-**Data:** 16 de dezembro de 2026  
+**Data:** 21 de dezembro de 2026  
 **Status:** Nova versão de referência — substitui a versão 1.0
 
 ---
