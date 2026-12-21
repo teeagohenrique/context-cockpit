@@ -939,6 +939,14 @@ export function ContextGraphView({
                               before: res.details?.before,
                               after: res.details?.after,
                             });
+                          } catch (err) {
+                            setRevalFeedback({
+                              status: "error",
+                              message:
+                                err instanceof Error
+                                  ? err.message
+                                  : "Erro inesperado ao confirmar evidência.",
+                            });
                           } finally {
                             setConfirmBusy(false);
                           }

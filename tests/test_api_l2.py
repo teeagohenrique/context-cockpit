@@ -22,6 +22,7 @@ from cockpit.repositories.store import CockpitRepository
 from cockpit.services.engineering_memory import EngineeringMemoryService
 from cockpit.services.mission_envelope import MissionEnvelopeService
 from cockpit.services.planner import ControlledPlannerService
+from session_test_helpers import authenticate_client_via_bootstrap
 
 
 def _seed_l2_fixture(db_path: Path) -> dict[str, str]:
@@ -139,7 +140,7 @@ def test_l2_get_routes_fail_closed_404_for_missing_ids(tmp_path: Path) -> None:
     _seed_l2_fixture(db_path)
 
     app = create_app(db_path)
-    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path))).routes}
+    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path)), session_manager=app.state.session_manager).routes}
     assert "/api/envelopes/{envelope_id}/authorize" not in l2_paths
     assert "/api/envelopes/{envelope_id}/dispatch" not in l2_paths
 
@@ -160,7 +161,7 @@ def test_l2_get_memories_filters_and_historical_toggle(tmp_path: Path) -> None:
     ids = _seed_l2_fixture(db_path)
 
     app = create_app(db_path)
-    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path))).routes}
+    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path)), session_manager=app.state.session_manager).routes}
     assert "/api/envelopes/{envelope_id}/authorize" not in l2_paths
     assert "/api/envelopes/{envelope_id}/dispatch" not in l2_paths
 
@@ -205,7 +206,7 @@ def test_l2_get_memory_events_plans_envelopes_and_transitions(tmp_path: Path) ->
     ids = _seed_l2_fixture(db_path)
 
     app = create_app(db_path)
-    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path))).routes}
+    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path)), session_manager=app.state.session_manager).routes}
     assert "/api/envelopes/{envelope_id}/authorize" not in l2_paths
     assert "/api/envelopes/{envelope_id}/dispatch" not in l2_paths
 
@@ -251,11 +252,12 @@ def test_l2_post_memory_happy_paths(tmp_path: Path) -> None:
     ids = _seed_l2_fixture(db_path)
 
     app = create_app(db_path)
-    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path))).routes}
+    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path)), session_manager=app.state.session_manager).routes}
     assert "/api/envelopes/{envelope_id}/authorize" not in l2_paths
     assert "/api/envelopes/{envelope_id}/dispatch" not in l2_paths
 
     with TestClient(app) as client:
+        authenticate_client_via_bootstrap(client, app)
         # 1. Record memory (nasce sempre em CANDIDATE + UNREVIEWED)
         rec_res = client.post(
             f"/api/projects/{ids['project_id']}/memories",
@@ -327,11 +329,12 @@ def test_l2_post_planning_validate_and_replan_happy_paths(tmp_path: Path) -> Non
     ids = _seed_l2_fixture(db_path)
 
     app = create_app(db_path)
-    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path))).routes}
+    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path)), session_manager=app.state.session_manager).routes}
     assert "/api/envelopes/{envelope_id}/authorize" not in l2_paths
     assert "/api/envelopes/{envelope_id}/dispatch" not in l2_paths
 
     with TestClient(app) as client:
+        authenticate_client_via_bootstrap(client, app)
         # 1. Create plan (envelopes sempre nascem em DRAFT)
         plan_res = client.post(
             f"/api/projects/{ids['project_id']}/plans",
@@ -400,11 +403,12 @@ def test_l2_post_negative_cases_and_secret_sanitization(tmp_path: Path) -> None:
     ids = _seed_l2_fixture(db_path)
 
     app = create_app(db_path)
-    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path))).routes}
+    l2_paths = {getattr(route, "path", "") for route in create_l2_router(CockpitRepository(Database(db_path)), session_manager=app.state.session_manager).routes}
     assert "/api/envelopes/{envelope_id}/authorize" not in l2_paths
     assert "/api/envelopes/{envelope_id}/dispatch" not in l2_paths
 
     with TestClient(app) as client:
+        authenticate_client_via_bootstrap(client, app)
         # 1. extra="forbid" -> 422
         extra_res = client.post(
             f"/api/memories/{ids['cand_mem_id']}/review",

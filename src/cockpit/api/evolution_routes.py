@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from cockpit.api.session_auth import LocalSessionManager
 from cockpit.domain.enums import RecommendationDecisionType
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.evolution_snapshots import (
@@ -63,7 +64,11 @@ class RecommendationDecisionRequest(BaseModel):
         return value
 
 
-def create_evolution_router(repo: CockpitRepository) -> APIRouter:
+def create_evolution_router(
+    repo: CockpitRepository,
+    *,
+    session_manager: LocalSessionManager,
+) -> APIRouter:
     """Cria APIRouter dedicado à Etapa 4B (Evolution Snapshots) e Etapa 4C (Signals)."""
     router = APIRouter()
     snapshot_svc = EvolutionSnapshotService(repo)
@@ -77,7 +82,11 @@ def create_evolution_router(repo: CockpitRepository) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return [s.model_dump() for s in snaps]
 
-    @router.post("/api/projects/{project_id}/evolution-snapshots", status_code=201)
+    @router.post(
+        "/api/projects/{project_id}/evolution-snapshots",
+        status_code=201,
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def capture_evolution_snapshot(
         project_id: str,
         body: CaptureEvolutionSnapshotRequest,
@@ -119,7 +128,10 @@ def create_evolution_router(repo: CockpitRepository) -> APIRouter:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return report.model_dump()
 
-    @router.post("/api/projects/{project_id}/recommendations/{recommendation_key}/decide")
+    @router.post(
+        "/api/projects/{project_id}/recommendations/{recommendation_key}/decide",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def decide_project_recommendation(
         project_id: str,
         recommendation_key: str,

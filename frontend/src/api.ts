@@ -44,12 +44,34 @@ import type {
 
 const BASE = "/api";
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export const SESSION_EXPIRED_MESSAGE =
+  "Sessão local ausente ou expirada (HTTP 401). Reabra a URL de bootstrap exibida no terminal do Cockpit.";
+
+export class SessionAuthError extends Error {
+  readonly status = 401;
+  constructor(message = SESSION_EXPIRED_MESSAGE) {
+    super(message);
+    this.name = "SessionAuthError";
+  }
+}
+
+export async function fetchWithSession(path: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(`${BASE}${path}`, {
-    credentials: "include",
-    headers: { "Content-Type": "application/json" },
     ...init,
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
   });
+  if (res.status === 401) {
+    throw new SessionAuthError();
+  }
+  return res;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetchWithSession(path, init);
   if (!res.ok) {
     const text = await res.text();
     throw new Error(`HTTP ${res.status}: ${text}`);
@@ -109,10 +131,13 @@ export const api = {
       body: JSON.stringify({ lifecycle_state }),
     }),
   confirmItemEvidence: async (itemId: string) => {
-    const res = await fetch(`${BASE}/items/${itemId}/confirm-evidence`, {
+    const res = await fetchWithSession(`/items/${itemId}/confirm-evidence`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
     });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(`HTTP ${res.status}: ${text}`);
+    }
     return (await res.json()) as {
       status: string;
       message: string;
@@ -162,10 +187,9 @@ export const api = {
     resourceSelections?: Record<string, ResourceSelectionInput[]>,
     resourceOverrides?: Record<string, Record<string, "included" | "excluded">>
   ) => {
-    const res = await fetch(`${BASE}/stages/${stageId}/approve`, {
+    const res = await fetchWithSession(`/stages/${stageId}/approve`, {
       method: "POST",
       headers: {
-        "Content-Type": "application/json",
         "Idempotency-Key": idempotencyKey,
       },
       body: JSON.stringify({
@@ -270,9 +294,8 @@ export const api = {
     skillId: string,
     body: SkillResourceAuthorizeRequest
   ) => {
-    const res = await fetch(`${BASE}/projects/${projectId}/skills/${skillId}/resources/authorize`, {
+    const res = await fetchWithSession(`/projects/${projectId}/skills/${skillId}/resources/authorize`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
     if (!res.ok) {
@@ -292,9 +315,8 @@ export const api = {
     skillId: string,
     body: SkillResourceRevokeRequest
   ) => {
-    const res = await fetch(`${BASE}/projects/${projectId}/skills/${skillId}/resources/revoke`, {
+    const res = await fetchWithSession(`/projects/${projectId}/skills/${skillId}/resources/revoke`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
     if (!res.ok) {

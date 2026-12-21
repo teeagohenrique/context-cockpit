@@ -25,6 +25,10 @@ from cockpit.harness import (
     PhaseStatus,
     TerminationState,
 )
+from session_test_helpers import (
+    authenticate_async_client_via_bootstrap,
+    authenticate_client_via_bootstrap,
+)
 
 
 def _fake_result(
@@ -72,7 +76,9 @@ def test_execute_python_success_and_production_defaults(
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", fake_runner)
     monkeypatch.setattr(app_module, "os", SimpleNamespace(name="nt", environ=os.environ))
-    with TestClient(create_app(tmp_path / "cockpit.db")) as client:
+    app = create_app(tmp_path / "cockpit.db")
+    with TestClient(app) as client:
+        authenticate_client_via_bootstrap(client, app)
         resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
     assert resp.status_code == 200
     data = resp.json()
@@ -101,7 +107,9 @@ def test_execute_python_preserves_termination_unconfirmed(
         "run_python_in_appcontainer",
         lambda _cfg, _args: _fake_result(termination_state=TerminationState.TERMINATION_UNCONFIRMED),
     )
-    with TestClient(create_app(tmp_path / "cockpit.db")) as client:
+    app = create_app(tmp_path / "cockpit.db")
+    with TestClient(app) as client:
+        authenticate_client_via_bootstrap(client, app)
         resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
     assert resp.status_code == 200
     data = resp.json()
@@ -119,7 +127,8 @@ def test_execute_python_returns_503_when_disabled(
         monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", flag_value)
     monkeypatch.setenv("COCKPIT_PYTHON_EXE", r"C:\ProgramData\CockpitRuntime\python314\python.exe")
 
-    client = TestClient(create_app(tmp_path / "cockpit.db"))
+    app = create_app(tmp_path / "cockpit.db")
+    client = authenticate_client_via_bootstrap(TestClient(app), app)
     resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
     assert resp.status_code == 503
 
@@ -136,7 +145,8 @@ def test_execute_python_returns_503_when_disabled(
 def test_execute_python_rejects_invalid_payloads_with_422(
     tmp_path: Path, payload: dict[str, object]
 ) -> None:
-    client = TestClient(create_app(tmp_path / "cockpit.db"))
+    app = create_app(tmp_path / "cockpit.db")
+    client = authenticate_client_via_bootstrap(TestClient(app), app)
     resp = client.post("/api/harness/execute-python", json=payload)
     assert resp.status_code == 422
 
@@ -146,7 +156,8 @@ def test_execute_python_returns_503_when_runtime_missing_blank_or_non_windows(
 ) -> None:
     monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
     monkeypatch.delenv("COCKPIT_PYTHON_EXE", raising=False)
-    client = TestClient(create_app(tmp_path / "cockpit.db"))
+    app = create_app(tmp_path / "cockpit.db")
+    client = authenticate_client_via_bootstrap(TestClient(app), app)
 
     resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
     assert resp.status_code == 503
@@ -179,7 +190,9 @@ def test_execute_python_sanitizes_503_errors(
 
     monkeypatch.setattr(app_module, "run_python_in_appcontainer", failing_runner)
     monkeypatch.setattr(app_module, "os", SimpleNamespace(name="nt", environ=os.environ))
-    with TestClient(create_app(tmp_path / "cockpit.db")) as client:
+    app = create_app(tmp_path / "cockpit.db")
+    with TestClient(app) as client:
+        authenticate_client_via_bootstrap(client, app)
         resp = client.post("/api/harness/execute-python", json={"code": "print('OK')"})
     assert resp.status_code == 503
     assert "SecretHostPath" not in resp.text
@@ -203,6 +216,7 @@ async def test_execute_python_semaphore_returns_429_when_saturated(
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        await authenticate_async_client_via_bootstrap(client, app)
         responses = await asyncio.gather(
             client.post("/api/harness/execute-python", json={"code": "print(1)"}),
             client.post("/api/harness/execute-python", json={"code": "print(2)"}),
@@ -245,6 +259,7 @@ async def test_execute_python_cancellation_holds_slot_until_thread_finishes(
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        await authenticate_async_client_via_bootstrap(client, app)
         task_1 = asyncio.create_task(
             client.post("/api/harness/execute-python", json={"code": "print(1)"})
         )
@@ -310,6 +325,7 @@ async def test_execute_python_queued_cancellation_does_not_leak_semaphore(
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        await authenticate_async_client_via_bootstrap(client, app)
         task_1 = asyncio.create_task(
             client.post("/api/harness/execute-python", json={"code": "print(1)"})
         )
@@ -358,11 +374,14 @@ def test_execute_python_returns_503_during_or_after_shutdown(
 
     app = create_app(tmp_path / "cockpit.db")
     with TestClient(app) as client:
+        authenticate_client_via_bootstrap(client, app)
         ok_resp = client.post("/api/harness/execute-python", json={"code": "print('ok')"})
         assert ok_resp.status_code == 200
+        saved_cookies = dict(client.cookies)
 
     # After TestClient exits, lifespan shutdown has set shutting_down=True and shut down executor
     post_shutdown_client = TestClient(app)
+    post_shutdown_client.cookies.update(saved_cookies)
     resp_after = post_shutdown_client.post(
         "/api/harness/execute-python", json={"code": "print('after')"}
     )

@@ -6,11 +6,17 @@ import concurrent.futures
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from starlette.routing import Mount, Route
 
 from cockpit.api.app import create_app
+from cockpit.api.evolution_routes import create_evolution_router
+from cockpit.api.l2_routes import create_l2_router
+from cockpit.api.l3_routes import create_l3_router
 from cockpit.api.session_auth import (
     AUTH_MECHANISM,
     AUTHENTICATED_PRINCIPAL,
@@ -332,3 +338,286 @@ def test_safe_env_keys_do_not_expose_session_secrets() -> None:
     for key in _SAFE_ENV_KEYS:
         upper = key.upper()
         assert not any(tok in upper for tok in forbidden_tokens)
+
+
+_BUILTIN_DOCS_PATHS = frozenset({"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"})
+
+
+def _iter_effective_api_routes(app: Any) -> list[Any]:
+    out: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def _visit(route: Any) -> None:
+        if isinstance(route, APIRoute):
+            if id(route) not in seen_ids:
+                seen_ids.add(id(route))
+                out.append(route)
+            return
+
+        effective_fn = getattr(route, "effective_route_contexts", None)
+        if callable(effective_fn):
+            for ctx in effective_fn():
+                if hasattr(ctx, "dependant") and hasattr(ctx, "methods") and hasattr(ctx, "path"):
+                    if id(ctx) not in seen_ids:
+                        seen_ids.add(id(ctx))
+                        out.append(ctx)
+                else:
+                    raise AssertionError(
+                        f"Contexto de rota inesperado em effective_route_contexts(): {type(ctx)!r}"
+                    )
+            return
+
+        if isinstance(route, Mount) or hasattr(route, "routes"):
+            sub_routes = getattr(route, "routes", None)
+            if sub_routes is None:
+                raise AssertionError(f"Mount/roteador sem atributo routes: {type(route)!r}")
+            for sub in sub_routes:
+                _visit(sub)
+            return
+
+        if isinstance(route, Route) and getattr(route, "path", None) in _BUILTIN_DOCS_PATHS:
+            return
+
+        if hasattr(route, "dependant") and hasattr(route, "methods") and hasattr(route, "path"):
+            if id(route) not in seen_ids:
+                seen_ids.add(id(route))
+                out.append(route)
+            return
+
+        raise AssertionError(
+            f"Estrutura de rota não reconhecida na introspecção: {type(route)!r} "
+            f"(path={getattr(route, 'path', None)!r})"
+        )
+
+    routes = getattr(app, "routes", None)
+    if not isinstance(routes, list):
+        raise AssertionError(f"Objeto app sem lista routes válida: {type(app)!r}")
+    for route in routes:
+        _visit(route)
+    return out
+
+
+def _collect_dependant_calls(dependant: Any) -> list[Any]:
+    calls: list[Any] = []
+    if getattr(dependant, "call", None) is not None:
+        calls.append(dependant.call)
+    for sub in getattr(dependant, "dependencies", ()) or ():
+        calls.extend(_collect_dependant_calls(sub))
+    return calls
+
+
+EXPECTED_ROUTE_CLASSIFICATION: dict[tuple[str, str], str] = {
+    ("GET", "/api/health"): "read",
+    ("GET", "/api/projects"): "read",
+    ("POST", "/api/projects"): "mutable",
+    ("GET", "/api/projects/{project_id}/stages"): "read",
+    ("POST", "/api/projects/{project_id}/stages"): "mutable",
+    ("GET", "/api/projects/{project_id}/items"): "read",
+    ("POST", "/api/projects/{project_id}/items"): "mutable",
+    ("PATCH", "/api/items/{item_id}/state"): "mutable",
+    ("POST", "/api/items/{item_id}/confirm-evidence"): "mutable",
+    ("POST", "/api/items/{item_id}/retire"): "mutable",
+    ("GET", "/api/projects/{project_id}/decisions"): "read",
+    ("POST", "/api/projects/{project_id}/decisions"): "mutable",
+    ("GET", "/api/projects/{project_id}/evidence"): "read",
+    ("POST", "/api/projects/{project_id}/verify-sources"): "mutable",
+    ("GET", "/api/projects/{project_id}/metrics"): "read",
+    ("GET", "/api/projects/{project_id}/skills"): "read",
+    ("POST", "/api/projects/{project_id}/skills/{skill_id}/toggle"): "mutable",
+    ("GET", "/api/projects/{project_id}/skills/{skill_id}/resources"): "read",
+    ("POST", "/api/projects/{project_id}/skills/{skill_id}/resources/authorize"): "mutable",
+    ("POST", "/api/projects/{project_id}/skills/{skill_id}/resources/revoke"): "mutable",
+    ("GET", "/api/stages/{stage_id}/graph"): "read",
+    ("POST", "/api/stages/{stage_id}/compile"): "mutable",
+    ("POST", "/api/stages/{stage_id}/approve"): "mutable",
+    ("GET", "/api/stages/{stage_id}/packages"): "read",
+    ("GET", "/api/packages/diff"): "read",
+    ("GET", "/api/packages/{package_id}"): "read",
+    ("GET", "/api/packages/{package_id}/outcomes"): "read",
+    ("PATCH", "/api/decisions/{decision_id}/revoke"): "mutable",
+    ("POST", "/api/packages/{package_id}/outcomes"): "mutable",
+    ("PATCH", "/api/projects/{project_id}/source-root"): "mutable",
+    ("POST", "/api/projects/{project_id}/candidates/scan"): "mutable",
+    ("GET", "/api/projects/{project_id}/candidates"): "read",
+    ("POST", "/api/candidates/{candidate_id}/promote"): "mutable",
+    ("POST", "/api/candidates/{candidate_id}/dismiss"): "mutable",
+    ("POST", "/api/harness/execute-python"): "execution",
+    ("GET", "/api/projects/{project_id}/memories"): "read",
+    ("POST", "/api/projects/{project_id}/memories"): "mutable",
+    ("GET", "/api/memories/{memory_id}/events"): "read",
+    ("POST", "/api/memories/{memory_id}/review"): "mutable",
+    ("POST", "/api/memories/{memory_id}/stale"): "mutable",
+    ("POST", "/api/memories/{memory_id}/retire"): "mutable",
+    ("POST", "/api/memories/{memory_id}/supersede"): "mutable",
+    ("GET", "/api/projects/{project_id}/plans"): "read",
+    ("POST", "/api/projects/{project_id}/plans"): "mutable",
+    ("POST", "/api/plans/{plan_id}/steps/{step_id}/replan"): "mutable",
+    ("GET", "/api/projects/{project_id}/envelopes"): "read",
+    ("GET", "/api/envelopes/{envelope_id}/transitions"): "read",
+    ("POST", "/api/envelopes/{envelope_id}/validate"): "mutable",
+    ("POST", "/api/envelopes/{envelope_id}/propose"): "mutable",
+    ("POST", "/api/envelopes/{envelope_id}/authorize"): "mutable",
+    ("GET", "/api/projects/{project_id}/executions"): "read",
+    ("GET", "/api/executions/{execution_id}"): "read",
+    ("POST", "/api/projects/{project_id}/executions/reconcile"): "mutable",
+    ("POST", "/api/envelopes/{envelope_id}/execute"): "execution",
+    ("GET", "/api/executions/{execution_id}/integration"): "read",
+    ("POST", "/api/executions/{execution_id}/integrate"): "mutable",
+    ("POST", "/api/executions/{execution_id}/integration/reconcile"): "mutable",
+    ("GET", "/api/executions/{execution_id}/feedback-draft"): "read",
+    ("POST", "/api/executions/{execution_id}/feedback"): "mutable",
+    ("GET", "/api/projects/{project_id}/evolution-snapshots"): "read",
+    ("POST", "/api/projects/{project_id}/evolution-snapshots"): "mutable",
+    ("GET", "/api/projects/{project_id}/evolution-snapshots/compare"): "read",
+    ("GET", "/api/projects/{project_id}/signals"): "read",
+    ("POST", "/api/projects/{project_id}/recommendations/{recommendation_key}/decide"): "mutable",
+    ("GET", "/api/projects/{project_id}/observability"): "read",
+    ("POST", "/api/session/logout"): "mutable",
+    ("GET", "/"): "bootstrap",
+}
+
+
+def test_todas_rotas_mutaveis_exigem_require_session_real(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "guard.db", session_secret="guard-sec", bootstrap_code="guard-boot")
+    expected_require = app.state.session_manager.require_session
+    mutable_methods = {"POST", "PUT", "PATCH", "DELETE"}
+
+    observed_classification: dict[tuple[str, str], str] = {}
+    effective_routes = _iter_effective_api_routes(app)
+    assert effective_routes, "Nenhuma rota descoberta na introspecção da aplicação"
+    for route in effective_routes:
+        methods = sorted(route.methods or set())
+        for method in methods:
+            key = (method, route.path)
+            assert key in EXPECTED_ROUTE_CLASSIFICATION, (
+                f"Rota não classificada no inventário de segurança: {key}"
+            )
+            observed_classification[key] = EXPECTED_ROUTE_CLASSIFICATION[key]
+
+        if set(methods) & mutable_methods:
+            calls = _collect_dependant_calls(route.dependant)
+            assert any(c == expected_require for c in calls), (
+                f"Rota mutável/executável sem require_session efetivo: {methods} {route.path}"
+            )
+
+    assert observed_classification == EXPECTED_ROUTE_CLASSIFICATION
+
+
+def test_rotas_mutaveis_e_harness_rejeitam_sem_sessao_401(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = create_app(tmp_path / "neg.db", session_secret="neg-sec", bootstrap_code="neg-boot")
+    with TestClient(app) as client:
+        # Leituras GET continuam acessíveis sem sessão
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/projects").status_code == 200
+
+        checks: list[tuple[str, str, dict[str, Any]]] = [
+            ("POST", "/api/projects", {"name": "P", "north_star": "N"}),
+            ("POST", "/api/projects/p1/decisions", {"stage_id": None, "statement": "S", "rationale": "R", "scope": []}),
+            ("PATCH", "/api/decisions/d1/revoke", {"rationale": "R"}),
+            ("POST", "/api/projects/p1/items", {"stage_id": None, "item_type": "hard_fact", "title": "T", "payload": {}, "scope": [], "mandatory": False}),
+            ("PATCH", "/api/items/i1/state", {"lifecycle_state": "approved"}),
+            ("PATCH", "/api/projects/p1/source-root", {"source_root": "."}),
+            ("POST", "/api/projects/p1/memories", {"memory_type": "verified_fact", "title": "T", "summary": "S", "origin_kind": "manual", "origin_ref": "o1", "author": "a"}),
+            ("POST", "/api/memories/m1/review", {"review_state": "approved", "reviewed_by": "h", "rationale": "ok"}),
+            ("POST", "/api/projects/p1/plans", {"goal_id": "g1", "base_ref": "main", "objective": "o", "steps": []}),
+            ("POST", "/api/envelopes/e1/validate", {"actor": "v"}),
+            ("POST", "/api/projects/p1/evolution-snapshots", {"actor": "a"}),
+            ("POST", "/api/executions/ex1/integration/reconcile", {}),
+        ]
+        for method, path, body in checks:
+            resp = client.request(method, path, json=body)
+            assert resp.status_code == 401, f"{method} {path} retornou {resp.status_code}"
+
+        # Harness sem sessão -> 401 tanto desabilitado quanto habilitado
+        monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "0")
+        assert client.post("/api/harness/execute-python", json={"code": "print(1)"}).status_code == 401
+        monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+        assert client.post("/api/harness/execute-python", json={"code": "print(1)"}).status_code == 401
+
+
+def test_cookie_adulterado_expirado_e_logout_bloqueiam_rotas_mutaveis(tmp_path: Path) -> None:
+    now = [100.0]
+    app = create_app(
+        tmp_path / "life.db",
+        session_secret="life-sec",
+        bootstrap_code="life-boot",
+        session_ttl_seconds=30.0,
+        clock=lambda: now[0],
+    )
+    with TestClient(app) as client:
+        # Cookie adulterado -> 401
+        client.cookies.set("cockpit_session", "forged.invalidsig")
+        assert (
+            client.post("/api/projects", json={"name": "P", "north_star": "N"}).status_code
+            == 401
+        )
+        client.cookies.clear()
+
+        # Bootstrap válido -> 200 na criação de projeto
+        assert client.get("/?bootstrap=life-boot", follow_redirects=False).status_code == 303
+        assert (
+            client.post("/api/projects", json={"name": "P", "north_star": "N"}).status_code
+            == 200
+        )
+
+        # Logout invalida imediatamente
+        assert client.post("/api/session/logout").status_code == 200
+        assert (
+            client.post("/api/projects", json={"name": "P2", "north_star": "N2"}).status_code
+            == 401
+        )
+
+    # Sessão expirada -> 401
+    app_exp = create_app(
+        tmp_path / "exp.db",
+        session_secret="exp-sec",
+        bootstrap_code="exp-boot",
+        session_ttl_seconds=10.0,
+        clock=lambda: now[0],
+    )
+    with TestClient(app_exp) as client_exp:
+        assert client_exp.get("/?bootstrap=exp-boot", follow_redirects=False).status_code == 303
+        now[0] += 11.0
+        assert (
+            client_exp.post("/api/projects", json={"name": "P3", "north_star": "N3"}).status_code
+            == 401
+        )
+
+
+def test_router_factories_exigem_session_manager_explicito(tmp_path: Path) -> None:
+    import threading
+
+    repo = CockpitRepository(Database(tmp_path / "factories.db"))
+    sem = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        with pytest.raises(TypeError, match="session_manager"):
+            create_l2_router(repo)  # type: ignore[call-arg]
+        with pytest.raises(TypeError, match="session_manager"):
+            create_evolution_router(repo)  # type: ignore[call-arg]
+        with pytest.raises(TypeError, match="session_manager"):
+            create_l3_router(  # type: ignore[call-arg]
+                repo,
+                harness_semaphore=threading.BoundedSemaphore(1),
+                harness_executor=sem,
+                is_shutting_down=lambda: False,
+            )
+    finally:
+        sem.shutdown(wait=True)
+
+
+def test_iter_effective_api_routes_fallback_e_rejeicao_estrutura_desconhecida() -> None:
+    async def _dummy_endpoint() -> dict[str, str]:
+        return {"ok": "1"}
+
+    api_route = APIRoute("/api/sub", _dummy_endpoint, methods=["GET"])
+    sub_router = SimpleNamespace(routes=[api_route, api_route])
+    synthetic_app = SimpleNamespace(routes=[sub_router])
+
+    discovered = _iter_effective_api_routes(synthetic_app)
+    assert discovered == [api_route]
+
+    bad_app = SimpleNamespace(routes=[SimpleNamespace(path="/mystery")])
+    with pytest.raises(AssertionError, match="Estrutura de rota não reconhecida"):
+        _iter_effective_api_routes(bad_app)

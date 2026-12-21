@@ -30,6 +30,7 @@ from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.compiler import ContextCompiler
 from cockpit.services.governance import GovernanceService
+from session_test_helpers import authenticate_client_via_bootstrap
 
 
 def _make_env(tmp_path: Path):
@@ -581,7 +582,8 @@ def test_p4_promote_candidate_prevents_incompatible_stage_narrowing_via_api(tmp_
     pyproject.write_text('[project]\nname = "demo"\nrequires-python = ">=3.12"\n', encoding="utf-8")
     gov.scan_project_manifests(project.id, repo_root)
 
-    client = TestClient(create_app(db_path))
+    app = create_app(db_path)
+    client = authenticate_client_via_bootstrap(TestClient(app), app)
     # Tentar promover restringindo item global para stg1 deve ser recusado (409)
     resp = client.post(
         f"/api/candidates/{cand.id}/promote",
@@ -642,7 +644,8 @@ def test_p4_legacy_cross_stage_superseded_item_unblocks_via_retire_api(tmp_path:
         )
     )
 
-    client = TestClient(create_app(db_path))
+    app = create_app(db_path)
+    client = authenticate_client_via_bootstrap(TestClient(app), app)
 
     # Antes de aposentar: Etapa 2 está bloqueada por item_g; Etapa 1 está liberada (tem item_s1)
     comp2_before = client.post(
@@ -748,7 +751,8 @@ def test_p4_patch_item_state_blocks_direct_reactivation_of_superseded_item(tmp_p
         )
     )
 
-    client = TestClient(create_app(db_path))
+    app = create_app(db_path)
+    client = authenticate_client_via_bootstrap(TestClient(app), app)
     resp = client.patch(
         f"/api/items/{superseded_item.id}/state",
         json={"lifecycle_state": "approved"},

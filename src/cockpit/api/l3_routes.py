@@ -201,11 +201,10 @@ def create_l3_router(
     is_shutting_down: Callable[[], bool],
     harness_acquire_timeout_seconds: float = 0.5,
     harness_acquire_poll_seconds: float = 0.05,
-    session_manager: LocalSessionManager | None = None,
+    session_manager: LocalSessionManager,
 ) -> APIRouter:
     """Cria APIRouter dedicado à L3 (autorização, execução e reconciliação)."""
     router = APIRouter()
-    active_session_mgr = session_manager or LocalSessionManager()
     envelope_svc = MissionEnvelopeService(repo)
     default_executor_svc = MissionExecutorService(repo)
     integration_svc = WorkspaceIntegrationService(repo)
@@ -230,7 +229,7 @@ def create_l3_router(
 
     @router.post(
         "/api/envelopes/{envelope_id}/propose",
-        dependencies=[Depends(active_session_mgr.require_session)],
+        dependencies=[Depends(session_manager.require_session)],
     )
     def propose_envelope(
         envelope_id: str,
@@ -310,7 +309,7 @@ def create_l3_router(
 
     @router.post(
         "/api/envelopes/{envelope_id}/authorize",
-        dependencies=[Depends(active_session_mgr.require_session)],
+        dependencies=[Depends(session_manager.require_session)],
     )
     def authorize_envelope(
         envelope_id: str,
@@ -363,7 +362,10 @@ def create_l3_router(
             raise HTTPException(status_code=404, detail="Execução não encontrada.")
         return rec.model_dump()
 
-    @router.post("/api/projects/{project_id}/executions/reconcile")
+    @router.post(
+        "/api/projects/{project_id}/executions/reconcile",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def reconcile_project_executions(
         project_id: str,
         request: Request,
@@ -375,7 +377,7 @@ def create_l3_router(
 
     @router.post(
         "/api/envelopes/{envelope_id}/execute",
-        dependencies=[Depends(active_session_mgr.require_session)],
+        dependencies=[Depends(session_manager.require_session)],
     )
     async def execute_envelope(
         envelope_id: str,
@@ -517,7 +519,7 @@ def create_l3_router(
 
     @router.post(
         "/api/executions/{execution_id}/integrate",
-        dependencies=[Depends(active_session_mgr.require_session)],
+        dependencies=[Depends(session_manager.require_session)],
     )
     def integrate_execution(
         execution_id: str,
@@ -557,7 +559,10 @@ def create_l3_router(
             "events": [ev.model_dump() for ev in events],
         }
 
-    @router.post("/api/executions/{execution_id}/integration/reconcile")
+    @router.post(
+        "/api/executions/{execution_id}/integration/reconcile",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def reconcile_execution_integration(
         execution_id: str,
         body: ReconcileIntegrationRequest | None = None,
@@ -593,7 +598,11 @@ def create_l3_router(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return draft.model_dump()
 
-    @router.post("/api/executions/{execution_id}/feedback", status_code=201)
+    @router.post(
+        "/api/executions/{execution_id}/feedback",
+        status_code=201,
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def record_execution_feedback(
         execution_id: str,
         body: RecordFeedbackRequest,

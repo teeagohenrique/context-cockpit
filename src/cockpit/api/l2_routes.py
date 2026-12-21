@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+from cockpit.api.session_auth import LocalSessionManager
 from cockpit.domain.enums import (
     EngineeringMemoryType,
     MemoryReviewState,
@@ -128,7 +129,11 @@ class ReplanStepRequest(BaseModel):
     allowed_commands: list[CommandSpec] | None = None
 
 
-def create_l2_router(repo: CockpitRepository) -> APIRouter:
+def create_l2_router(
+    repo: CockpitRepository,
+    *,
+    session_manager: LocalSessionManager,
+) -> APIRouter:
     """Cria APIRouter dedicado à Fase 2, delegando estritamente aos serviços existentes."""
     router = APIRouter()
     memory_svc = EngineeringMemoryService(repo)
@@ -166,7 +171,11 @@ def create_l2_router(repo: CockpitRepository) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return [entry.model_dump() for entry in entries]
 
-    @router.post("/api/projects/{project_id}/memories", status_code=201)
+    @router.post(
+        "/api/projects/{project_id}/memories",
+        status_code=201,
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def record_project_memory(
         project_id: str,
         body: RecordMemoryRequest,
@@ -201,7 +210,10 @@ def create_l2_router(repo: CockpitRepository) -> APIRouter:
             raise HTTPException(status_code=404, detail="Memória de engenharia não encontrada.")
         return [ev.model_dump() for ev in repo.list_engineering_memory_events(memory_id)]
 
-    @router.post("/api/memories/{memory_id}/review")
+    @router.post(
+        "/api/memories/{memory_id}/review",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def review_memory(memory_id: str, body: ReviewMemoryRequest) -> dict[str, Any]:
         try:
             entry = memory_svc.review_memory(
@@ -224,7 +236,10 @@ def create_l2_router(repo: CockpitRepository) -> APIRouter:
             raise HTTPException(status_code=status, detail=str(exc)) from exc
         return entry.model_dump()
 
-    @router.post("/api/memories/{memory_id}/stale")
+    @router.post(
+        "/api/memories/{memory_id}/stale",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def mark_memory_stale(memory_id: str, body: MemoryTransitionRequest) -> dict[str, Any]:
         try:
             entry = memory_svc.mark_stale(
@@ -240,7 +255,10 @@ def create_l2_router(repo: CockpitRepository) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return entry.model_dump()
 
-    @router.post("/api/memories/{memory_id}/retire")
+    @router.post(
+        "/api/memories/{memory_id}/retire",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def retire_memory(memory_id: str, body: MemoryTransitionRequest) -> dict[str, Any]:
         try:
             entry = memory_svc.retire_memory(
@@ -256,7 +274,11 @@ def create_l2_router(repo: CockpitRepository) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return entry.model_dump()
 
-    @router.post("/api/memories/{memory_id}/supersede", status_code=201)
+    @router.post(
+        "/api/memories/{memory_id}/supersede",
+        status_code=201,
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def supersede_memory(memory_id: str, body: SupersedeMemoryRequest) -> dict[str, Any]:
         try:
             entry = memory_svc.supersede_memory(
@@ -289,7 +311,11 @@ def create_l2_router(repo: CockpitRepository) -> APIRouter:
         _require_project(project_id)
         return [plan.model_dump() for plan in repo.list_goal_plans(project_id)]
 
-    @router.post("/api/projects/{project_id}/plans", status_code=201)
+    @router.post(
+        "/api/projects/{project_id}/plans",
+        status_code=201,
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def create_project_plan(project_id: str, body: CreatePlanRequest) -> dict[str, Any]:
         _require_project(project_id)
         try:
@@ -317,7 +343,10 @@ def create_l2_router(repo: CockpitRepository) -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return plan.model_dump()
 
-    @router.post("/api/plans/{plan_id}/steps/{step_id}/replan")
+    @router.post(
+        "/api/plans/{plan_id}/steps/{step_id}/replan",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def replan_goal_step(
         plan_id: str,
         step_id: str,
@@ -375,7 +404,10 @@ def create_l2_router(repo: CockpitRepository) -> APIRouter:
             for tr in repo.list_mission_envelope_transitions(envelope_id)
         ]
 
-    @router.post("/api/envelopes/{envelope_id}/validate")
+    @router.post(
+        "/api/envelopes/{envelope_id}/validate",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def validate_envelope(
         envelope_id: str,
         body: ValidateEnvelopeRequest | None = None,
