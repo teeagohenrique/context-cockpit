@@ -1,6 +1,6 @@
 # ADR-019 — Governed Access Layer e Cockpit Context MCP
 
-- **Status:** Aprovado (Etapas D, E e F implementadas e verificadas)
+- **Status:** Aprovado (Etapas D, E, F e G implementadas e verificadas)
 - **Data:** 18 de dezembro de 2026
 - **Branch:** `docs/adr-governed-access-layer-mcp` (a partir de `main` `b1c642e`)
 - **Relacionado a:** `ADR-014` (fronteira read-only), `ADR-016` (revalidação de evidências por trecho), `docs/DOMAIN_MODEL.md`, `docs/architecture/CONTRACTS.md`, `docs/architecture/ARCHITECTURE_OVERVIEW.md`, `pyproject.toml` (dependências atuais), `database/schema.sql` (`user_version = 21` apos migration 021)
@@ -484,6 +484,7 @@ request_received
 | Etapa E — MCP stdio e atualização do ADR-019 | `222cb33`, `6ad48ae` |
 | Higiene de CI da Etapa D | `6288f5e` |
 | Etapa F — F1 (refatoração MCP) e F2 (`get_governed_knowledge` V1) | `5e54e91`, `90b6e22` |
+| Etapa G — `get_compiled_context` V1 (G2) | `f6c7ffc` |
 
 ---
 
