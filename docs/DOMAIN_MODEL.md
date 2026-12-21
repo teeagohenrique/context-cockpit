@@ -1,12 +1,12 @@
-# Context Cockpit — Modelo de Domínio Implementado (`PRAGMA user_version = 20`)
+# Context Cockpit — Modelo de Domínio Implementado (`PRAGMA user_version = 21`)
 
-- **Base de referência verificada:** `main` @ `4243d1a` (`PRAGMA user_version = 20`, migrations `002`–`020`)
-- **Escopo:** **31 tabelas SQLite** e **24 triggers** (22 triggers append-only — 11 `no_update` + 11 `no_delete` — em 11 tabelas + 2 triggers `BEFORE INSERT` de validação referencial em `proposal_attempts` e `run_skill_usages`), agrupados por domínio funcional sem duplicar o DDL literal de `database/schema.sql`.
-- **Documentos relacionados:** [`docs/architecture/ARCHITECTURE_OVERVIEW.md`](architecture/ARCHITECTURE_OVERVIEW.md), [`docs/architecture/CONTRACTS.md`](architecture/CONTRACTS.md) e [`docs/CONTRATO_TECNICO_6_4D.md`](CONTRATO_TECNICO_6_4D.md).
+- **Base de referência verificada:** `main` após a Etapa G (`PRAGMA user_version = 21`, migrations `002`–`021`); o SHA da `main` não é fixado neste documento para evitar uma referência que envelhece a cada integração.
+- **Escopo:** **34 tabelas SQLite** e **30 triggers** (28 triggers append-only — 14 `no_update` + 14 `no_delete` — e 2 triggers `BEFORE INSERT` de validação referencial em `proposal_attempts` e `run_skill_usages`), agrupados por domínio funcional sem duplicar o DDL literal de `database/schema.sql`.
+- **Documentos relacionados:** [`docs/ADR/ADR-018-governanca-n3-e-autorizacao-recursos.md`](ADR/ADR-018-governanca-n3-e-autorizacao-recursos.md), [`docs/ADR/ADR-019-governed-access-layer-mcp.md`](ADR/ADR-019-governed-access-layer-mcp.md) e [`docs/CONTRATO_TECNICO_6_4D.md`](CONTRATO_TECNICO_6_4D.md).
 
 ---
 
-## 1. Visão Geral das 31 Tabelas Implementadas (`user_version = 20`)
+## 1. Visão Geral das 34 Tabelas Implementadas (`user_version = 21`)
 
 | Grupo Funcional | Migrations | Tabelas | Papel no Sistema |
 |---|---|---|---|
@@ -16,6 +16,7 @@
 | **L3–L4 — Execução, Integração & Evolução** | `014`–`018` | `mission_executions`, `workspace_integrations`, `workspace_integration_events`, `evolution_snapshots`, `operational_recommendation_decisions` | Execuções isoladas no Windows Runtime, integração de patches com eventos append-only (`trg_wie_*`), snapshots imutáveis (`trg_evs_*`) e decisões humanas sobre recomendações (`trg_ord_*`). |
 | **Etapa 6.3 — Governança de Egresso Cloud** | `019` | `egress_authorizations`, `egress_decisions` | Selo real de uso único (`package_hash` + `human_confirmation_evidence`) e trilha append-only de decisões pré-egresso (`trg_ea_*`, `trg_ed_*`). |
 | **Etapa 6.4 — Observabilidade & Correlação** | `020` | `proposal_attempts`, `run_skill_usages` (+ colunas `proposal_attempt_id`, `trace_id` em `mission_executions`) | Registro append-only de tentativas de proposta (`trg_pa_*`), métricas NDJSON *fail-closed* e uso versionado de skills (`trg_rsu_*`). |
+| **Etapa G — Governed Access Layer / MCP** | `021` | `mcp_client_credentials`, `mcp_client_credential_revocations`, `mcp_audit_events` | Credenciais de clientes MCP armazenadas por hash, revogações append-only e auditoria append-only de autenticação, autorização, disclosure e entrega. As quatro tools MCP expostas permanecem read-only; acesso MCP não autoriza execução. |
 
 ### 1.1. Enums Canônicos Principais (`src/cockpit/domain/enums.py`)
 
@@ -131,9 +132,9 @@ Ao comparar pacotes (`GovernanceService.diff_packages`), o serviço compara os I
 
 ## 5. Entidades Persistidas vs. Conceitos e Projeções Não-Tabela
 
-| Item | Situação na `main` (`user_version = 20`) | Observação |
+| Item | Situação na `main` (`user_version = 21`) | Observação |
 |---|---|---|
-| **31 tabelas SQLite** (`projects` .. `run_skill_usages`) | **Persistido em `database/schema.sql`** | Fonte de verdade transacional (`BEGIN IMMEDIATE`). |
+| **34 tabelas SQLite** (`projects` .. `mcp_audit_events`) | **Persistido em `database/schema.sql` e migrations até `021`** | Fonte de verdade transacional (`BEGIN IMMEDIATE`). |
 | **`ObservabilitySummary`** | **Projeção pura em memória** (`observability_summary.py`) | Calculado em tempo de leitura sobre `proposal_attempts`, `egress_decisions`, `mission_executions`, `workspace_integrations` e `run_skill_usages`. |
 | **Modelo Vivo** | **Projeção conceitual** (sem tabela `live_model`) | Manifesta-se parcialmente via `OperationalSignalService` + `EvolutionSnapshotService`. |
 | **Memória Governada (evolução)** | **Parcialmente implementada** (`engineering_memory`, `decisions`, `evidence`) | Evolução epistemológica unificada permanece direção conceitual. |
