@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Callable
 from typing import Any
 
 import anyio
@@ -38,11 +39,11 @@ from cockpit.access import create_governed_access_layer
 from cockpit.access.credentials import CredentialAuthenticationError
 from cockpit.access.governed_access import (
     PUBLIC_AUTH_FAILED,
+    TOOL_PURPOSE_MAP,
     AuditPersistenceError,
     GovernedAccessLayer,
 )
 from cockpit.access.models import (
-    AccessPurpose,
     AuditDecision,
     AuditDeliveryResult,
     AuditEventType,
@@ -54,11 +55,34 @@ logger = logging.getLogger("cockpit.mcp")
 MCP_SERVER_NAME = "cockpit-ga"
 MCP_SERVER_VERSION = "1.0.0"
 
+# ToolAnnotations compartilhadas pelas ferramentas read-only.
+#
+# As annotations são metadados DECLARATIVOS para clientes MCP (dicas, não
+# garantias). Elas NÃO concedem autorização e NÃO substituem autenticação,
+# autorização nem auditoria: a GA continua sendo a única autoridade e revalida
+# a credencial a cada chamada.
+#
+# ``readOnlyHint=True`` significa ausência de alteração dos DADOS DE DOMÍNIO.
+# A operação ainda gera escrita append-only em ``mcp_audit_events``; leitura de
+# domínio não significa ausência absoluta de efeitos colaterais. Por isso,
+# ``destructiveHint`` e ``idempotentHint`` são informativos (o SDK os define
+# como significativos apenas quando ``readOnlyHint`` é falso).
+_READ_ONLY_TOOL_HINTS: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+
 # Ferramentas expostas pelo adaptador MCP (exatamente duas, read-only).
+# A fonte única de verdade ferramenta -> finalidade é ``TOOL_PURPOSE_MAP`` (GA);
+# o adaptador não mantém mapa próprio.
 MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_project_brief",
+        "title": "Resumo do projeto",
         "description": "Resumo institucional de um projeto, governado pela GA.",
+        "annotations": _READ_ONLY_TOOL_HINTS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -77,7 +101,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_envelope_state",
+        "title": "Estado do envelope de missão",
         "description": "Estado de envelope de missão, governado pela GA.",
+        "annotations": _READ_ONLY_TOOL_HINTS,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -100,11 +126,68 @@ MCP_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-# Ferramenta -> finalidade institucional (usada na auditoria de entrega).
-_TOOL_PURPOSE: dict[str, str] = {
-    "get_project_brief": AccessPurpose.PROJECT_BRIEF_READ.value,
-    "get_envelope_state": AccessPurpose.ENVELOPE_STATE_READ.value,
+# Campos estruturalmente permitidos por ferramenta, derivados do MESMO
+# ``inputSchema`` publicado (uma única definição para schema e validação).
+_ALLOWED_FIELDS: dict[str, frozenset[str]] = {
+    tool["name"]: frozenset(tool["inputSchema"]["properties"]) for tool in MCP_TOOLS
 }
+_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+    tool["name"]: tuple(tool["inputSchema"]["required"]) for tool in MCP_TOOLS
+}
+
+
+def _validate_structure(name: str, arguments: Any) -> str | None:
+    """Validação ESTRUTURAL dos argumentos (responsabilidade do adaptador).
+
+    Retorna uma mensagem de erro, ou ``None`` se a estrutura é válida. O
+    ``additionalProperties: false`` do schema não é imposto pelo SDK em
+    runtime, então a rejeição é feita aqui, antes de qualquer chamada à GA.
+    Não valida semântica (autenticação, autorização, regras de domínio): isso
+    pertence à GA. Nunca ecoa valores recebidos (podem ser credenciais).
+    """
+    if not isinstance(arguments, dict):
+        return "Argumentos devem ser um objeto."
+    if set(arguments) - _ALLOWED_FIELDS[name]:
+        return "Argumentos não declarados no schema da ferramenta."
+    for field in _REQUIRED_FIELDS[name]:
+        value = arguments.get(field)
+        if not isinstance(value, str) or not value:
+            return "project_id e request_id são obrigatórios."
+    for value in arguments.values():
+        if value is not None and not isinstance(value, str):
+            return "Argumentos devem ser strings."
+    return None
+
+
+def _build_tool_handlers(
+    ga: GovernedAccessLayer, raw_token: str
+) -> dict[str, Callable[[dict[str, Any]], Any]]:
+    """Dispatch EXPLÍCITO: cada ferramenta conhecida mapeia a um único handler.
+
+    Nomes ausentes deste dicionário nunca alcançam a GA (fail-closed); não há
+    fallback para o handler de outra ferramenta.
+    """
+
+    def _project_brief(arguments: dict[str, Any]) -> Any:
+        return ga.get_project_brief(
+            raw_token=raw_token,
+            project_id=arguments["project_id"],
+            request_id=arguments["request_id"],
+        )
+
+    def _envelope_state(arguments: dict[str, Any]) -> Any:
+        return ga.get_envelope_state(
+            raw_token=raw_token,
+            project_id=arguments["project_id"],
+            envelope_id=arguments.get("envelope_id"),
+            request_id=arguments["request_id"],
+        )
+
+    return {
+        "get_project_brief": _project_brief,
+        "get_envelope_state": _envelope_state,
+    }
+
 
 # Caminho padrão do banco SQLite, resolvido em runtime (ver ``_resolve_db_path``).
 _DEFAULT_DB_PATH = "data/cockpit.db"
@@ -287,10 +370,12 @@ def create_mcp_server() -> Any:
         ListToolsResult,
         TextContent,
         Tool,
+        ToolAnnotations,
     )
 
     raw_token = _load_startup_token()
     ga = _build_ga()
+    handlers = _build_tool_handlers(ga, raw_token)
 
     def _result(decision: Any, text: str | None = None) -> CallToolResult:
         if text is None:
@@ -307,8 +392,10 @@ def create_mcp_server() -> Any:
             tools=[
                 Tool(
                     name=tool["name"],
+                    title=tool["title"],
                     description=tool["description"],
                     inputSchema=tool["inputSchema"],
+                    annotations=ToolAnnotations(title=tool["title"], **tool["annotations"]),
                 )
                 for tool in MCP_TOOLS
             ]
@@ -317,11 +404,10 @@ def create_mcp_server() -> Any:
     async def _call_tool_handler(context: Any, params: Any) -> CallToolResult:
         name = params.name
         arguments = params.arguments or {}
-        project_id = arguments.get("project_id")
-        request_id = arguments.get("request_id")
-        envelope_id = arguments.get("envelope_id")
+        handler = handlers.get(name)
+        purpose = TOOL_PURPOSE_MAP.get(name)
 
-        if name not in _TOOL_PURPOSE:
+        if handler is None or purpose is None:
             # Ferramenta desconhecida: negação genérica (não revela se existe).
             return CallToolResult(
                 content=[
@@ -345,7 +431,8 @@ def create_mcp_server() -> Any:
                 isError=True,
             )
 
-        if not project_id or not request_id:
+        structural_error = _validate_structure(name, arguments)
+        if structural_error is not None:
             return CallToolResult(
                 content=[
                     TextContent(
@@ -356,9 +443,7 @@ def create_mcp_server() -> Any:
                                 "reason_code": "invalid_request",
                                 "policy": "local_only",
                                 "data": None,
-                                "metadata_minimal": {
-                                    "error": "project_id e request_id são obrigatórios."
-                                },
+                                "metadata_minimal": {"error": structural_error},
                             },
                             ensure_ascii=False,
                         ),
@@ -367,21 +452,10 @@ def create_mcp_server() -> Any:
                 isError=True,
             )
 
-        purpose = _TOOL_PURPOSE[name]
+        project_id = arguments["project_id"]
+        request_id = arguments["request_id"]
         try:
-            if name == "get_project_brief":
-                decision = ga.get_project_brief(
-                    raw_token=raw_token,
-                    project_id=project_id,
-                    request_id=request_id,
-                )
-            else:
-                decision = ga.get_envelope_state(
-                    raw_token=raw_token,
-                    project_id=project_id,
-                    envelope_id=envelope_id,
-                    request_id=request_id,
-                )
+            decision = handler(arguments)
         except AuditPersistenceError as exc:
             stub = _make_disclosure_decision_stub(
                 reason_code=exc.reason_code,
