@@ -355,7 +355,7 @@ def _build_ga() -> GovernedAccessLayer:
     return create_governed_access_layer(_resolve_db_path())
 
 
-def _decision_to_mcp_result(decision: Any, *, is_error: bool = False) -> dict[str, Any]:
+def _decision_to_mcp_result(decision: Any, *, is_error: bool | None = None) -> dict[str, Any]:
     """Converte uma ``DisclosureDecision`` em dicionário serializável para o
     ``structuredContent`` do MCP.
 

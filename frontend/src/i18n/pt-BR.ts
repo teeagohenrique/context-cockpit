@@ -49,6 +49,7 @@ export const ptBR = {
     collapseSidebar: "Recolher menu lateral",
     expandSidebar: "Expandir menu lateral",
     commandPaletteBtn: "Comando",
+    logoutBtn: "Encerrar sessão",
     appearance: "Aparência",
     mainAria: "Navegação principal",
     activeProjectAria: "Projeto Ativo",

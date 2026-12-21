@@ -31,13 +31,13 @@ interface Props {
   packages?: PackageRecord[];
   outcomes?: OutcomeRecord[];
   onNavigate?: (tab: "overview" | "graph" | "decision" | "package" | "outcomes") => void;
-  onCreateProject: (name: string, northStar: string) => Promise<void>;
+  onCreateProject: (name: string, northStar: string) => Promise<boolean | void>;
   onCreateStage: (
     title: string,
     objective: string,
     scope: string[],
     doneCriteria: string[]
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onCreateItem: (body: {
     item_type: "hard_fact" | "narrative_summary" | "constraint" | "acceptance_criterion";
     title: string;
@@ -363,7 +363,8 @@ export function ProjectOverview({
           onSubmit={async (e) => {
             e.preventDefault();
             if (!newPrjName.trim() || !newPrjStar.trim()) return;
-            await onCreateProject(newPrjName.trim(), newPrjStar.trim());
+            const ok = await onCreateProject(newPrjName.trim(), newPrjStar.trim());
+            if (ok === false) return;
             setNewPrjName("");
             setNewPrjStar("");
             setShowNewProject(false);
@@ -418,7 +419,8 @@ export function ProjectOverview({
               .split(",")
               .map((s) => s.trim())
               .filter(Boolean);
-            await onCreateStage(newStgTitle.trim(), newStgObj.trim(), scopes, []);
+            const ok = await onCreateStage(newStgTitle.trim(), newStgObj.trim(), scopes, []);
+            if (ok === false) return;
             setNewStgTitle("");
             setNewStgObj("");
             setNewStgScope("");
