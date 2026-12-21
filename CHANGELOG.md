@@ -2,6 +2,43 @@
 
 Todas as mudanças notáveis do **Cockpit de Contexto** (`context-cockpit`) são documentadas neste arquivo com base no histórico real da `main`.
 
+## [Hardening do Control Plane] — PR #40 (`f7ea9da`)
+
+Integrado na `main` em `f7ea9da` (commit `f8987d3`):
+
+- **38/38 rotas mutáveis/executáveis protegidas por `require_session`:** inclusão de `POST /api/harness/execute-python` (avaliada antes de `COCKPIT_HARNESS_ENABLED`), `POST /api/executions/{execution_id}/integration/reconcile` e todas as rotas `POST`/`PUT`/`PATCH`/`DELETE` em `app.py`, `l2_routes.py`, `l3_routes.py` e `evolution_routes.py`; remoção de chamada duplicada a `call_next` em `reject_cross_origin_writes`.
+- **`LocalSessionManager` obrigatório nos routers:** removido o fallback silencioso em `create_l2_router`, `create_l3_router` e `create_evolution_router`, exigindo a instância compartilhada da aplicação.
+- **Guarda introspectiva de rotas (`tests/test_session_auth.py`):** `_iter_effective_api_routes(app)` confronta as rotas descobertas com `EXPECTED_ROUTE_CLASSIFICATION` e valida `require_session`. Executada efetivamente com `fastapi==0.168.0` (local e CI); a versão mínima `0.115.12` da faixa declarada `>=0.115.12,<1.0` não foi executada.
+- **Frontend (`frontend/src/api.ts` e `ContextGraphView.tsx`):** `fetchWithSession` impõe `credentials: "include"` sem sobrescrita e lança `SessionAuthError` em HTTP `401`, com captura e exibição visível na confirmação de evidência.
+
+## [Etapa G — Compiled Context MCP] — PR #39 (`d98ca3b`)
+
+Integrado na `main` em `d98ca3b` (commits `f6c7ffc`, `4a50b90`):
+
+- **`get_compiled_context` V1:** disponibiliza contexto exclusivamente a partir de `Package` aprovado e congelado no SQLite (sem compilação ao vivo nem acesso a disco/Git), com verificação de integridade de snapshot/pacote e re-renderização do Markdown a partir do snapshot validado.
+- **`premise_manifest` e `drift` informativo:** anexa manifesto de premissas e indicador não autorizativo de divergência pós-aprovação (`drift_check_status`: `complete` / `unavailable`, `drift_detected`).
+- **`EgressPolicy.max_egress_bytes`:** cálculo determinístico de tamanho aplicado ao conteúdo serializado de `TextContent.text` nas respostas de `get_compiled_context`, com piso configurado de `2.048` bytes (`ge=2048`); não representa um limite sobre o frame JSON-RPC/stdio completo, não inclui o `structuredContent` duplicado e não se aplica uniformemente a todas as ferramentas MCP.
+
+## [Integridade de Evidências e Neutralização N3] — PR #38 (`3528b64`)
+
+Integrado na `main` em `3528b64` (commit `3e2a2c8`):
+
+- **Endurecimento de `neutralize_untrusted_tag` (`src/cockpit/export/renderer.py`):** cobertura idempotente para variantes com espaços, quebras de linha, atributos e barra adicional sem colisão entre `untrusted_skill` e `untrusted_skill_resource`.
+- **Separação epistêmica em evidências:** distinção explícita entre `hashState` (`hashed` / `unhashed`) e `verificationState` (`not_applicable`). Esta entrega substituiu a abordagem anterior da PR #17 (encerrada como substituída, não integrada).
+
+## [Etapa F — Governed Knowledge MCP] — PR #37 (`f58b055`)
+
+Integrado na `main` em `f58b055` (commits `5e54e91`, `90b6e22`, `1f06e32`):
+
+- **`get_governed_knowledge` V1:** consulta governada de `decisions`, `memories` e `evidence` sobre a Governed Access Layer, com `TOOL_PURPOSE_MAP` unificado, validação estrutural estrita, `ToolAnnotations` e auditoria em `mcp_audit_events`.
+- **Verificações C4/C5 e ressalva:** `pip-audit` sem vulnerabilidades conhecidas (C5) e smoke test de protocolo C4 validado via Python SDK sobre MCP stdio; a validação ponta a ponta com cliente agente real (ex.: OpenCode) permanece pendente.
+
+## [Etapas D–E — Governed Access Layer e MCP Inicial] — PR #36 (`39c94ef`)
+
+Integrado na `main` em `39c94ef` (`PRAGMA user_version = 21`):
+
+- **Governed Access Layer e servidor MCP stdio (`ADR-019`):** camada central de autorização, auditoria (`mcp_audit_events`, migration `021`) e adaptador fino MCP stdio com as ferramentas iniciais `get_project_brief` e `get_envelope_state`.
+
 ## [Etapa 6.4 (6.4A–D)] — 2026-12-18 (Observabilidade, Correlação e Métricas)
 
 Integrado na `main` em `2cdd5ff` (PR #33, `PRAGMA user_version = 20`):
