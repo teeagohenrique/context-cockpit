@@ -245,5 +245,6 @@ Supporting specifications and architectural records live in `docs/` (some intern
 - [Architecture Contracts](docs/architecture/CONTRACTS.md)
 - [Architecture Decision Records (ADRs)](docs/ADR/)
 - [ADR-019: Governed Access Layer & Cockpit Context MCP](docs/ADR/ADR-019-governed-access-layer-mcp.md)
+- [ADR-020: Autonomia Governada — Mandato, Execução, Verificação e Integração](docs/ADR/ADR-020-autonomia-governada.md)
 - [Security Policy](SECURITY.md)
 - [Contributing Guide](CONTRIBUTING.md)
