@@ -985,11 +985,11 @@ O humano permanece no comando sem precisar administrar cada detalhe.
 
 ---
 
-## 19. Matriz de maturidade — Estado pós-merge da Etapa 6.4 (`main` `2cdd5ff`, `PRAGMA user_version = 20`)
+## 19. Matriz de maturidade — Estado de implementação documentado após a Etapa G (`PRAGMA user_version = 21`)
 
 | Capacidade / Etapa | Estado atual | Evidência / Observação |
 | --- | --- | --- |
-| Núcleo SQLite (`BEGIN IMMEDIATE`, `user_version = 20`), Memória de Engenharia e Compilador Determinístico | **Implementado na `main`** | Infraestrutura central local-first a custo zero em `LOCAL_ONLY`; suíte backend com `487` itens (`485 passed, 2 skipped` no Windows) e `67` testes frontend |
+| Núcleo SQLite (`BEGIN IMMEDIATE`, `user_version = 21`), Memória de Engenharia e Compilador Determinístico | **Implementado na `main`** | Infraestrutura local-first; métricas de testes são consultadas nos workflows atuais, não congeladas neste documento |
 | Planejamento Controlado (`GoalPlan`), `MissionEnvelope` (append-only) e Isolamento/Integração de Workspace | **Implementado na `main`** | Fluxo governado em `l2_routes.py`, `l3_routes.py` e serviços L3 |
 | Execution Runtime Windows (`AppContainer`, `win_acl`, Win32 Job Objects) | **Implementado na `main` (Windows-only)** | Plataformas não-Windows retornam HTTP `503` intencional na rota de execução |
 | Governança N3 de Recursos e Skills | **Implementado na `main`** | `ADR-018`, validação por segmento/handle seguro e catálogo O1(a) |
@@ -997,7 +997,8 @@ O humano permanece no comando sem precisar administrar cada detalhe.
 | Entrega 5C — Validação Comparativa Local | **Pausado / Inconclusivo** | Pausado por limitação do ambiente local e ausência de resultados conclusivos |
 | Etapa 6.2 — `Agent Gateway` neutro, sessão local efêmera, `AgentProposalService` e `repo_root_guard` (PR #19, PR #20) | **Implementado na `main`** | Fluxo `proposal_only`, `human_confirmation_evidence = None` na sessão local, detecção de junctions/reparse points no Windows |
 | Etapa 6.3 — Governança de Egresso para Nuvem (PR #23, `user_version = 19`) | **Implementado na `main`** | Política *fail-closed* `LOCAL_ONLY` vs. `CLOUD_ALLOWLISTED`, exclusão física de `forbidden_paths`, Selo Real de uso único e auditoria append-only. **Risco residual documentado:** `OpenCodeAdapter` executa sem AppContainer nem bloqueio de rede em nível de SO (`opencode.json` `deny_all`, `_oc_work` vazio, `_build_minimal_env`, Win32 Job Object) |
-| Etapa 6.4 (6.4A–D) — Observabilidade, Correlação e Métricas (PR #33, `2cdd5ff`, `user_version = 20`) | **Implementado na `main`** | `proposal_attempts`, `run_skill_usages`, correlação `/propose` ↔ `/execute`, parser NDJSON *fail-closed*, `ObservabilitySummary` puro, `GET /observability`, sinais sem falso positivo e snapshots sem delta falso |
+| Etapa 6.4 (6.4A–D) — Observabilidade, Correlação e Métricas (PR #33) | **Implementado na `main`** | `proposal_attempts`, `run_skill_usages`, correlação `/propose` ↔ `/execute`, parser NDJSON *fail-closed*, `ObservabilitySummary` puro, `GET /observability`, sinais sem falso positivo e snapshots sem delta falso |
+| Etapa G — Governed Access Layer e MCP read-only (PR #39, `user_version = 21`) | **Implementado na `main`** | Quatro tools MCP read-only, acesso a contexto governado e pacote aprovado/congelado, autenticação/autorização, auditoria append-only e controles de disclosure; MCP não concede autorização de execução |
 
 ---
 
