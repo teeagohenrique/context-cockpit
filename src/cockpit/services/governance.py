@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-import os
+import hashlib
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -47,7 +47,15 @@ from cockpit.ingestion.manifest_scanner import (
 from cockpit.ingestion.manifest_scanner import scan_project_manifests as _scan_manifests
 from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
 from cockpit.services.compiler import ContextCompiler
-from cockpit.services.repo_root_guard import is_symlink_or_reparse_point
+from cockpit.services.repo_root_guard import (
+    RepoRootValidationError,
+    canonicalize_source_root_for_registration,
+    is_symlink_or_reparse_point,
+    read_regular_file_secure,
+    resolve_contained_path,
+)
+
+MAX_EVIDENCE_FILE_BYTES = 10_485_760  # 10 MiB para leitura de evidência local completa
 
 
 class GovernanceService:
@@ -233,14 +241,13 @@ class GovernanceService:
         """Resolve o caminho de uma evidência local garantindo contenção em source_root."""
         try:
             if ev.source_root:
-                root = Path(ev.source_root).resolve(strict=True)
-                path = (root / ev.locator).resolve(strict=True)
-                if not path.is_relative_to(root) or not path.is_file():
-                    return None
-                return path
+                resolved = resolve_contained_path(ev.source_root, ev.locator)
+                return resolved if resolved.is_file() else None
             path = Path(ev.locator)
+            if is_symlink_or_reparse_point(path):
+                return None
             return path if path.is_file() else None
-        except OSError:
+        except (RepoRootValidationError, OSError, ValueError):
             return None
 
     def verify_local_sources(self, project_id: str) -> ServiceResult[list[str]]:
@@ -267,7 +274,7 @@ class GovernanceService:
                 unverifiable_evidence_ids.append(ev.id)
             elif ev.selector and ev.excerpt_hash:
                 _, _, current_excerpt_hash = extract_manifest_selector_excerpt(
-                    path, ev.locator, ev.selector
+                    path, ev.locator, ev.selector, source_root=ev.source_root
                 )
                 source_changed = (current_excerpt_hash is None) or (
                     current_excerpt_hash != ev.excerpt_hash
@@ -278,8 +285,15 @@ class GovernanceService:
                     verified_evidence_ids.append(ev.id)
             else:
                 try:
-                    source_changed = compute_file_sha256(str(path)) != ev.content_hash
-                except OSError:
+                    if ev.source_root:
+                        raw_bytes = read_regular_file_secure(
+                            ev.source_root, ev.locator, max_bytes=MAX_EVIDENCE_FILE_BYTES
+                        )
+                        actual_hash = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+                    else:
+                        actual_hash = compute_file_sha256(str(path))
+                    source_changed = actual_hash != ev.content_hash
+                except (RepoRootValidationError, OSError, ValueError):
                     source_changed = True
                     unverifiable_evidence_ids.append(ev.id)
                 else:
@@ -394,7 +408,9 @@ class GovernanceService:
                 )
             if ev.selector and ev.excerpt_hash:
                 current_file_hash, current_excerpt, current_excerpt_hash = (
-                    extract_manifest_selector_excerpt(path, ev.locator, ev.selector)
+                    extract_manifest_selector_excerpt(
+                        path, ev.locator, ev.selector, source_root=ev.source_root
+                    )
                 )
                 if current_excerpt_hash is None:
                     return ServiceResult(
@@ -472,7 +488,7 @@ class GovernanceService:
                             },
                         )
                     _, current_excerpt, _ = extract_manifest_selector_excerpt(
-                        path, ev.locator, inferred_sel
+                        path, ev.locator, inferred_sel, source_root=ev.source_root
                     )
                     if current_excerpt != orig_excerpt:
                         return ServiceResult(
@@ -490,8 +506,14 @@ class GovernanceService:
                             },
                         )
                 try:
-                    current_file_hash = compute_file_sha256(str(path))
-                except OSError:
+                    if ev.source_root:
+                        raw_bytes = read_regular_file_secure(
+                            ev.source_root, ev.locator, max_bytes=MAX_EVIDENCE_FILE_BYTES
+                        )
+                        current_file_hash = f"sha256:{hashlib.sha256(raw_bytes).hexdigest()}"
+                    else:
+                        current_file_hash = compute_file_sha256(str(path))
+                except (RepoRootValidationError, OSError, ValueError):
                     return ServiceResult(
                         status=ServiceStatus.CONFLICT,
                         message=f"Não foi possível ler '{ev.locator}' para revalidação.",
@@ -1104,13 +1126,12 @@ class GovernanceService:
                 details={"findings": rules},
             )
         try:
-            candidate = Path(os.path.normpath(raw_str))
-            if is_symlink_or_reparse_point(candidate):
-                return ServiceResult(
-                    status=ServiceStatus.INVALID_INPUT,
-                    message="A pasta raiz autorizada não pode ser um symlink ou reparse point.",
-                )
-            resolved = candidate.resolve(strict=True)
+            resolved = canonicalize_source_root_for_registration(raw_str)
+        except RepoRootValidationError as exc:
+            return ServiceResult(
+                status=ServiceStatus.INVALID_INPUT,
+                message=str(exc),
+            )
         except FileNotFoundError:
             return ServiceResult(
                 status=ServiceStatus.INVALID_INPUT,
@@ -1125,11 +1146,6 @@ class GovernanceService:
             return ServiceResult(
                 status=ServiceStatus.INVALID_INPUT,
                 message=f"Caminho inválido ou inacessível: {raw_str}",
-            )
-        if not resolved.is_dir():
-            return ServiceResult(
-                status=ServiceStatus.INVALID_INPUT,
-                message=f"O caminho informado não é um diretório: {raw_str}",
             )
         updated = self.repo.update_project_source_root(project_id, str(resolved))
         return ServiceResult(
