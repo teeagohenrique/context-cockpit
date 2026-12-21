@@ -159,7 +159,9 @@ describe("PlanningView", () => {
     renderView();
     await screen.findByRole("heading", { name: "Refatorar camada de autenticação" });
 
-    fireEvent.click(screen.getByRole("button", { name: /Validar envelope \(DRAFT -> VALIDATED\)/i }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Validar envelope \(DRAFT -> VALIDATED\)/i })
+    );
 
     await waitFor(() => expect(mocks.validateEnvelope).toHaveBeenCalledWith("env_1", "validator"));
   });
