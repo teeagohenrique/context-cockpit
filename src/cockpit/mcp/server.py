@@ -42,6 +42,7 @@ from cockpit.access.governed_access import (
     TOOL_PURPOSE_MAP,
     AuditPersistenceError,
     GovernedAccessLayer,
+    serialize_disclosure_decision,
 )
 from cockpit.access.models import (
     AuditDecision,
@@ -74,7 +75,15 @@ _READ_ONLY_TOOL_HINTS: dict[str, bool] = {
     "openWorldHint": False,
 }
 
-# Ferramentas expostas pelo adaptador MCP (exatamente três, read-only).
+# ``get_compiled_context`` omite ``idempotentHint`` explicitamente por gerar
+# registro append-only em ``mcp_audit_events`` a cada chamada (ADR-019, Seção 10).
+_COMPILED_CONTEXT_TOOL_HINTS: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "openWorldHint": False,
+}
+
+# Ferramentas expostas pelo adaptador MCP (exatamente quatro, read-only nos dados de domínio).
 # A fonte única de verdade ferramenta -> finalidade é ``TOOL_PURPOSE_MAP`` (GA);
 # o adaptador não mantém mapa próprio.
 MCP_TOOLS: list[dict[str, Any]] = [
@@ -157,6 +166,40 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["project_id", "request_id", "kind"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_compiled_context",
+        "title": "Get Compiled Context",
+        "description": (
+            "Retorna contexto compilado a partir de um Package aprovado e congelado no "
+            "SQLite, com re-renderização verificada, premise_manifest e drift informativo, "
+            "sob políticas da GA. Read-only nos dados de domínio; gera registro "
+            "append-only em mcp_audit_events."
+        ),
+        "annotations": _COMPILED_CONTEXT_TOOL_HINTS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "string",
+                    "description": "Identificador do projeto dentro do escopo autorizado.",
+                },
+                "request_id": {
+                    "type": "string",
+                    "description": "Identificador de correlação da requisição.",
+                },
+                "envelope_id": {
+                    "type": "string",
+                    "description": "Identificador do MissionEnvelope autorizado (mutuamente exclusivo com package_id).",
+                },
+                "package_id": {
+                    "type": "string",
+                    "description": "Identificador direto do Package aprovado (mutuamente exclusivo com envelope_id).",
+                },
+            },
+            "required": ["project_id", "request_id"],
             "additionalProperties": False,
         },
     },
@@ -251,10 +294,20 @@ def _build_tool_handlers(
             request_id=arguments["request_id"],
         )
 
+    def _compiled_context(arguments: dict[str, Any]) -> Any:
+        return ga.get_compiled_context(
+            raw_token=raw_token,
+            project_id=arguments["project_id"],
+            request_id=arguments["request_id"],
+            envelope_id=arguments.get("envelope_id"),
+            package_id=arguments.get("package_id"),
+        )
+
     return {
         "get_project_brief": _project_brief,
         "get_envelope_state": _envelope_state,
         "get_governed_knowledge": _governed_knowledge,
+        "get_compiled_context": _compiled_context,
     }
 
 
@@ -308,17 +361,7 @@ def _decision_to_mcp_result(decision: Any, *, is_error: bool = False) -> dict[st
 
     Nunca inclui o token bruto. Quando ``allowed`` é False, ``data`` é None.
     """
-    return {
-        "allowed": decision.allowed,
-        "reason_code": decision.reason_code,
-        "policy": decision.policy,
-        "data": decision.data,
-        "metadata_minimal": getattr(decision, "metadata_minimal", {}) or {},
-        "project_id": getattr(decision, "project_id", None),
-        "tool": getattr(decision, "tool", None),
-        "purpose": getattr(decision, "purpose", None),
-        "is_error": is_error,
-    }
+    return serialize_disclosure_decision(decision, is_error=is_error)
 
 
 def _make_disclosure_decision_stub(

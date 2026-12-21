@@ -42,6 +42,7 @@ class AccessPurpose(StrEnum):
     PROJECT_BRIEF_READ = "project_brief_read"
     ENVELOPE_STATE_READ = "envelope_state_read"
     GOVERNED_KNOWLEDGE_READ = "governed_knowledge_read"
+    COMPILED_CONTEXT_READ = "compiled_context_read"
 
 
 class AuditEventType(StrEnum):

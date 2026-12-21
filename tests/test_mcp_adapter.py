@@ -34,7 +34,12 @@ from cockpit.domain.models import Project
 from cockpit.mcp import server as mcp_server
 
 SERVER_PY = Path(mcp_server.__file__)
-TOOL_NAMES = ("get_project_brief", "get_envelope_state", "get_governed_knowledge")
+TOOL_NAMES = (
+    "get_project_brief",
+    "get_envelope_state",
+    "get_governed_knowledge",
+    "get_compiled_context",
+)
 EXTRA_KEYS = ("extra", "token", "raw_token")
 
 EXPECTED_HINTS = {
@@ -43,10 +48,21 @@ EXPECTED_HINTS = {
     "idempotentHint": True,
     "openWorldHint": False,
 }
+EXPECTED_HINTS_BY_TOOL = {
+    "get_project_brief": EXPECTED_HINTS,
+    "get_envelope_state": EXPECTED_HINTS,
+    "get_governed_knowledge": EXPECTED_HINTS,
+    "get_compiled_context": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "openWorldHint": False,
+    },
+}
 EXPECTED_TITLES = {
     "get_project_brief": "Resumo do projeto",
     "get_envelope_state": "Estado do envelope de missão",
     "get_governed_knowledge": "Conhecimento institucional governado",
+    "get_compiled_context": "Get Compiled Context",
 }
 
 
@@ -54,6 +70,8 @@ def _valid_args(tool_name: str) -> dict[str, Any]:
     base: dict[str, Any] = {"project_id": "p", "request_id": "r"}
     if tool_name == "get_governed_knowledge":
         base["kind"] = "decisions"
+    elif tool_name == "get_compiled_context":
+        base["package_id"] = "pkg_1"
     return base
 
 
@@ -160,6 +178,18 @@ def test_cada_ferramenta_e_encaminhada_somente_ao_seu_metodo_da_ga() -> None:
     )
     ga.get_project_brief.assert_not_called()
     ga.get_envelope_state.assert_not_called()
+    ga.get_compiled_context.assert_not_called()
+
+    ga.reset_mock()
+    handlers["get_compiled_context"](
+        {"project_id": "p", "request_id": "r", "package_id": "pkg_1"}
+    )
+    ga.get_compiled_context.assert_called_once_with(
+        raw_token="tok", project_id="p", request_id="r", envelope_id=None, package_id="pkg_1"
+    )
+    ga.get_project_brief.assert_not_called()
+    ga.get_envelope_state.assert_not_called()
+    ga.get_governed_knowledge.assert_not_called()
 
 
 @pytest.mark.anyio
@@ -344,10 +374,14 @@ async def test_tools_list_expoe_title_e_annotations_exatas_nas_duas_ferramentas(
         assert annotations.title == EXPECTED_TITLES[nome]
         assert annotations.read_only_hint is True
         assert annotations.destructive_hint is False
-        assert annotations.idempotent_hint is True
+        expected = EXPECTED_HINTS_BY_TOOL[nome]
+        if "idempotentHint" in expected:
+            assert annotations.idempotent_hint is True
+        else:
+            assert annotations.idempotent_hint is None
         assert annotations.open_world_hint is False
         dumped = annotations.model_dump(by_alias=True, exclude_none=True)
-        assert {k: dumped[k] for k in EXPECTED_HINTS} == EXPECTED_HINTS
+        assert {k: dumped[k] for k in expected} == expected
 
 
 @pytest.mark.anyio
