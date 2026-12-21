@@ -834,13 +834,31 @@ export function ContextGraphView({
                     </span>
                   </div>
                   <div className="rounded-md border border-borderSubtle bg-canvas p-2">
-                    <span className="block text-[10px] text-ink-muted">{t.graph.verification}</span>
-                    <span className="font-medium text-ink-primary">
-                      {humanVerification(selectedNode.verificationState)}
-                    </span>
-                    <span className="mt-1 block text-[10px] leading-snug text-ink-muted">
-                      {t.graph.verificationHint}
-                    </span>
+                    {selectedNode.nodeType === "evidence" && selectedNode.hashState ? (
+                      <>
+                        <span className="block text-[10px] text-ink-muted">
+                          {t.graph.hashState}
+                        </span>
+                        <span className="font-medium text-ink-primary">
+                          {t.graph.hashStateValues[selectedNode.hashState]}
+                        </span>
+                        <span className="mt-1 block text-[10px] leading-snug text-ink-muted">
+                          {t.graph.hashStateHint}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span className="block text-[10px] text-ink-muted">
+                          {t.graph.verification}
+                        </span>
+                        <span className="font-medium text-ink-primary">
+                          {humanVerification(selectedNode.verificationState)}
+                        </span>
+                        <span className="mt-1 block text-[10px] leading-snug text-ink-muted">
+                          {t.graph.verificationHint}
+                        </span>
+                      </>
+                    )}
                   </div>
                 </div>
 

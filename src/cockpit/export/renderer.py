@@ -47,17 +47,23 @@ class CharDiv4Estimator:
         return max(1, math.ceil(len(text) / 4))
 
 
-_UNTRUSTED_SKILL_CLOSE_RE = re.compile(r"</untrusted_skill>", re.IGNORECASE)
-_UNTRUSTED_RESOURCE_CLOSE_RE = re.compile(r"</untrusted_skill_resource>", re.IGNORECASE)
+def _compile_closing_tag_pattern(tag_name: str) -> re.Pattern[str]:
+    """Compila regex para fechamentos de ``tag_name`` sem colisão de prefixo."""
+    return re.compile(rf"</\s*{re.escape(tag_name)}(?:[\s/][^>]*)?>", re.IGNORECASE)
+
+
+_UNTRUSTED_SKILL_CLOSE_RE = _compile_closing_tag_pattern("untrusted_skill")
+_UNTRUSTED_RESOURCE_CLOSE_RE = _compile_closing_tag_pattern("untrusted_skill_resource")
 
 
 def neutralize_untrusted_tag(text: str, tag_name: str) -> str:
-    """Neutraliza fechamentos da tag delimitadora de forma case-insensitive."""
+    """Neutraliza fechamentos da tag delimitadora de forma idempotente e case-insensitive."""
     if tag_name == "untrusted_skill":
-        return _UNTRUSTED_SKILL_CLOSE_RE.sub("&lt;/untrusted_skill&gt;", text)
-    if tag_name == "untrusted_skill_resource":
-        return _UNTRUSTED_RESOURCE_CLOSE_RE.sub("&lt;/untrusted_skill_resource&gt;", text)
-    pattern = re.compile(re.escape(f"</{tag_name}>"), re.IGNORECASE)
+        pattern = _UNTRUSTED_SKILL_CLOSE_RE
+    elif tag_name == "untrusted_skill_resource":
+        pattern = _UNTRUSTED_RESOURCE_CLOSE_RE
+    else:
+        pattern = _compile_closing_tag_pattern(tag_name)
     return pattern.sub(f"&lt;/{tag_name}&gt;", text)
 
 

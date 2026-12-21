@@ -104,6 +104,13 @@ export const en = {
     situationHint: "Human authorization — changes when you click Approve, Review, or Revoke.",
     verification: "Verification",
     verificationHint: "Technical proof via evidence or test — unchanged by human approval.",
+    hashState: "Source hash",
+    hashStateValues: {
+      hashed: "SHA-256 hash recorded",
+      unhashed: "No hash recorded",
+    },
+    hashStateHint:
+      "Only indicates whether a SHA-256 hash is recorded for future comparison — does not validate the current file or verify content.",
     reasonLabel: "Why included or excluded",
     contentLabel: "Content",
     rawJson: "Raw data (JSON)",
