@@ -253,7 +253,6 @@ class MissionExecutorService:
         effective_egress_policy = self._resolve_and_validate_egress_policy(
             envelope,
             egress_policy,
-            proposal_attempt_id=clean_attempt_id,
         )
 
         matched_primary = self._match_allowed_command(
@@ -633,10 +632,12 @@ class MissionExecutorService:
         self,
         envelope: MissionEnvelope,
         egress_policy: EgressPolicy | None,
-        *,
-        proposal_attempt_id: str | None = None,
     ) -> EgressPolicy:
-        """Determina o modo de egresso a partir da verdade persistida da missão e rejeita divergências."""
+        """Determina o modo de egresso a partir das fontes que governam o Fluxo 2 e rejeita divergências.
+
+        Nota: ``proposal_attempt_id`` representa proveniência de proposta do Fluxo 1 (que pode ter
+        usado ``cloud_allowlisted`` para gerar a proposta) e não governa o egresso local do Fluxo 2.
+        """
         mandated_modes: set[EgressMode] = set()
 
         if envelope.execution_policy_id is not None:
@@ -669,37 +670,6 @@ class MissionExecutorService:
                 for row in auth_rows
             ):
                 mandated_modes.add(EgressMode.CLOUD_ALLOWLISTED)
-
-            if proposal_attempt_id is not None:
-                att_row = conn.execute(
-                    "SELECT egress_mode FROM proposal_attempts WHERE attempt_id = ?;",
-                    (proposal_attempt_id,),
-                ).fetchone()
-                if att_row is not None and att_row["egress_mode"] is not None:
-                    att_mode = str(att_row["egress_mode"]).strip()
-                    if att_mode == EgressMode.CLOUD_ALLOWLISTED.value:
-                        mandated_modes.add(EgressMode.CLOUD_ALLOWLISTED)
-                    elif att_mode == EgressMode.LOCAL_ONLY.value:
-                        mandated_modes.add(EgressMode.LOCAL_ONLY)
-                    elif att_mode:
-                        raise ExecutionPreconditionError(
-                            f"egress_mode desconhecido na tentativa vinculada: {att_mode!r}."
-                        )
-
-                dec_rows = conn.execute(
-                    "SELECT DISTINCT mode FROM egress_decisions WHERE envelope_id = ? AND execution_ref = ? AND allowed = 1;",
-                    (envelope.id, proposal_attempt_id),
-                ).fetchall()
-                for row in dec_rows:
-                    mode_val = (row["mode"] or "").strip()
-                    if mode_val == EgressMode.CLOUD_ALLOWLISTED.value:
-                        mandated_modes.add(EgressMode.CLOUD_ALLOWLISTED)
-                    elif mode_val == EgressMode.LOCAL_ONLY.value:
-                        mandated_modes.add(EgressMode.LOCAL_ONLY)
-                    elif mode_val:
-                        raise ExecutionPreconditionError(
-                            f"Modo de egresso persistido desconhecido para o envelope: {mode_val!r}."
-                        )
 
         if len(mandated_modes) > 1:
             raise ExecutionPreconditionError(
