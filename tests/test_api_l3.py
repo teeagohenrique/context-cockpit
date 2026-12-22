@@ -662,3 +662,246 @@ def test_l3_repo_root_validation_rejects_escape_outside_root_and_symlinks(
             ).status_code
             == 422
         )
+
+
+def test_l3_reconcile_rejects_untrusted_repo_root_without_side_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cockpit.services.workspace_integration as wi_mod
+    from cockpit.services.workspace_integration import WorkspaceIntegrationService
+
+    ids = _seed_l3_fixture(tmp_path / "http_reconcile_guard")
+    outside_dir = tmp_path / "outside_repo_http"
+    _init_git_repo(outside_dir)
+    repo_path = Path(ids["repo_root"])
+    missing_dir = repo_path / "does_not_exist"
+    traversal_path = str(repo_path / ".." / "outside_repo_http")
+
+    monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+    monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+
+    app = create_app(ids["db_path"])
+    repo = CockpitRepository(Database(ids["db_path"]))
+    app.state.l3_executor = MissionExecutorService(repo, harness_runner=_fake_runner(tmp_path))
+
+    with _auth_client(app) as client:
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+            ).status_code
+            == 200
+        )
+        exec_res = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/execute",
+            json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+        )
+        assert exec_res.status_code == 200
+        exec_id = exec_res.json()["id"]
+
+        assert (
+            client.post(
+                f"/api/executions/{exec_id}/integrate",
+                json={
+                    "action": "hold_for_review",
+                    "decided_by": "lead",
+                    "rationale": "Hold inicial",
+                },
+            ).status_code
+            == 200
+        )
+        with repo.db.transaction() as conn:
+            conn.execute(
+                "UPDATE workspace_integrations SET status = 'applying' WHERE execution_id = ?",
+                (exec_id,),
+            )
+
+        # Integração inexistente -> 404
+        assert (
+            client.post(
+                "/api/executions/exe_missing/integration/reconcile",
+                json={"repo_root": ids["repo_root"]},
+            ).status_code
+            == 404
+        )
+
+        # Symlink apontando para fora de source_root
+        link_path = repo_path / "escape_http_link"
+        created_real_symlink = False
+        try:
+            os.symlink(outside_dir, link_path, target_is_directory=True)
+            created_real_symlink = True
+        except OSError:
+            link_path.mkdir(exist_ok=True)
+            orig_is_symlink = Path.is_symlink
+            monkeypatch.setattr(
+                Path,
+                "is_symlink",
+                lambda self: True if self.name == "escape_http_link" else orig_is_symlink(self),
+            )
+
+        def _forbid_git(*args, **kwargs):
+            raise AssertionError(f"_run_git não deveria ser chamado: {args}")
+
+        def _forbid_svc_reconcile(*args, **kwargs):
+            raise AssertionError("reconcile_integration não deveria ser chamado pela rota")
+
+        monkeypatch.setattr(wi_mod, "_run_git", _forbid_git)
+        monkeypatch.setattr(
+            WorkspaceIntegrationService, "reconcile_integration", _forbid_svc_reconcile
+        )
+
+        before_rec = repo.get_workspace_integration_by_execution(exec_id)
+        before_events = repo.list_workspace_integration_events(exec_id)
+        assert before_rec is not None
+        assert before_rec.status.value == "applying"
+
+        for bad_path in (
+            str(missing_dir),
+            str(outside_dir),
+            traversal_path,
+            str(link_path),
+            "",
+            "   ",
+        ):
+            res = client.post(
+                f"/api/executions/{exec_id}/integration/reconcile",
+                json={"repo_root": bad_path},
+            )
+            assert res.status_code == 422
+
+            after_rec = repo.get_workspace_integration_by_execution(exec_id)
+            after_events = repo.list_workspace_integration_events(exec_id)
+            assert after_rec is not None
+            assert after_rec.model_dump() == before_rec.model_dump()
+            assert len(after_events) == len(before_events)
+
+        if not created_real_symlink:
+            monkeypatch.undo()
+            monkeypatch.setattr(wi_mod, "_run_git", _forbid_git)
+            monkeypatch.setattr(
+                WorkspaceIntegrationService, "reconcile_integration", _forbid_svc_reconcile
+            )
+
+        # source_root=None com raiz informada -> 422 sem serviço e sem mutação
+        with repo.db.transaction() as conn:
+            conn.execute(
+                "UPDATE projects SET source_root = NULL WHERE id = ?",
+                (ids["project_id"],),
+            )
+        res_null_src = client.post(
+            f"/api/executions/{exec_id}/integration/reconcile",
+            json={"repo_root": ids["repo_root"]},
+        )
+        assert res_null_src.status_code == 422
+        after_rec_null = repo.get_workspace_integration_by_execution(exec_id)
+        after_events_null = repo.list_workspace_integration_events(exec_id)
+        assert after_rec_null is not None
+        assert after_rec_null.model_dump() == before_rec.model_dump()
+        assert len(after_events_null) == len(before_events)
+
+
+def test_l3_reconcile_preserves_valid_and_null_repo_root_behaviors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _setup_applying_exec(sub: Path):
+        ids = _seed_l3_fixture(sub)
+        monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+        monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
+        monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(sub / "python.exe"))
+        monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(sub / "sandbox"))
+        app = create_app(ids["db_path"])
+        repo = CockpitRepository(Database(ids["db_path"]))
+        app.state.l3_executor = MissionExecutorService(repo, harness_runner=_fake_runner(sub))
+        return ids, app, repo
+
+    # 1. Raiz válida dentro de source_root com working tree limpa -> held
+    ids1, app1, repo1 = _setup_applying_exec(tmp_path / "valid_clean")
+    with _auth_client(app1) as c1:
+        assert (
+            c1.post(
+                f"/api/envelopes/{ids1['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids1["dec_ok_id"]},
+            ).status_code
+            == 200
+        )
+        exec_id1 = c1.post(
+            f"/api/envelopes/{ids1['env_val_id']}/execute",
+            json={"repo_root": ids1["repo_root"], "python_args": ["-c", "pass"]},
+        ).json()["id"]
+        c1.post(
+            f"/api/executions/{exec_id1}/integrate",
+            json={"action": "hold_for_review", "decided_by": "lead", "rationale": "Hold"},
+        )
+        with repo1.db.transaction() as conn:
+            conn.execute(
+                "UPDATE workspace_integrations SET status = 'applying' WHERE execution_id = ?",
+                (exec_id1,),
+            )
+        r_clean = c1.post(
+            f"/api/executions/{exec_id1}/integration/reconcile",
+            json={"repo_root": ids1["repo_root"]},
+        )
+        assert r_clean.status_code == 200
+        assert r_clean.json()["integration"]["status"] == "held"
+
+    # 2. Raiz válida com HEAD divergente -> outcome_unknown
+    ids2, app2, repo2 = _setup_applying_exec(tmp_path / "valid_diverged")
+    with _auth_client(app2) as c2:
+        c2.post(
+            f"/api/envelopes/{ids2['env_val_id']}/authorize",
+            json={"authorized_by": "lead", "authorization_ref": ids2["dec_ok_id"]},
+        )
+        exec_id2 = c2.post(
+            f"/api/envelopes/{ids2['env_val_id']}/execute",
+            json={"repo_root": ids2["repo_root"], "python_args": ["-c", "pass"]},
+        ).json()["id"]
+        c2.post(
+            f"/api/executions/{exec_id2}/integrate",
+            json={"action": "hold_for_review", "decided_by": "lead", "rationale": "Hold"},
+        )
+        (Path(ids2["repo_root"]) / "README.md").write_text("# Diverged\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=ids2["repo_root"], check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "diverge"], cwd=ids2["repo_root"], check=True, capture_output=True)
+        with repo2.db.transaction() as conn:
+            conn.execute(
+                "UPDATE workspace_integrations SET status = 'applying' WHERE execution_id = ?",
+                (exec_id2,),
+            )
+        r_div = c2.post(
+            f"/api/executions/{exec_id2}/integration/reconcile",
+            json={"repo_root": ids2["repo_root"]},
+        )
+        assert r_div.status_code == 200
+        assert r_div.json()["integration"]["status"] == "outcome_unknown"
+
+    # 3. repo_root omitido (sem body) e repo_root=null -> outcome_unknown
+    for idx, payload in enumerate((None, {"repo_root": None})):
+        ids_n, app_n, repo_n = _setup_applying_exec(tmp_path / f"null_case_{idx}")
+        with _auth_client(app_n) as c_n:
+            c_n.post(
+                f"/api/envelopes/{ids_n['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids_n["dec_ok_id"]},
+            )
+            exec_id_n = c_n.post(
+                f"/api/envelopes/{ids_n['env_val_id']}/execute",
+                json={"repo_root": ids_n["repo_root"], "python_args": ["-c", "pass"]},
+            ).json()["id"]
+            c_n.post(
+                f"/api/executions/{exec_id_n}/integrate",
+                json={"action": "hold_for_review", "decided_by": "lead", "rationale": "Hold"},
+            )
+            with repo_n.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE workspace_integrations SET status = 'applying' WHERE execution_id = ?",
+                    (exec_id_n,),
+                )
+            r_null = (
+                c_n.post(f"/api/executions/{exec_id_n}/integration/reconcile")
+                if payload is None
+                else c_n.post(f"/api/executions/{exec_id_n}/integration/reconcile", json=payload)
+            )
+            assert r_null.status_code == 200
+            assert r_null.json()["integration"]["status"] == "outcome_unknown"

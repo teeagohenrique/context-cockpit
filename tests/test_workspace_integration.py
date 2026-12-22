@@ -52,7 +52,15 @@ def _init_git_repo(repo_dir: Path) -> str:
 def _seed_completed_execution(tmp_path: Path) -> tuple[Database, CockpitRepository, Path, str, str]:
     db = Database(tmp_path / "int.db")
     repo = CockpitRepository(db)
-    project = repo.create_project(Project(name="Integration", north_star="Governed patch apply"))
+    repo_root = tmp_path / "main_repo"
+    head_sha = _init_git_repo(repo_root)
+    project = repo.create_project(
+        Project(
+            name="Integration",
+            north_star="Governed patch apply",
+            source_root=str(repo_root),
+        )
+    )
     stage = repo.create_stage(
         Stage(
             project_id=project.id,
@@ -71,8 +79,6 @@ def _seed_completed_execution(tmp_path: Path) -> tuple[Database, CockpitReposito
             lifecycle_state=LifecycleState.APPROVED,
         )
     )
-    repo_root = tmp_path / "main_repo"
-    head_sha = _init_git_repo(repo_root)
 
     env_svc = MissionEnvelopeService(repo)
     env = env_svc.create_envelope(
@@ -509,3 +515,141 @@ def test_interrupted_apply_recovery_partial_failure_and_decision_transitions(
             decided_by="lead",
             rationale="Hold após APPLIED",
         )
+
+
+def test_reconcile_integration_rejects_untrusted_repo_root_without_side_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    import cockpit.services.workspace_integration as wi_mod
+
+    db, repo, repo_root, exec_id, _sha = _seed_completed_execution(tmp_path / "svc_guard")
+    svc = WorkspaceIntegrationService(repo)
+    svc.decide_and_integrate(
+        exec_id,
+        action=IntegrationDecisionAction.HOLD_FOR_REVIEW,
+        decided_by="lead",
+        rationale="Hold inicial",
+    )
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE workspace_integrations SET status = 'apply_failed' WHERE execution_id = ?",
+            (exec_id,),
+        )
+
+    outside_repo = tmp_path / "outside_repo"
+    _init_git_repo(outside_repo)
+    missing_dir = repo_root / "missing_subdir"
+    traversal_dir = repo_root / ".." / "outside_repo"
+
+    symlink_outside = repo_root / "escape_link"
+    created_symlink = False
+    try:
+        os.symlink(outside_repo, symlink_outside, target_is_directory=True)
+        created_symlink = True
+    except OSError:
+        symlink_outside.mkdir(exist_ok=True)
+        orig_is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self.name == "escape_link" else orig_is_symlink(self),
+        )
+
+    def _forbid_git(*args, **kwargs):
+        raise AssertionError(f"_run_git não deveria ser chamado para raiz inválida: {args}")
+
+    monkeypatch.setattr(wi_mod, "_run_git", _forbid_git)
+
+    before_rec, before_events = svc.get_integration_state(exec_id)
+    assert before_rec is not None
+    assert before_rec.status == IntegrationStatus.APPLY_FAILED
+
+    invalid_inputs: list[object] = [
+        missing_dir,
+        outside_repo,
+        traversal_dir,
+        symlink_outside,
+        "",
+        "   ",
+    ]
+    for bad_root in invalid_inputs:
+        with pytest.raises(IntegrationValidationError):
+            svc.reconcile_integration(exec_id, repo_root=bad_root)  # type: ignore[arg-type]
+
+        after_rec, after_events = svc.get_integration_state(exec_id)
+        assert after_rec is not None
+        assert after_rec.model_dump() == before_rec.model_dump()
+        assert after_rec.status == IntegrationStatus.APPLY_FAILED
+        assert len(after_events) == len(before_events)
+
+    if not created_symlink:
+        monkeypatch.undo()
+        monkeypatch.setattr(wi_mod, "_run_git", _forbid_git)
+
+    # source_root=None com repo_root informado deve rejeitar sem Git nem mutação
+    with db.transaction() as conn:
+        conn.execute("UPDATE projects SET source_root = NULL WHERE id = ?", (before_rec.project_id,))
+    with pytest.raises(IntegrationValidationError):
+        svc.reconcile_integration(exec_id, repo_root=repo_root)
+    after_rec_null, after_events_null = svc.get_integration_state(exec_id)
+    assert after_rec_null is not None
+    assert after_rec_null.model_dump() == before_rec.model_dump()
+    assert len(after_events_null) == len(before_events)
+
+
+def test_reconcile_integration_preserves_valid_and_none_behaviors(tmp_path: Path) -> None:
+    # 0. Raiz válida dentro de source_root com working tree limpa -> HELD
+    db0, repo0, repo_root0, exec_id0, _sha0 = _seed_completed_execution(tmp_path / "valid_clean")
+    svc0 = WorkspaceIntegrationService(repo0)
+    svc0.decide_and_integrate(
+        exec_id0,
+        action=IntegrationDecisionAction.HOLD_FOR_REVIEW,
+        decided_by="lead",
+        rationale="Hold",
+    )
+    with db0.transaction() as conn:
+        conn.execute(
+            "UPDATE workspace_integrations SET status = 'applying' WHERE execution_id = ?",
+            (exec_id0,),
+        )
+    rec0, _ = svc0.reconcile_integration(exec_id0, repo_root=repo_root0)
+    assert rec0.status == IntegrationStatus.HELD
+
+    # 1. Raiz válida com HEAD divergente -> OUTCOME_UNKNOWN
+    db1, repo1, repo_root1, exec_id1, _sha1 = _seed_completed_execution(tmp_path / "divergent_head")
+    svc1 = WorkspaceIntegrationService(repo1)
+    svc1.decide_and_integrate(
+        exec_id1,
+        action=IntegrationDecisionAction.HOLD_FOR_REVIEW,
+        decided_by="lead",
+        rationale="Hold",
+    )
+    (repo_root1 / "README.md").write_text("# Diverged\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo_root1, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "diverge"], cwd=repo_root1, check=True, capture_output=True)
+    with db1.transaction() as conn:
+        conn.execute(
+            "UPDATE workspace_integrations SET status = 'applying' WHERE execution_id = ?",
+            (exec_id1,),
+        )
+    rec1, _ = svc1.reconcile_integration(exec_id1, repo_root=repo_root1)
+    assert rec1.status == IntegrationStatus.OUTCOME_UNKNOWN
+
+    # 2. repo_root=None -> OUTCOME_UNKNOWN sem inspeção local
+    db2, repo2, _repo_root2, exec_id2, _sha2 = _seed_completed_execution(tmp_path / "none_root")
+    svc2 = WorkspaceIntegrationService(repo2)
+    svc2.decide_and_integrate(
+        exec_id2,
+        action=IntegrationDecisionAction.HOLD_FOR_REVIEW,
+        decided_by="lead",
+        rationale="Hold",
+    )
+    with db2.transaction() as conn:
+        conn.execute(
+            "UPDATE workspace_integrations SET status = 'apply_failed' WHERE execution_id = ?",
+            (exec_id2,),
+        )
+    rec2, _ = svc2.reconcile_integration(exec_id2, repo_root=None)
+    assert rec2.status == IntegrationStatus.OUTCOME_UNKNOWN
