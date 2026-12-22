@@ -259,3 +259,11 @@ Esta ADR não especifica telas ou componentes de UI, mas congela os contratos qu
 2. **Permitir transição livre de saída de `OUTCOME_UNKNOWN` para `HELD`:** Rejeitada pelo risco de reaplicação dupla de patches parcialmente aplicados; substituída por recuperação baseada em evidências e confirmação humana.
 3. **Executar checks no mesmo AppContainer ou sem copiar o workspace:** Rejeitada; o mesmo container mistura executor e verificador, e o container vazio atual impede verificar o código produzido.
 4. **Aceitar `python.exe` como sinônimo de comando seguro sem validar `argv`:** Rejeitada porque `python -I -c` executa código dinâmico arbitrário; o nome do binário não substitui contenção de SO nem contrato explícito de `allowed_commands`.
+
+---
+
+## 9. Nota de Status (Consolidação da H0)
+
+- As entregas **`H0.0`** a **`H0.2b`** estão integradas na `main`.
+- A consolidação das garantias comprovadas, limitações conhecidas e riscos residuais da H0 está documentada em [H0_GARANTIAS_E_LIMITACOES.md](../H0_GARANTIAS_E_LIMITACOES.md).
+- A demonstração vertical ponta a ponta e o experimento A/B da **H1** precedem a futura **`ADR-021`**.
