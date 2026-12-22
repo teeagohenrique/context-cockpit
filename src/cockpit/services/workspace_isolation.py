@@ -25,6 +25,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+from collections.abc import Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +51,37 @@ DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024
 DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_DIFF_BYTES = 2 * 1024 * 1024
 DEFAULT_GIT_TIMEOUT_SECONDS = 30.0
+
+TRUSTED_CHECK_PATHS: tuple[str, ...] = (
+    "tests",
+    "conftest.py",
+    "pyproject.toml",
+    "pytest.ini",
+    "setup.cfg",
+    "ruff.toml",
+    ".ruff.toml",
+    "mypy.ini",
+    ".mypy.ini",
+    "requirements-ci.txt",
+    "requirements-ci.in",
+    "scripts",
+    ".github/workflows",
+)
+
+TRUSTED_CHECK_FILENAMES: tuple[str, ...] = (
+    "conftest.py",
+    "sitecustomize.py",
+    "usercustomize.py",
+    "pytest.ini",
+    "pyproject.toml",
+    "ruff.toml",
+    ".ruff.toml",
+)
+
+_TRUSTED_FILENAMES_CASEFOLD: frozenset[str] = frozenset(
+    name.casefold() for name in TRUSTED_CHECK_FILENAMES
+)
+_RESERVED_WORKSPACE_DIRS: frozenset[str] = frozenset({".git", "_sb_localappdata"})
 
 _FILE_ATTRIBUTE_DIRECTORY = 0x0010
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
@@ -156,6 +188,38 @@ class ScopeEnforcementResult:
     modified_files: tuple[str, ...]
     deleted_files: tuple[str, ...]
     result_state_hash: str
+
+
+@dataclass(frozen=True)
+class VerificationSnapshot:
+    """Snapshot físico pré-hasheado entregue ao segundo AppContainer de verificação."""
+
+    source_hash: str
+    dest_hash: str
+    file_count: int
+
+
+def detect_self_modified_oracle(changed_paths: Sequence[str]) -> list[str]:
+    """Detecta alterações em caminhos confiáveis de verificação (``added ∪ modified ∪ deleted``).
+
+    Limitação epistemológica: detecta apenas alterações diretas nos caminhos classificados
+    (``TRUSTED_CHECK_PATHS`` e ``TRUSTED_CHECK_FILENAMES``). Não comprova independência
+    epistêmica total caso código de produção, fixtures indiretas ou dependências alterem o
+    comportamento dos checks sem tocar esses caminhos.
+    """
+    normalized = sorted({normalize_workspace_relpath(raw) for raw in changed_paths})
+    matched_by_casefold: dict[str, str] = {}
+    for norm in normalized:
+        if norm == ".":
+            continue
+        basename = norm.rsplit("/", 1)[-1].casefold()
+        if basename in _TRUSTED_FILENAMES_CASEFOLD or any(
+            is_within_path(norm, trusted) for trusted in TRUSTED_CHECK_PATHS
+        ):
+            key = norm.casefold()
+            if key not in matched_by_casefold:
+                matched_by_casefold[key] = norm
+    return sorted(matched_by_casefold.values())
 
 
 def is_within_path(changed_path: str, allowed_path: str) -> bool:
@@ -609,6 +673,24 @@ def verify_manifest_integrity(manifest: WorkspaceManifest) -> bool:
     return manifest.manifest_hash == expected
 
 
+def compute_workspace_state_hash(files: dict[str, bytes]) -> str:
+    """Calcula hash canônico determinístico do conjunto de arquivos regulares do workspace.
+
+    Diretórios vazios não são representados no hash de estado (semântica preservada de
+    ``inspect_workspace_changes``).
+    """
+    return compute_content_hash(
+        {
+            rel: hashlib.sha256(data).hexdigest()
+            for rel, data in sorted(files.items())
+        }
+    )
+
+
+def _is_reserved_component(norm_rel: str) -> bool:
+    return any(part.casefold() in _RESERVED_WORKSPACE_DIRS for part in norm_rel.split("/"))
+
+
 def _collect_workspace_files(
     workspace_dir: Path,
     *,
@@ -629,10 +711,10 @@ def _collect_workspace_files(
             dpath = root_path / dname
             _assert_not_link_or_reparse(dpath)
             rel_dir = dpath.relative_to(workspace_dir).as_posix()
-            lowered_dir = rel_dir.casefold()
-            if lowered_dir == ".git" or lowered_dir.startswith(".git/"):
+            norm_dir = normalize_workspace_relpath(rel_dir)
+            if _is_reserved_component(norm_dir):
                 raise WorkspaceContainmentViolation(
-                    f"Diretório '.git' não permitido no workspace: {rel_dir!r}"
+                    f"Diretório reservado não permitido no workspace: {rel_dir!r}"
                 )
 
         for fname in files:
@@ -643,11 +725,11 @@ def _collect_workspace_files(
             except EnvelopeValidationError as exc:
                 raise WorkspaceContainmentViolation(str(exc)) from exc
 
-            lowered = norm_rel.casefold()
-            if lowered == ".git" or lowered.startswith(".git/"):
+            if _is_reserved_component(norm_rel):
                 raise WorkspaceContainmentViolation(
-                    f"Arquivo '.git' não permitido no workspace: {norm_rel!r}"
+                    f"Arquivo reservado não permitido no workspace: {norm_rel!r}"
                 )
+            lowered = norm_rel.casefold()
             if lowered in seen_casefold:
                 raise WorkspaceContainmentViolation(
                     f"Colisão case-insensitive no workspace: {norm_rel!r}"
@@ -656,6 +738,128 @@ def _collect_workspace_files(
             current_files[norm_rel] = _read_regular_file_no_follow(fpath, max_file_bytes)
 
     return current_files
+
+
+def _write_regular_file_exclusive(dest_path: Path, data: bytes) -> None:
+    """Cria e grava arquivo regular exclusivamente sem seguir links ou sobrescrever."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(dest_path, flags, 0o644)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise WorkspaceMaterializationError(
+                    f"Falha ao gravar arquivo de snapshot: {dest_path}"
+                )
+            written += n
+    finally:
+        os.close(fd)
+
+
+def materialize_verification_snapshot(
+    source_dir: Path,
+    dest_dir: Path,
+    *,
+    expected_state_hash: str | None = None,
+    max_files: int = DEFAULT_MAX_FILES,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
+) -> VerificationSnapshot:
+    """Materializa cópia física pré-hasheada e verificada de ``source_dir`` para ``dest_dir``."""
+    if expected_state_hash is not None and not expected_state_hash.strip():
+        raise WorkspaceMaterializationError("expected_state_hash não pode ser vazio.")
+
+    source_files = _collect_workspace_files(source_dir, max_file_bytes=max_file_bytes)
+    if len(source_files) > max_files:
+        raise WorkspaceMaterializationError(f"Snapshot excede limite max_files={max_files}.")
+    if sum(len(b) for b in source_files.values()) > max_total_bytes:
+        raise WorkspaceMaterializationError(
+            f"Snapshot excede max_total_bytes={max_total_bytes}."
+        )
+
+    source_hash = compute_workspace_state_hash(source_files)
+    if expected_state_hash is not None and source_hash != expected_state_hash:
+        raise WorkspaceMaterializationError(
+            f"Divergência de hash do snapshot antes da materialização: "
+            f"esperado={expected_state_hash}, observado={source_hash}."
+        )
+
+    dest_parent = dest_dir.parent
+    if not dest_parent.exists():
+        raise WorkspaceMaterializationError(
+            f"Diretório pai do destino não existe: {dest_parent}"
+        )
+    _assert_not_link_or_reparse(dest_parent)
+
+    if dest_dir.exists() or os.path.lexists(dest_dir):
+        _assert_not_link_or_reparse(dest_dir)
+        if not dest_dir.is_dir():
+            raise WorkspaceMaterializationError(
+                f"Destino de verificação não é diretório: {dest_dir}"
+            )
+        if any(dest_dir.iterdir()):
+            raise WorkspaceMaterializationError(
+                f"Diretório de verificação deve estar vazio antes da cópia: {dest_dir}"
+            )
+    else:
+        os.mkdir(dest_dir)
+        _assert_not_link_or_reparse(dest_dir)
+
+    for rel_path, content in sorted(source_files.items()):
+        parts = rel_path.split("/")
+        cur = dest_dir
+        for part in parts[:-1]:
+            cur = cur / part
+            if cur.exists() or os.path.lexists(cur):
+                _assert_not_link_or_reparse(cur)
+                if not cur.is_dir():
+                    raise WorkspaceContainmentViolation(
+                        f"Componente pai não é diretório em {cur}"
+                    )
+            else:
+                os.mkdir(cur)
+                _assert_not_link_or_reparse(cur)
+        target_file = cur / parts[-1]
+        if target_file.exists() or os.path.lexists(target_file):
+            raise WorkspaceMaterializationError(
+                f"Arquivo de destino já existe (sobrescrita proibida): {target_file}"
+            )
+        _write_regular_file_exclusive(target_file, content)
+
+    dest_files = _collect_workspace_files(dest_dir, max_file_bytes=max_file_bytes)
+    dest_hash = compute_workspace_state_hash(dest_files)
+    if dest_hash != source_hash:
+        raise WorkspaceMaterializationError(
+            f"Divergência de hash após materialização do snapshot: "
+            f"origem={source_hash}, destino={dest_hash}."
+        )
+    if expected_state_hash is not None and dest_hash != expected_state_hash:
+        raise WorkspaceMaterializationError(
+            f"Divergência de hash do destino contra expected_state_hash: "
+            f"esperado={expected_state_hash}, destino={dest_hash}."
+        )
+
+    return VerificationSnapshot(
+        source_hash=source_hash,
+        dest_hash=dest_hash,
+        file_count=len(dest_files),
+    )
+
+
+def hash_verification_workspace(
+    workspace_dir: Path,
+    *,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+) -> str:
+    """Recalcula o hash canônico de ``workspace_dir`` sem seguir links ou ignorar arquivos."""
+    files = _collect_workspace_files(workspace_dir, max_file_bytes=max_file_bytes)
+    return compute_workspace_state_hash(files)
 
 
 def verify_workspace_bytes_integrity(manifest: WorkspaceManifest) -> bool:
@@ -742,10 +946,10 @@ def inspect_workspace_changes(
             dpath = root_path / dname
             _assert_not_link_or_reparse(dpath)
             rel_dir = dpath.relative_to(workspace_dir).as_posix()
-            lowered_dir = rel_dir.casefold()
-            if lowered_dir == ".git" or lowered_dir.startswith(".git/"):
+            norm_dir = normalize_workspace_relpath(rel_dir)
+            if _is_reserved_component(norm_dir):
                 raise WorkspaceContainmentViolation(
-                    f"Diretório '.git' não permitido no workspace: {rel_dir!r}"
+                    f"Diretório reservado não permitido no workspace: {rel_dir!r}"
                 )
 
         for fname in files:
@@ -756,11 +960,11 @@ def inspect_workspace_changes(
             except EnvelopeValidationError as exc:
                 raise WorkspaceContainmentViolation(str(exc)) from exc
 
-            lowered = norm_rel.casefold()
-            if lowered == ".git" or lowered.startswith(".git/"):
+            if _is_reserved_component(norm_rel):
                 raise WorkspaceContainmentViolation(
-                    f"Arquivo '.git' não permitido no workspace: {norm_rel!r}"
+                    f"Arquivo reservado não permitido no workspace: {norm_rel!r}"
                 )
+            lowered = norm_rel.casefold()
             if lowered in seen_casefold:
                 raise WorkspaceContainmentViolation(
                     f"Colisão case-insensitive pós-execução: {norm_rel!r}"
@@ -831,12 +1035,7 @@ def inspect_workspace_changes(
         diff_truncated = True
         full_diff = diff_bytes[:max_diff_bytes].decode("utf-8", errors="ignore")
 
-    result_state_hash = compute_content_hash(
-        {
-            rel: hashlib.sha256(data).hexdigest()
-            for rel, data in sorted(current_files.items())
-        }
-    )
+    result_state_hash = compute_workspace_state_hash(current_files)
 
     return WorkspaceDiffResult(
         base_commit_sha=manifest.base_commit_sha,

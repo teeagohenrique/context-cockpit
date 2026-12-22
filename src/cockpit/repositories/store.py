@@ -15,6 +15,7 @@ from cockpit.domain.enums import (
     EvidenceRelationType,
     EvidenceSourceType,
     GoalPlanStatus,
+    GovernanceVerdict,
     IncludedLevel,
     IntegrationStatus,
     LifecycleState,
@@ -62,7 +63,9 @@ from cockpit.domain.models import (
     Stage,
     WorkspaceIntegrationEvent,
     WorkspaceIntegrationRecord,
+    classify_interrupted_verdict,
     utc_now_iso,
+    validate_and_split_execution_violations,
 )
 from cockpit.repositories.database import Database
 
@@ -2778,28 +2781,71 @@ class CockpitRepository:
     # --- Mission Executions (Entrega 3B) ---
 
     @staticmethod
+    def _parse_execution_violations(raw_json: str) -> tuple[list[dict[str, Any]], bool]:
+        """Desserializa ``violations_json`` e valida marcadores reservados do oráculo."""
+        parsed = json.loads(raw_json)
+        violations, oracle_paths = validate_and_split_execution_violations(parsed)
+        return violations, bool(oracle_paths)
+
+    @staticmethod
     def _row_to_mission_execution(row: sqlite3.Row) -> MissionExecutionRecord:
+        violations, self_modified_oracle = CockpitRepository._parse_execution_violations(
+            row["violations_json"]
+        )
+        check_results = json.loads(row["check_results_json"])
+        final_status = MissionEnvelopeStatus(row["final_status"])
+        termination_state = row["termination_state"]
+        timed_out = bool(row["timed_out"])
+        scope_allowed = bool(row["scope_allowed"])
+        result_state_hash = row["result_state_hash"]
+        error_message = row["error_message"]
+
+        governance_verdict: GovernanceVerdict | None
+        if final_status == MissionEnvelopeStatus.DISPATCHED:
+            if self_modified_oracle:
+                raise ValueError("Execução DISPATCHED não pode conter marcador self_modified_oracle.")
+            governance_verdict = None
+        elif final_status == MissionEnvelopeStatus.COMPLETED:
+            if self_modified_oracle:
+                raise ValueError("Execução COMPLETED não pode conter marcador self_modified_oracle.")
+            governance_verdict = GovernanceVerdict.ALLOW
+        elif final_status == MissionEnvelopeStatus.INTERRUPTED:
+            if self_modified_oracle:
+                governance_verdict = GovernanceVerdict.ESCALATE
+            else:
+                governance_verdict = classify_interrupted_verdict(
+                    termination_state=termination_state,
+                    timed_out=timed_out,
+                    scope_allowed=scope_allowed,
+                    violations=violations,
+                    check_results=check_results,
+                    result_state_hash=result_state_hash,
+                    error_message=error_message,
+                )
+        else:
+            governance_verdict = None
+
         return MissionExecutionRecord(
             id=row["id"],
             project_id=row["project_id"],
             mission_id=row["mission_id"],
             envelope_id=row["envelope_id"],
             base_commit_sha=row["base_commit_sha"],
-            result_state_hash=row["result_state_hash"],
-            termination_state=row["termination_state"],
+            result_state_hash=result_state_hash,
+            termination_state=termination_state,
             exit_code=row["exit_code"],
             stdout=row["stdout"],
             stderr=row["stderr"],
             output_truncated=bool(row["output_truncated"]),
-            timed_out=bool(row["timed_out"]),
-            scope_allowed=bool(row["scope_allowed"]),
+            timed_out=timed_out,
+            scope_allowed=scope_allowed,
             patch_discarded=bool(row["patch_discarded"]),
             diff_text=row["diff_text"],
-            violations=json.loads(row["violations_json"]),
-            check_results=json.loads(row["check_results_json"]),
+            violations=violations,
+            check_results=check_results,
             evidence_ids=json.loads(row["evidence_ids_json"]),
-            final_status=MissionEnvelopeStatus(row["final_status"]),
-            error_message=row["error_message"],
+            final_status=final_status,
+            error_message=error_message,
             started_at=row["started_at"],
             finished_at=row["finished_at"],
             declared_actor=row["declared_actor"],
@@ -2812,6 +2858,8 @@ class CockpitRepository:
                 else None
             ),
             trace_id=row["trace_id"] if "trace_id" in set(row.keys()) else None,
+            self_modified_oracle=self_modified_oracle,
+            governance_verdict=governance_verdict,
         )
 
     def claim_mission_execution_atomic(

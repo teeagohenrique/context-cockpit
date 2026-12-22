@@ -17,6 +17,7 @@ from cockpit.domain.models import (
     MissionEnvelope,
     MissionExecutionRecord,
     WorkspaceIntegrationRecord,
+    validate_and_split_execution_violations,
 )
 from cockpit.domain.security import compute_content_hash, redact_secrets
 from cockpit.repositories.store import CockpitRepository
@@ -184,8 +185,30 @@ class OperationalFeedbackService:
                 f"Integração: status={integration.status.value} ({integration.rationale})."
             )
         if execution.violations:
-            paths = ", ".join(str(v.get("rel_path", "")) for v in execution.violations[:5])
-            details.append(f"Violações de escopo: {paths}.")
+            try:
+                validated_violations, oracle_paths = validate_and_split_execution_violations(
+                    execution.violations
+                )
+            except ValueError as exc:
+                raise FeedbackValidationError(str(exc)) from exc
+
+            scope_paths: list[str] = []
+            seen_scope: set[str] = set()
+            for v in validated_violations:
+                if v.get("code") == "self_modified_oracle":
+                    continue
+                rel = v.get("rel_path")
+                if isinstance(rel, str) and rel.strip():
+                    clean_rel = rel.strip()
+                    if clean_rel not in seen_scope:
+                        seen_scope.add(clean_rel)
+                        scope_paths.append(clean_rel)
+            if scope_paths:
+                details.append(f"Violações de escopo: {', '.join(scope_paths[:5])}.")
+            if oracle_paths:
+                details.append(
+                    f"Oráculo de verificação modificado (ESCALATE): {', '.join(oracle_paths[:5])}."
+                )
         if execution.error_message:
             details.append(f"Erro observado: {execution.error_message}")
 

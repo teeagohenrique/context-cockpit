@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 
 from cockpit.domain.enums import (
     EvidenceSourceType,
+    GovernanceVerdict,
     MissionEnvelopeStatus,
 )
 from cockpit.domain.models import (
@@ -17,12 +19,14 @@ from cockpit.domain.models import (
     MissionEnvelope,
     MissionEnvelopeTransition,
     MissionExecutionRecord,
+    classify_interrupted_verdict,
     utc_now_iso,
 )
 from cockpit.domain.security import redact_secrets
 from cockpit.harness.win_appcontainer import (
     AppContainerConfig,
     AppContainerResult,
+    PhaseStatus,
     TerminationState,
     run_python_in_appcontainer,
 )
@@ -40,13 +44,17 @@ from cockpit.services.mission_envelope import (
 )
 from cockpit.services.workspace_isolation import (
     ScopeEnforcementResult,
+    VerificationSnapshot,
     WorkspaceDiffResult,
     WorkspaceManifest,
     _run_git_cmd,
     _validate_base_ref,
+    detect_self_modified_oracle,
     enforce_envelope_scope,
+    hash_verification_workspace,
     inspect_workspace_changes,
     materialize_isolated_workspace,
+    materialize_verification_snapshot,
 )
 
 MAX_TIMEOUT_SECONDS = 300.0
@@ -79,6 +87,13 @@ class CheckCommandResult:
     stdout: str
     stderr: str
     passed: bool
+    input_snapshot_hash: str | None = None
+    post_check_snapshot_hash: str | None = None
+    termination_state: str | None = None
+    cleanup_status: str | None = None
+    appcontainer_profile: str | None = None
+    integrity_error: str | None = None
+    timed_out: bool = False
 
 
 HarnessRunner = Callable[..., AppContainerResult]
@@ -147,25 +162,133 @@ def _default_isolated_check_runner(
     workspace_dir: Path,
     cmd: CommandSpec,
     config: AppContainerConfig,
+    *,
+    expected_state_hash: str | None = None,
 ) -> CheckCommandResult:
-    """Executa check Python exclusivamente via AppContainer; falha fechado para outros executáveis."""
-    if not MissionExecutorService._executable_matches_runtime(cmd.executable, config.python_exe):
+    """Executa check Python em 2º AppContainer sobre cópia física pré-hasheada do workspace."""
+    if not isinstance(expected_state_hash, str) or not expected_state_hash.strip():
         return CheckCommandResult(
             executable=cmd.executable,
             argv=list(cmd.argv),
             exit_code=None,
             stdout="",
-            stderr=f"Executável não suportado no isolamento atual: {cmd.executable!r}",
+            stderr="expected_state_hash obrigatório para verificação isolada.",
             passed=False,
+            integrity_error="expected_state_hash obrigatório para verificação isolada.",
         )
-    res = run_python_in_appcontainer(
-        replace(config, timeout_seconds=min(config.timeout_seconds, cmd.timeout_seconds)),
-        list(cmd.argv),
-        working_subdir="repo",
+    if not MissionExecutorService._executable_matches_runtime(cmd.executable, config.python_exe):
+        err = f"Executável não suportado no isolamento atual: {cmd.executable!r}"
+        return CheckCommandResult(
+            executable=cmd.executable,
+            argv=list(cmd.argv),
+            exit_code=None,
+            stdout="",
+            stderr=err,
+            passed=False,
+            integrity_error=err,
+        )
+    try:
+        norm_cwd = normalize_workspace_relpath(cmd.cwd_rel)
+    except Exception as exc:  # noqa: BLE001
+        err = f"cwd_rel inválido para verificação isolada: {exc}"
+        return CheckCommandResult(
+            executable=cmd.executable,
+            argv=list(cmd.argv),
+            exit_code=None,
+            stdout="",
+            stderr=err,
+            passed=False,
+            integrity_error=err,
+        )
+    if norm_cwd != ".":
+        err = f"cwd_rel={cmd.cwd_rel!r} não é suportado no isolamento atual; apenas '.' é permitido."
+        return CheckCommandResult(
+            executable=cmd.executable,
+            argv=list(cmd.argv),
+            exit_code=None,
+            stdout="",
+            stderr=err,
+            passed=False,
+            integrity_error=err,
+        )
+    if cmd.env_profile != "python_appcontainer_v1":
+        err = f"env_profile={cmd.env_profile!r} não é suportado no isolamento atual."
+        return CheckCommandResult(
+            executable=cmd.executable,
+            argv=list(cmd.argv),
+            exit_code=None,
+            stdout="",
+            stderr=err,
+            passed=False,
+            integrity_error=err,
+        )
+
+    input_snap_holder: list[VerificationSnapshot] = []
+    post_hash_holder: list[str] = []
+    hook_errors: list[str] = []
+
+    def _pre_hook(process_cwd: Path) -> None:
+        if os.path.lexists(process_cwd) and not process_cwd.is_dir():
+            raise RuntimeError(f"Destino process_cwd não é diretório: {process_cwd}")
+        snap = materialize_verification_snapshot(
+            workspace_dir,
+            process_cwd,
+            expected_state_hash=expected_state_hash,
+        )
+        input_snap_holder.append(snap)
+
+    def _post_hook(process_cwd: Path, _ac_res: AppContainerResult) -> None:
+        try:
+            post_hash_holder.append(hash_verification_workspace(process_cwd))
+        except Exception as exc:  # noqa: BLE001
+            hook_errors.append(f"Falha ao recalcular hash pós-check: {exc}")
+
+    check_cfg = replace(
+        config,
+        profile_name=None,
+        timeout_seconds=min(config.timeout_seconds, cmd.timeout_seconds),
     )
+    check_argv = list(cmd.argv) if cmd.argv and cmd.argv[0] == "-B" else ["-B", *cmd.argv]
+
+    try:
+        res = run_python_in_appcontainer(
+            check_cfg,
+            check_argv,
+            working_subdir="repo",
+            pre_execution_hook=_pre_hook,
+            post_execution_hook=_post_hook,
+        )
+    except Exception as exc:  # noqa: BLE001
+        in_hash = input_snap_holder[0].dest_hash if input_snap_holder else None
+        safe_err = redact_secrets(str(exc))
+        return CheckCommandResult(
+            executable=cmd.executable,
+            argv=list(cmd.argv),
+            exit_code=None,
+            stdout="",
+            stderr=safe_err,
+            passed=False,
+            input_snapshot_hash=in_hash,
+            integrity_error=safe_err,
+        )
+
+    input_hash = input_snap_holder[0].dest_hash if input_snap_holder else None
+    post_hash = post_hash_holder[0] if post_hash_holder else None
+    integrity_error: str | None = hook_errors[0] if hook_errors else None
+    if integrity_error is None:
+        if input_hash is None or input_hash != expected_state_hash:
+            integrity_error = "Hash do snapshot de entrada ausente ou divergente."
+        elif post_hash is None or post_hash != input_hash:
+            integrity_error = "Snapshot de verificação foi modificado durante a execução do check."
+
     passed = (
-        res.termination_state == TerminationState.TERMINATION_CONFIRMED
+        integrity_error is None
+        and input_hash is not None
+        and input_hash == expected_state_hash
+        and post_hash == input_hash
         and not res.timed_out
+        and res.termination_state == TerminationState.TERMINATION_CONFIRMED
+        and res.evidence.cleanup == PhaseStatus.VERIFIED
         and res.exit_code == 0
     )
     return CheckCommandResult(
@@ -175,6 +298,13 @@ def _default_isolated_check_runner(
         stdout=redact_secrets(res.stdout),
         stderr=redact_secrets(res.stderr),
         passed=passed,
+        input_snapshot_hash=input_hash,
+        post_check_snapshot_hash=post_hash,
+        termination_state=res.termination_state.value,
+        cleanup_status=res.evidence.cleanup.value,
+        appcontainer_profile=res.profile_name,
+        integrity_error=integrity_error,
+        timed_out=res.timed_out,
     )
 
 
@@ -329,9 +459,9 @@ class MissionExecutorService:
         manifest_holder: list[WorkspaceManifest] = []
         inspection_holder: list[WorkspaceDiffResult] = []
         scope_holder: list[ScopeEnforcementResult] = []
+        oracle_holder: list[str] = []
         checks_holder: list[CheckCommandResult] = []
         post_check_error: list[str] = []
-        primary_result_holder: list[AppContainerResult] = []
         finalized = False
 
         def _pre_hook(process_cwd: Path) -> None:
@@ -345,7 +475,6 @@ class MissionExecutorService:
             manifest_holder.append(manifest)
 
         def _post_hook(process_cwd: Path, primary_res: AppContainerResult) -> None:
-            primary_result_holder.append(primary_res)
             if (
                 primary_res.termination_state != TerminationState.TERMINATION_CONFIRMED
                 or primary_res.timed_out
@@ -365,8 +494,26 @@ class MissionExecutorService:
             if not scope_res.allowed or scope_res.patch_discarded or inspection.diff_truncated:
                 return
 
+            changed_paths = [
+                *inspection.created_files,
+                *inspection.modified_files,
+                *inspection.deleted_files,
+            ]
+            oracle_paths = detect_self_modified_oracle(changed_paths)
+            if oracle_paths:
+                oracle_holder.extend(oracle_paths)
+                return
+
             for cmd in check_commands:
-                chk = self.check_runner(process_cwd, cmd, clamped_cfg)
+                if self.check_runner is _default_isolated_check_runner:
+                    chk = _default_isolated_check_runner(
+                        process_cwd,
+                        cmd,
+                        clamped_cfg,
+                        expected_state_hash=inspection.result_state_hash,
+                    )
+                else:
+                    chk = self.check_runner(process_cwd, cmd, clamped_cfg)
                 checks_holder.append(
                     CheckCommandResult(
                         executable=chk.executable,
@@ -375,6 +522,13 @@ class MissionExecutorService:
                         stdout=redact_secrets(chk.stdout),
                         stderr=redact_secrets(chk.stderr),
                         passed=chk.passed,
+                        input_snapshot_hash=chk.input_snapshot_hash,
+                        post_check_snapshot_hash=chk.post_check_snapshot_hash,
+                        termination_state=chk.termination_state,
+                        cleanup_status=chk.cleanup_status,
+                        appcontainer_profile=chk.appcontainer_profile,
+                        integrity_error=chk.integrity_error,
+                        timed_out=chk.timed_out,
                     )
                 )
                 if not chk.passed:
@@ -395,17 +549,21 @@ class MissionExecutorService:
                 pre_execution_hook=_pre_hook,
                 post_execution_hook=_post_hook,
             )
-            primary_res = primary_result_holder[0] if primary_result_holder else runner_res
+            primary_res = runner_res
             safe_stdout = redact_secrets(primary_res.stdout)
             safe_stderr = redact_secrets(primary_res.stderr)
 
             inspection = inspection_holder[0] if inspection_holder else None
             scope_res = scope_holder[0] if scope_holder else None
+            oracle_paths_sorted = sorted(set(oracle_holder))
+            self_modified_oracle = bool(oracle_paths_sorted)
             checks_ok = all(c.passed for c in checks_holder)
             all_checks_ran = len(checks_holder) == len(check_commands)
 
             succeeded = (
                 primary_res.termination_state == TerminationState.TERMINATION_CONFIRMED
+                and primary_res.evidence.cleanup == PhaseStatus.VERIFIED
+                and not primary_res.cleanup_errors
                 and not primary_res.timed_out
                 and primary_res.exit_code == 0
                 and inspection is not None
@@ -413,6 +571,7 @@ class MissionExecutorService:
                 and scope_res.allowed
                 and not scope_res.patch_discarded
                 and not inspection.diff_truncated
+                and not self_modified_oracle
                 and all_checks_ran
                 and checks_ok
                 and not post_check_error
@@ -428,6 +587,13 @@ class MissionExecutorService:
                     "stderr": c.stderr,
                     "passed": c.passed,
                     "result_state_hash": inspection.result_state_hash if inspection else "",
+                    "input_snapshot_hash": c.input_snapshot_hash,
+                    "post_check_snapshot_hash": c.post_check_snapshot_hash,
+                    "termination_state": c.termination_state,
+                    "cleanup_status": c.cleanup_status,
+                    "appcontainer_profile": c.appcontainer_profile,
+                    "integrity_error": c.integrity_error,
+                    "timed_out": c.timed_out,
                 }
                 for c in checks_holder
             ]
@@ -464,6 +630,8 @@ class MissionExecutorService:
                         "final_status": MissionEnvelopeStatus.COMPLETED,
                         "error_message": "",
                         "finished_at": now,
+                        "self_modified_oracle": False,
+                        "governance_verdict": GovernanceVerdict.ALLOW,
                     }
                 )
                 complete_transition = MissionEnvelopeTransition(
@@ -484,22 +652,70 @@ class MissionExecutorService:
                 return record
 
             # Falha controlada -> INTERRUPTED com descarte integral do patch.
-            violations_dicts = (
-                [
-                    {"rel_path": v.rel_path, "reason": redact_secrets(v.reason)}
-                    for v in scope_res.violations
-                ]
-                if scope_res is not None
-                else []
-            )
+            violations_dicts: list[dict[str, Any]] = []
+            if scope_res is not None:
+                for v in scope_res.violations:
+                    violations_dicts.append(
+                        {
+                            "code": "scope_violation",
+                            "rel_path": v.rel_path,
+                            "reason": redact_secrets(v.reason),
+                        }
+                    )
+                for sf in scope_res.secret_findings:
+                    rel_sf = (
+                        sf.field_path[5:]
+                        if sf.field_path.startswith("file:")
+                        else sf.field_path
+                    )
+                    violations_dicts.append(
+                        {
+                            "code": "secret_detected",
+                            "rel_path": rel_sf,
+                            "reason": f"Segredo detectado ({sf.rule_name})",
+                        }
+                    )
+            if self_modified_oracle:
+                for p in oracle_paths_sorted:
+                    violations_dicts.append(
+                        {
+                            "code": "self_modified_oracle",
+                            "rel_path": p,
+                            "reason": f"Alteração em caminho confiável de verificação: {p}",
+                        }
+                    )
             failure_reason = redact_secrets(
                 self._build_failure_reason(
-                    primary_res, scope_res, inspection, checks_holder, post_check_error
+                    primary_res,
+                    scope_res,
+                    inspection,
+                    checks_holder,
+                    post_check_error,
+                    oracle_paths_sorted,
                 )
             )
+            result_hash = inspection.result_state_hash if inspection else ""
+            primary_cleanup_ok = (
+                primary_res.evidence.cleanup == PhaseStatus.VERIFIED
+                and not primary_res.cleanup_errors
+            )
+            if self_modified_oracle:
+                verdict = GovernanceVerdict.ESCALATE
+            elif not primary_cleanup_ok:
+                verdict = GovernanceVerdict.VERIFY
+            else:
+                verdict = classify_interrupted_verdict(
+                    termination_state=primary_res.termination_state.value,
+                    timed_out=primary_res.timed_out,
+                    scope_allowed=bool(scope_res and scope_res.allowed),
+                    violations=violations_dicts,
+                    check_results=check_dicts,
+                    result_state_hash=result_hash,
+                    error_message=failure_reason,
+                )
             record = record.model_copy(
                 update={
-                    "result_state_hash": inspection.result_state_hash if inspection else "",
+                    "result_state_hash": result_hash,
                     "termination_state": primary_res.termination_state.value,
                     "exit_code": primary_res.exit_code,
                     "stdout": safe_stdout,
@@ -515,6 +731,8 @@ class MissionExecutorService:
                     "final_status": MissionEnvelopeStatus.INTERRUPTED,
                     "error_message": failure_reason,
                     "finished_at": now,
+                    "self_modified_oracle": self_modified_oracle,
+                    "governance_verdict": verdict,
                 }
             )
             interrupt_transition = MissionEnvelopeTransition(
@@ -544,6 +762,8 @@ class MissionExecutorService:
                     "final_status": MissionEnvelopeStatus.INTERRUPTED,
                     "error_message": safe_err,
                     "finished_at": now,
+                    "self_modified_oracle": False,
+                    "governance_verdict": GovernanceVerdict.VERIFY,
                 }
             )
             exc_transition = MissionEnvelopeTransition(
@@ -573,6 +793,8 @@ class MissionExecutorService:
                             "final_status": MissionEnvelopeStatus.INTERRUPTED,
                             "error_message": "Execução interrompida antes da finalização.",
                             "finished_at": now,
+                            "self_modified_oracle": False,
+                            "governance_verdict": GovernanceVerdict.VERIFY,
                         }
                     )
                     fallback_tr = MissionEnvelopeTransition(
@@ -609,6 +831,8 @@ class MissionExecutorService:
                     "final_status": MissionEnvelopeStatus.INTERRUPTED,
                     "error_message": "Execução abandonada reconciliada para INTERRUPTED.",
                     "finished_at": now,
+                    "self_modified_oracle": False,
+                    "governance_verdict": GovernanceVerdict.VERIFY,
                 }
             )
             env = self.repo.get_mission_envelope(rec.envelope_id)
@@ -849,9 +1073,12 @@ class MissionExecutorService:
         inspection: WorkspaceDiffResult | None,
         checks_holder: list[CheckCommandResult],
         post_check_error: list[str],
+        oracle_paths: list[str] = (),
     ) -> str:
         if primary_res.termination_state != TerminationState.TERMINATION_CONFIRMED:
             return f"Término não confirmado: {primary_res.termination_state.value}."
+        if primary_res.evidence.cleanup != PhaseStatus.VERIFIED or primary_res.cleanup_errors:
+            return f"Limpeza do AppContainer principal não verificada ({primary_res.evidence.cleanup.value})."
         if primary_res.timed_out:
             return "Execução excedeu o timeout configurado."
         if primary_res.exit_code != 0:
@@ -860,6 +1087,12 @@ class MissionExecutorService:
             return "Diff truncado excedeu o limite permitido; patch descartado."
         if scope_res is not None and (not scope_res.allowed or scope_res.patch_discarded):
             return "Violação de escopo ou segredo detectado no diff; patch descartado."
+        if oracle_paths:
+            return (
+                "Oráculo de verificação potencialmente comprometido (self_modified_oracle): "
+                + ", ".join(oracle_paths)
+                + "."
+            )
         if any(not c.passed for c in checks_holder):
             failed = [c.executable for c in checks_holder if not c.passed]
             return f"Falha em required_checks: {', '.join(failed)}."

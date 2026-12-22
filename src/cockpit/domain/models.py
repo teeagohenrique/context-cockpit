@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import ntpath
+import posixpath
+import re
 from datetime import UTC, datetime
 from typing import Any, Generic, Literal, TypeVar
 from uuid import uuid4
@@ -19,6 +22,7 @@ from cockpit.domain.enums import (
     EvidenceRelationType,
     EvidenceSourceType,
     GoalPlanStatus,
+    GovernanceVerdict,
     IncludedLevel,
     IntegrationStatus,
     LifecycleState,
@@ -865,6 +869,197 @@ class MissionExecutionRecord(BaseModel):
     human_confirmation_evidence: str | None = None
     proposal_attempt_id: str | None = None
     trace_id: str | None = None
+    self_modified_oracle: bool = False
+    governance_verdict: GovernanceVerdict | None = None
+
+    @model_validator(mode="after")
+    def _validate_governance_verdict(self) -> MissionExecutionRecord:
+        _validated, oracle_paths = validate_and_split_execution_violations(self.violations)
+        if self.self_modified_oracle and not oracle_paths:
+            raise ValueError(
+                "self_modified_oracle=True exige ao menos uma entrada reservada code='self_modified_oracle' em violations."
+            )
+        if not self.self_modified_oracle and oracle_paths:
+            raise ValueError(
+                "violations contém entrada reservada code='self_modified_oracle' com self_modified_oracle=False."
+            )
+
+        if self.final_status == MissionEnvelopeStatus.DISPATCHED:
+            if self.self_modified_oracle:
+                raise ValueError("Execução DISPATCHED não pode ter self_modified_oracle=True.")
+            if self.governance_verdict is not None:
+                raise ValueError("Execução DISPATCHED não pode ter governance_verdict definido.")
+            return self
+
+        if self.final_status == MissionEnvelopeStatus.COMPLETED:
+            if self.self_modified_oracle:
+                raise ValueError("Execução COMPLETED não pode ter self_modified_oracle=True.")
+            if self.governance_verdict is None:
+                self.governance_verdict = GovernanceVerdict.ALLOW
+            elif self.governance_verdict != GovernanceVerdict.ALLOW:
+                raise ValueError(
+                    f"Execução COMPLETED exige governance_verdict=ALLOW, recebeu {self.governance_verdict.value!r}."
+                )
+            return self
+
+        if self.final_status == MissionEnvelopeStatus.INTERRUPTED:
+            if self.self_modified_oracle:
+                if not self.patch_discarded:
+                    raise ValueError(
+                        "Execução com self_modified_oracle=True exige patch_discarded=True."
+                    )
+                if self.governance_verdict is None:
+                    self.governance_verdict = GovernanceVerdict.ESCALATE
+                elif self.governance_verdict != GovernanceVerdict.ESCALATE:
+                    raise ValueError(
+                        "Execução com self_modified_oracle=True exige governance_verdict=ESCALATE."
+                    )
+                return self
+
+            if self.governance_verdict == GovernanceVerdict.ALLOW:
+                raise ValueError("Execução INTERRUPTED não pode ter governance_verdict=ALLOW.")
+            if self.governance_verdict == GovernanceVerdict.ESCALATE:
+                raise ValueError(
+                    "governance_verdict=ESCALATE exige self_modified_oracle=True."
+                )
+            if self.governance_verdict is None:
+                self.governance_verdict = classify_interrupted_verdict(
+                    termination_state=self.termination_state,
+                    timed_out=self.timed_out,
+                    scope_allowed=self.scope_allowed,
+                    violations=self.violations,
+                    check_results=self.check_results,
+                    result_state_hash=self.result_state_hash,
+                    error_message=self.error_message,
+                )
+            return self
+
+        if self.self_modified_oracle or self.governance_verdict is not None:
+            raise ValueError(
+                f"Status {self.final_status.value!r} incompatível com self_modified_oracle/governance_verdict."
+            )
+        return self
+
+
+_ORACLE_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _validate_oracle_relpath(rel_path: Any) -> str:
+    """Valida caminho relativo normalizado para o marcador reservado ``self_modified_oracle``."""
+    if not isinstance(rel_path, str) or not rel_path.strip() or "\x00" in rel_path:
+        raise ValueError(f"Registro reservado self_modified_oracle com rel_path inválido: {rel_path!r}")
+    cleaned = rel_path.strip()
+    if (
+        cleaned.startswith(("/", "\\"))
+        or ":" in cleaned
+        or ntpath.isabs(cleaned)
+        or _ORACLE_DRIVE_RE.match(cleaned)
+    ):
+        raise ValueError(
+            f"Registro reservado self_modified_oracle exige caminho relativo (sem raiz/drive): {rel_path!r}"
+        )
+    parts = cleaned.replace("\\", "/").split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError(
+            f"Registro reservado self_modified_oracle com caminho não normalizado ou travessia: {rel_path!r}"
+        )
+    normalized = posixpath.normpath("/".join(parts))
+    if normalized != cleaned or normalized.startswith(".."):
+        raise ValueError(
+            f"Registro reservado self_modified_oracle com caminho não normalizado: {rel_path!r}"
+        )
+    return normalized
+
+
+def validate_and_split_execution_violations(
+    raw_violations: Any,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Valida ``violations`` e extrai caminhos ordenados e únicos de ``self_modified_oracle``."""
+    if not isinstance(raw_violations, list):
+        raise ValueError("violations deve ser uma lista.")
+
+    validated: list[dict[str, Any]] = []
+    oracle_paths: list[str] = []
+    seen_oracle: set[str] = set()
+    for item in raw_violations:
+        if not isinstance(item, dict):
+            raise ValueError("Cada entrada de violations deve ser um objeto dict.")
+        if item.get("code") == "self_modified_oracle":
+            rel_path = _validate_oracle_relpath(item.get("rel_path"))
+            reason = item.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError(
+                    f"Registro reservado self_modified_oracle sem reason válido: {item!r}"
+                )
+            key = rel_path.casefold()
+            if key in seen_oracle:
+                raise ValueError(
+                    f"Registro reservado self_modified_oracle duplicado (case-insensitive): {rel_path!r}"
+                )
+            seen_oracle.add(key)
+            oracle_paths.append(rel_path)
+        validated.append(item)
+
+    if oracle_paths != sorted(oracle_paths):
+        raise ValueError("Registros reservados self_modified_oracle devem estar ordenados.")
+    return validated, oracle_paths
+
+
+def classify_interrupted_verdict(
+    *,
+    termination_state: str,
+    timed_out: bool,
+    scope_allowed: bool,
+    violations: list[dict[str, Any]],
+    check_results: list[dict[str, Any]],
+    result_state_hash: str,
+    error_message: str,
+) -> GovernanceVerdict:
+    """Reconstrói deterministicamente ``DENY`` vs ``VERIFY`` para execução ``INTERRUPTED`` sem oráculo."""
+    if timed_out or termination_state != "termination_confirmed":
+        return GovernanceVerdict.VERIFY
+
+    structured_scope = [
+        v
+        for v in violations
+        if v.get("code") in {"scope_violation", "secret_detected"}
+        and isinstance(v.get("rel_path"), str)
+        and v["rel_path"].strip()
+        and isinstance(v.get("reason"), str)
+        and v["reason"].strip()
+    ]
+    if structured_scope and not scope_allowed:
+        return GovernanceVerdict.DENY
+
+    if check_results:
+        has_valid_failed_check = False
+        for chk in check_results:
+            in_hash = chk.get("input_snapshot_hash")
+            post_hash = chk.get("post_check_snapshot_hash")
+            chk_term = chk.get("termination_state")
+            chk_cleanup = chk.get("cleanup_status")
+            chk_err = chk.get("integrity_error")
+            chk_timed_out = chk.get("timed_out")
+            chk_exit = chk.get("exit_code")
+            chk_passed = chk.get("passed")
+            if (
+                chk_err is not None
+                or chk_timed_out is True
+                or not isinstance(in_hash, str)
+                or not in_hash
+                or not result_state_hash
+                or in_hash != result_state_hash
+                or post_hash != in_hash
+                or chk_term != "termination_confirmed"
+                or chk_cleanup != "verified"
+            ):
+                return GovernanceVerdict.VERIFY
+            if chk_passed is False and chk_exit is not None and chk_exit != 0:
+                has_valid_failed_check = True
+        if has_valid_failed_check:
+            return GovernanceVerdict.DENY
+
+    return GovernanceVerdict.VERIFY
 
 
 class WorkspaceIntegrationRecord(BaseModel):
