@@ -182,6 +182,13 @@ class MissionEnvelopeStatus(StrEnum):
     REJECTED = "rejected"
 
 
+class GovernanceVerdict(StrEnum):
+    ALLOW = "allow"
+    DENY = "deny"
+    VERIFY = "verify"
+    ESCALATE = "escalate"
+
+
 class PlanningVerdict(StrEnum):
     VALID = "valid"
     ADJUSTED = "adjusted"

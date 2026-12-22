@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 
 from cockpit.domain.enums import (
+    GovernanceVerdict,
     IntegrationDecisionAction,
     IntegrationStatus,
     MissionEnvelopeStatus,
@@ -593,6 +594,19 @@ class WorkspaceIntegrationService:
         if execution.final_status != MissionEnvelopeStatus.COMPLETED:
             raise IntegrationConflictError(
                 f"Integração exige execução COMPLETED; atual é {execution.final_status.value!r}."
+            )
+        if execution.self_modified_oracle:
+            raise IntegrationConflictError(
+                "Execução com oráculo comprometido (self_modified_oracle=True) não pode ser integrada."
+            )
+        if execution.governance_verdict != GovernanceVerdict.ALLOW:
+            verdict_val = (
+                execution.governance_verdict.value
+                if execution.governance_verdict is not None
+                else None
+            )
+            raise IntegrationConflictError(
+                f"Integração exige governance_verdict=ALLOW; atual é {verdict_val!r}."
             )
         if execution.termination_state != TerminationState.TERMINATION_CONFIRMED.value:
             raise IntegrationConflictError(
