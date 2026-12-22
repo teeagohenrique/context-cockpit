@@ -28,6 +28,10 @@ from cockpit.services.mission_envelope import (
     normalize_workspace_relpath,
     paths_overlap,
 )
+from cockpit.services.repo_root_guard import (
+    RepoRootValidationError,
+    resolve_trusted_repo_root,
+)
 from cockpit.services.workspace_isolation import (
     WorkspaceContainmentViolation,
     _assert_not_link_or_reparse,
@@ -499,6 +503,19 @@ class WorkspaceIntegrationService:
             raise IntegrationNotFoundError(
                 f"Integração não encontrada para execução {execution_id!r}."
             )
+
+        validated_repo_root: Path | None = None
+        if repo_root is not None:
+            project = self.repo.get_project(current.project_id)
+            trusted_source_root = project.source_root if project is not None else None
+            try:
+                validated_repo_root = resolve_trusted_repo_root(
+                    trusted_source_root,
+                    str(repo_root),
+                )
+            except RepoRootValidationError as exc:
+                raise IntegrationValidationError(str(exc)) from exc
+
         if current.status not in {IntegrationStatus.APPLYING, IntegrationStatus.APPLY_FAILED}:
             return current, self.repo.list_workspace_integration_events(execution_id)
 
@@ -507,15 +524,15 @@ class WorkspaceIntegrationService:
         proved_unapplied = False
         note = rationale
 
-        if repo_root is not None and repo_root.is_dir() and execution is not None:
+        if validated_repo_root is not None and validated_repo_root.is_dir() and execution is not None:
             try:
                 observed_head = _assert_repo_toplevel_and_no_drift(
-                    repo_root,
+                    validated_repo_root,
                     expected_base_commit_sha=current.expected_base_commit_sha,
                     target_paths=current.target_paths,
                 )
                 check_proc = _run_git(
-                    repo_root,
+                    validated_repo_root,
                     ["apply", "--check", "-"],
                     input_bytes=execution.diff_text.encode("utf-8"),
                 )

@@ -567,7 +567,15 @@ def create_l3_router(
         execution_id: str,
         body: ReconcileIntegrationRequest | None = None,
     ) -> dict[str, Any]:
-        repo_path = Path(body.repo_root) if (body is not None and body.repo_root) else None
+        repo_path: Path | None = None
+        if body is not None and body.repo_root is not None:
+            current = repo.get_workspace_integration_by_execution(execution_id)
+            if current is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Integração não encontrada para execução {execution_id!r}.",
+                )
+            repo_path = _resolve_trusted_repo_root(current.project_id, body.repo_root)
         actor = body.actor if body is not None else "reconciler"
         rationale = (
             body.rationale
@@ -583,6 +591,8 @@ def create_l3_router(
             )
         except IntegrationNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except IntegrationValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except IntegrationConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {
