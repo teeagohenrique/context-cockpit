@@ -999,6 +999,7 @@ O humano permanece no comando sem precisar administrar cada detalhe.
 | Etapa 6.3 — Governança de Egresso para Nuvem (PR #23, `user_version = 19`) | **Implementado na `main`** | Política *fail-closed* `LOCAL_ONLY` vs. `CLOUD_ALLOWLISTED`, exclusão física de `forbidden_paths`, Selo Real de uso único e auditoria append-only. **Risco residual documentado:** `OpenCodeAdapter` executa sem AppContainer nem bloqueio de rede em nível de SO (`opencode.json` `deny_all`, `_oc_work` vazio, `_build_minimal_env`, Win32 Job Object) |
 | Etapa 6.4 (6.4A–D) — Observabilidade, Correlação e Métricas (PR #33) | **Implementado na `main`** | `proposal_attempts`, `run_skill_usages`, correlação `/propose` ↔ `/execute`, parser NDJSON *fail-closed*, `ObservabilitySummary` puro, `GET /observability`, sinais sem falso positivo e snapshots sem delta falso |
 | Etapa G — Governed Access Layer e MCP read-only (PR #39, `user_version = 21`) | **Implementado na `main`** | Quatro tools MCP read-only, acesso a contexto governado e pacote aprovado/congelado, autenticação/autorização, auditoria append-only e controles de disclosure; MCP não concede autorização de execução |
+| Fundação H0 — Autonomia Governada (`ADR-020`, `H0.0`, `H0.1`, `Etapa 3 Harness`, `H0.2a`, `H0.2b`) | **Implementado e integrado na `main`** | Contratos de mandato e revalidação contínua (`H0.1`), contenção AppContainer/ACL/Job Object e retry de cleanup (`H0.0`/`Etapa 3`), materialização positiva e `allowed_commands`/egress (`H0.2a`), e verificação independente em 2º AppContainer com snapshot pré-hasheado e `self_modified_oracle` (`H0.2b`). **Garantias, limites conhecidos e riscos residuais:** ver [H0_GARANTIAS_E_LIMITACOES.md](H0_GARANTIAS_E_LIMITACOES.md) |
 
 ---
 
@@ -1014,3 +1015,18 @@ O humano permanece no comando sem precisar administrar cada detalhe.
 | **Grafo mínimo em SQLite (conhecimento e impacto)** | **Experimental / Condicional** | Descoberta de relações e impactos sobre SQLite (sem Neo4j); **grafo nunca determina verdade nem concede autoridade** |
 | **Agentes especializados estilo Swarm & Segundo Harness** | **Experimental / Condicional** | Colaboração especializada com autonomia governada (5 papéis, 5 invariantes, autocorreção antes da escalada) e segundo adapter neutro, condicionados a validação prática |
 | **RAG e provedores cloud adicionais atrás da 6.3** | **Experimental / Condicional** | Busca semântica apenas se justificada por lacunas mensuráveis; novos provedores externos sempre sob barreira *fail-closed* da Etapa 6.3 |
+
+---
+
+## 21. Pesquisa Pós-H1 e Sequência até a ADR-021
+
+O registro técnico completo sobre otimização de contexto, destilação determinística, hipóteses candidatas, propostas descartadas e direcionamento de Evals para a futura `ADR-021` foi consolidado em [docs/research/otimizacao-contexto-pos-h1.md](research/otimizacao-contexto-pos-h1.md) (documento estritamente não normativo).
+
+### 21.1. Sequência congelada até o Experimento H1
+
+1. Consolidação documental da **H0** (este registro e [H0_GARANTIAS_E_LIMITACOES.md](H0_GARANTIAS_E_LIMITACOES.md)).
+2. Validação de compatibilidade com **Python 3.13** em CI/Linux.
+3. Demonstração vertical ponta a ponta do fluxo operacional integrado.
+4. Validação e congelamento dos pré-requisitos experimentais (telemetria real `actual_tokens` e baseline).
+5. Experimento A/B da **H1**: cinco tarefas reais pareadas (uma simples e quatro multi-arquivo; dez execuções no total).
+6. Análise pós-H1 e eventual formalização da **ADR-021** (Inteligência de Realização).

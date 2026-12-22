@@ -146,7 +146,7 @@ All four tools are **read-only over domain data** (`readOnlyHint=True`; `readOnl
 1. **MCP reading is not authorization:** Delivering governed context never authorizes an agent to modify files, run commands, or perform project operations.
 2. **CI is not real runtime:** Contracts D–G and session hardening are validated by automated suites and CI, and the Stage F C4 smoke test validated MCP stdio protocol calls via the Python SDK; end-to-end validation with a real external client/agent (such as OpenCode) is **still pending**.
 3. **Local threat model:** `38/38` mutable/executable HTTP routes enforce `require_session`, whereas local `GET` routes remain unauthenticated at this stage. Local session auth does not protect against direct access to the SQLite file by processes under the same OS user account, and authentication does not equal mandate-based authorization.
-4. **Path and command enforcement:** `allowed_write_paths` and `forbidden_paths` have identified enforcement in proposal and workspace-isolation flows; `allowed_read_paths` and `allowed_commands` do not yet have runtime enforcement.
+4. **Path and command enforcement:** `allowed_write_paths`, `forbidden_paths`, positive `allowed_read_paths` materialization, and structured `allowed_commands` matching are enforced in Flow 2 (`H0.2a`), alongside pre-hashed verification snapshots in a second AppContainer (`H0.2b`). See [H0 Guarantees & Limitations](docs/H0_GARANTIAS_E_LIMITACOES.md) for the exact boundaries and residual risks.
 5. **Local harness:** `POST /api/harness/execute-python` (1) requires a valid local session (`require_session`), (2) remains disabled by default via `COCKPIT_HARNESS_ENABLED`, (3) uses AppContainer on Windows (not an absolute isolation guarantee on its own), and (4) does not yet have mandate-based autonomy governance.
 
 ---
@@ -165,9 +165,10 @@ All four tools are **read-only over domain data** (`readOnlyHint=True`; `readOnl
 | **6.4 (6.4A–D) — Observability, Correlation & Analytics** | `proposal_attempts`, `run_skill_usages`, `/propose` ↔ `/execute` correlation, fail-closed NDJSON metrics parser, pure `ObservabilitySummary`, `/observability`, signals & anti-false-delta snapshots (`user_version = 20`) | **Implemented on `main`** (PR #33) |
 | **D–G — Governed Access Layer & Context MCP (`ADR-019`)** | Read-only GA + MCP stdio server (`get_project_brief`, `get_envelope_state`, `get_governed_knowledge`, `get_compiled_context`), `mcp_audit_events`, `premise_manifest`, indicative `drift`, `EgressPolicy.max_egress_bytes` (floor `2048`), `user_version = 21`, plus N3/evidence integrity hardening (PR #38) | **Implemented on `main`** (PRs #36–#39; C4 protocol smoke test via Python SDK/stdio; real agent runtime validation pending) |
 | **Control Plane Session Hardening** | `38/38` mutable/executable HTTP routes protected by `require_session`, mandatory `LocalSessionManager` in routers, `fetchWithSession` + `401` UI feedback, introspective route guard | **Implemented on `main`** (PR #40; introspective guard executed on `fastapi==0.168.0`; `>=0.115.12,<1.0` minimum `0.115.12` not executed) |
-| **6.5–6.6 — Experimentation & Deterministic Distillation** | Evidence-gated experimentation, governed evolution, efficiency and deterministic distillation | **Planned** |
+| **H0 — Governed Autonomy Foundation (`ADR-020`)** | Continuous mandate decision revalidation (`H0.1`), Windows AppContainer/ACL/Job Object containment and cleanup retry (`H0.0`, Stage 3), positive read materialization, `allowed_commands` and egress decoupling (`H0.2a`), and independent 2nd-AppContainer verification with pre-hashed snapshots and `self_modified_oracle` (`H0.2b`) | **Implemented on `main`** (with explicit scope boundaries and residual risks documented in [H0 Guarantees & Limitations](docs/H0_GARANTIAS_E_LIMITACOES.md)) |
+| **6.5–6.6 — Experimentation & Deterministic Distillation** | Evidence-gated experimentation, governed evolution, efficiency and deterministic distillation | **Planned** (post-H1) |
 | **7.0 — Real Observatory & Dual UI Modes** | Unified **Normal Mode** ↔ **Fantasy Mode (*Reino da Inteligência*)** UI over the same neutral backend | **Planned** |
-| **Upcoming Horizon (Runtime & Mandate)** | Controlled validation in real MCP stdio runtime, end-to-end integration with a real client/agent, and future `ADR-020` for mandate, contextual authorization, and governed autonomy | **Planned / Next Work** |
+| **Upcoming Horizon (Pre-H1 & H1)** | Python 3.13 CI/Linux validation, end-to-end vertical demonstration, and controlled H1 A/B experiment before `ADR-021` | **Planned / Next Work** |
 
 ---
 
@@ -246,5 +247,6 @@ Supporting specifications and architectural records live in `docs/` (some intern
 - [Architecture Decision Records (ADRs)](docs/ADR/)
 - [ADR-019: Governed Access Layer & Cockpit Context MCP](docs/ADR/ADR-019-governed-access-layer-mcp.md)
 - [ADR-020: Autonomia Governada — Mandato, Execução, Verificação e Integração](docs/ADR/ADR-020-autonomia-governada.md)
+- [H0 Guarantees & Limitations](docs/H0_GARANTIAS_E_LIMITACOES.md)
 - [Security Policy](SECURITY.md)
 - [Contributing Guide](CONTRIBUTING.md)
