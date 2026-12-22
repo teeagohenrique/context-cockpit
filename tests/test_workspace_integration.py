@@ -16,7 +16,7 @@ from cockpit.domain.enums import (
     LifecycleState,
     StageStatus,
 )
-from cockpit.domain.models import Decision, Project, Stage
+from cockpit.domain.models import CommandSpec, Decision, Project, Stage
 from cockpit.harness.win_appcontainer import (
     AppContainerConfig,
     AppContainerResult,
@@ -86,8 +86,11 @@ def _seed_completed_execution(tmp_path: Path) -> tuple[Database, CockpitReposito
         goal_id="goal_3c",
         base_ref="HEAD",
         objective="Atualizar src/app.py",
+        allowed_read_paths=["."],
         allowed_write_paths=["src"],
         forbidden_paths=["README.md"],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        execution_policy_id="local_only",
         acceptance_criteria=["pytest pass"],
     )
     env = env_svc.validate_envelope(env.id, actor="validator")
@@ -736,7 +739,10 @@ def test_post_dispatch_mandate_invalidation_blocks_apply_without_git_and_preserv
         base_ref="HEAD",
         objective="Atualizar src/app.py",
         decision_ids=[dec_extra2.id],
+        allowed_read_paths=["."],
         allowed_write_paths=["src"],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        execution_policy_id="local_only",
         acceptance_criteria=["ok"],
     )
     env2 = env_svc2.validate_envelope(env2.id)
@@ -777,7 +783,7 @@ def test_post_dispatch_mandate_invalidation_blocks_apply_without_git_and_preserv
         env2.id,
         repo_root=repo_root2,
         appcontainer_config=AppContainerConfig(
-            python_exe=Path(r"C:\Python314\python.exe"),
+            python_exe=tmp_path / "python.exe",
             sandbox_root=tmp_path / "sb_sup_root",
         ),
         python_args=["-c", "pass"],

@@ -27,6 +27,11 @@ from cockpit.harness.win_appcontainer import (
     run_python_in_appcontainer,
 )
 from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
+from cockpit.services.egress_governance import (
+    EgressMode,
+    EgressPolicy,
+    check_egress_authorization_validity,
+)
 from cockpit.services.mission_envelope import (
     MandateDecisionValidationError,
     MissionEnvelopeService,
@@ -144,8 +149,7 @@ def _default_isolated_check_runner(
     config: AppContainerConfig,
 ) -> CheckCommandResult:
     """Executa check Python exclusivamente via AppContainer; falha fechado para outros executáveis."""
-    exe_name = Path(cmd.executable).name.lower()
-    if exe_name not in {"python", "python.exe"}:
+    if not MissionExecutorService._executable_matches_runtime(cmd.executable, config.python_exe):
         return CheckCommandResult(
             executable=cmd.executable,
             argv=list(cmd.argv),
@@ -198,6 +202,7 @@ class MissionExecutorService:
         python_args: Sequence[str],
         actor: str = "executor",
         check_commands: Sequence[CommandSpec] = (),
+        egress_policy: EgressPolicy | None = None,
         auth_audit: dict[str, str | None] | None = None,
         proposal_attempt_id: str | None = None,
         trace_id: str | None = None,
@@ -245,11 +250,38 @@ class MissionExecutorService:
                     f"trace_id {clean_trace_id!r} diverge do trace_id da tentativa."
                 )
             effective_trace_id = att_row["trace_id"]
+        effective_egress_policy = self._resolve_and_validate_egress_policy(
+            envelope,
+            egress_policy,
+        )
+
+        matched_primary = self._match_allowed_command(
+            envelope,
+            executable=appcontainer_config.python_exe.name,
+            argv=python_args,
+            cwd_rel=".",
+            env_profile="python_appcontainer_v1",
+            runtime_python_exe=appcontainer_config.python_exe,
+        )
+
         clamped_cfg = build_clamped_appcontainer_config(
             appcontainer_config, envelope.resource_budget
         )
+        clamped_cfg = replace(
+            clamped_cfg,
+            timeout_seconds=min(clamped_cfg.timeout_seconds, matched_primary.timeout_seconds),
+        )
         for cmd in check_commands:
-            self._validate_check_command(cmd)
+            self._validate_check_command(cmd, appcontainer_config.python_exe)
+            self._match_allowed_command(
+                envelope,
+                executable=cmd.executable,
+                argv=cmd.argv,
+                cwd_rel=cmd.cwd_rel,
+                env_profile=cmd.env_profile,
+                timeout_seconds=cmd.timeout_seconds,
+                runtime_python_exe=appcontainer_config.python_exe,
+            )
 
         now = utc_now_iso()
         audit = auth_audit or {}
@@ -308,6 +340,7 @@ class MissionExecutorService:
                 dispatched_env.base_ref,
                 process_cwd,
                 envelope=dispatched_env,
+                egress_policy=effective_egress_policy,
             )
             manifest_holder.append(manifest)
 
@@ -595,15 +628,177 @@ class MissionExecutorService:
             reconciled.append(updated)
         return reconciled
 
+    def _resolve_and_validate_egress_policy(
+        self,
+        envelope: MissionEnvelope,
+        egress_policy: EgressPolicy | None,
+    ) -> EgressPolicy:
+        """Determina o modo de egresso a partir das fontes que governam o Fluxo 2 e rejeita divergências.
+
+        Nota: ``proposal_attempt_id`` representa proveniência de proposta do Fluxo 1 (que pode ter
+        usado ``cloud_allowlisted`` para gerar a proposta) e não governa o egresso local do Fluxo 2.
+        """
+        mandated_modes: set[EgressMode] = set()
+
+        if envelope.execution_policy_id is not None:
+            raw_pol = envelope.execution_policy_id.strip().lower()
+            if not raw_pol:
+                raise ExecutionPreconditionError(
+                    "execution_policy_id vazio/inválido no MissionEnvelope."
+                )
+            if raw_pol in {"local_only", "appcontainer_local_only_v1"}:
+                mandated_modes.add(EgressMode.LOCAL_ONLY)
+            elif raw_pol == EgressMode.CLOUD_ALLOWLISTED.value:
+                mandated_modes.add(EgressMode.CLOUD_ALLOWLISTED)
+            else:
+                raise ExecutionPreconditionError(
+                    f"execution_policy_id desconhecido ou não suportado: {envelope.execution_policy_id!r}."
+                )
+
+        with self.repo.db.connect() as conn:
+            now_iso = utc_now_iso()
+            auth_rows = conn.execute(
+                """
+                SELECT authorization_ref, envelope_id, human_confirmation_evidence, expires_at
+                FROM egress_authorizations
+                WHERE envelope_id = ?;
+                """,
+                (envelope.id,),
+            ).fetchall()
+            if any(
+                check_egress_authorization_validity(conn, row, now_iso=now_iso) is None
+                for row in auth_rows
+            ):
+                mandated_modes.add(EgressMode.CLOUD_ALLOWLISTED)
+
+        if len(mandated_modes) > 1:
+            raise ExecutionPreconditionError(
+                "Inconsistência entre política do envelope e registros persistidos de egresso."
+            )
+
+        persisted_mode = next(iter(mandated_modes), None)
+        if persisted_mode is None:
+            raise ExecutionPreconditionError(
+                "Política de egresso persistida ausente no mandato; execução negada."
+            )
+        if persisted_mode == EgressMode.CLOUD_ALLOWLISTED:
+            raise ExecutionPreconditionError(
+                "Missão exige egress_mode='cloud_allowlisted', não suportado no Fluxo 2 sem broker de runtime."
+            )
+
+        if egress_policy is not None:
+            if egress_policy.mode != persisted_mode:
+                raise ExecutionPreconditionError(
+                    f"Divergência entre egress_policy informada ({egress_policy.mode.value!r}) "
+                    f"e política persistida do mandato ({persisted_mode.value!r})."
+                )
+            if egress_policy.mode != EgressMode.LOCAL_ONLY:
+                raise ExecutionPreconditionError(
+                    f"Modo de egresso não suportado no Fluxo 2 sem broker de runtime: {egress_policy.mode.value!r}."
+                )
+            return egress_policy
+
+        return EgressPolicy(mode=persisted_mode)
+
     @staticmethod
-    def _validate_check_command(cmd: CommandSpec) -> None:
-        exe_name = Path(cmd.executable).name.lower()
-        if exe_name not in {"python", "python.exe"}:
+    def _is_bare_python_name(executable: str) -> bool:
+        return (
+            "/" not in executable
+            and "\\" not in executable
+            and ":" not in executable
+            and executable.strip().lower() in {"python", "python.exe"}
+        )
+
+    @classmethod
+    def _executable_matches_runtime(
+        cls,
+        declared: str,
+        runtime_python_exe: Path,
+    ) -> bool:
+        if not runtime_python_exe.is_absolute():
+            return False
+        runtime_name = runtime_python_exe.name.lower()
+        if runtime_name not in {"python", "python.exe"}:
+            return False
+        if not cls._is_bare_python_name(declared):
+            return False
+        return declared.strip().lower() == runtime_name
+
+    @classmethod
+    def _validate_check_command(
+        cls, cmd: CommandSpec, runtime_python_exe: Path | None = None
+    ) -> None:
+        if not cls._is_bare_python_name(cmd.executable) or (
+            runtime_python_exe is not None
+            and not cls._executable_matches_runtime(cmd.executable, runtime_python_exe)
+        ):
             raise ExecutionPreconditionError(
                 f"Executável de check não suportado no isolamento atual: {cmd.executable!r}"
             )
-        if cmd.cwd_rel != ".":
-            normalize_workspace_relpath(cmd.cwd_rel)
+        norm_cwd = normalize_workspace_relpath(cmd.cwd_rel)
+        if norm_cwd != ".":
+            raise ExecutionPreconditionError(
+                f"cwd_rel={cmd.cwd_rel!r} não é suportado no isolamento atual; apenas '.' é permitido."
+            )
+        if cmd.env_profile != "python_appcontainer_v1":
+            raise ExecutionPreconditionError(
+                f"env_profile={cmd.env_profile!r} não é suportado no isolamento atual."
+            )
+
+    @classmethod
+    def _match_allowed_command(
+        cls,
+        envelope: MissionEnvelope,
+        *,
+        executable: str,
+        argv: Sequence[str],
+        cwd_rel: str,
+        env_profile: str,
+        runtime_python_exe: Path,
+        timeout_seconds: float | None = None,
+    ) -> CommandSpec:
+        """Exige correspondência exata contra ``envelope.allowed_commands`` (fail-closed)."""
+        if not envelope.allowed_commands:
+            raise ExecutionPreconditionError(
+                "MissionEnvelope não possui allowed_commands declarados; execução negada."
+            )
+        if not cls._executable_matches_runtime(executable, runtime_python_exe):
+            raise ExecutionPreconditionError(
+                f"Executável não suportado no isolamento atual: {executable!r}"
+            )
+        norm_cwd = normalize_workspace_relpath(cwd_rel)
+        if norm_cwd != ".":
+            raise ExecutionPreconditionError(
+                f"cwd_rel={cwd_rel!r} não é suportado no isolamento atual; apenas '.' é permitido."
+            )
+        if env_profile != "python_appcontainer_v1":
+            raise ExecutionPreconditionError(
+                f"env_profile={env_profile!r} não é suportado no isolamento atual."
+            )
+
+        req_argv = list(argv)
+        exceeded_timeout: float | None = None
+        for spec in envelope.allowed_commands:
+            if not cls._executable_matches_runtime(spec.executable, runtime_python_exe):
+                continue
+            if list(spec.argv) != req_argv:
+                continue
+            if normalize_workspace_relpath(spec.cwd_rel) != norm_cwd:
+                continue
+            if spec.env_profile != env_profile:
+                continue
+            if timeout_seconds is not None and timeout_seconds > spec.timeout_seconds:
+                exceeded_timeout = spec.timeout_seconds
+                continue
+            return spec
+
+        if exceeded_timeout is not None:
+            raise ExecutionPreconditionError(
+                f"timeout_seconds={timeout_seconds} excede o limite do CommandSpec ({exceeded_timeout})."
+            )
+        raise ExecutionPreconditionError(
+            f"Comando não autorizado por allowed_commands do MissionEnvelope: {executable!r} {req_argv!r}."
+        )
 
     def _validate_preconditions(
         self, envelope_id: str, repo_root: Path
@@ -618,6 +813,14 @@ class MissionExecutorService:
         if not envelope.verify_integrity():
             raise ExecutionIntegrityError(
                 f"Falha de integridade: envelope_hash de {envelope.id} diverge do conteúdo."
+            )
+        if envelope.retry_budget != 0:
+            raise ExecutionPreconditionError(
+                f"retry_budget={envelope.retry_budget} não é suportado no executor atual; apenas 0 é permitido."
+            )
+        if envelope.stop_conditions:
+            raise ExecutionPreconditionError(
+                "stop_conditions não são suportadas no executor atual; apenas lista vazia é permitida."
             )
 
         auth_ref = (envelope.authorization_ref or "").strip()

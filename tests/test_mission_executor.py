@@ -21,6 +21,7 @@ from cockpit.harness.win_appcontainer import (
 )
 from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
+from cockpit.services.egress_governance import EgressMode, EgressPolicy
 from cockpit.services.mission_envelope import MissionEnvelopeService
 from cockpit.services.mission_executor import (
     MAX_ACTIVE_PROCESS_LIMIT,
@@ -95,8 +96,13 @@ def _seed_authorized_envelope(
     *,
     authorize: bool = True,
     decision_state: LifecycleState = LifecycleState.APPROVED,
+    allowed_read_paths: Sequence[str] = (".",),
     allowed_write_paths: Sequence[str] = ("src",),
     forbidden_paths: Sequence[str] = ("README.md",),
+    allowed_commands: Sequence[CommandSpec] | None = None,
+    retry_budget: int = 0,
+    stop_conditions: Sequence[str] = (),
+    execution_policy_id: str | None = "local_only",
     resource_budget: dict[str, int | float] | None = None,
 ) -> tuple[Database, CockpitRepository, Path, str, str]:
     db = Database(tmp_path / "exec.db")
@@ -123,14 +129,27 @@ def _seed_authorized_envelope(
     repo_root = tmp_path / "main_repo"
     _init_git_repo(repo_root)
 
+    default_cmds = (
+        list(allowed_commands)
+        if allowed_commands is not None
+        else [
+            CommandSpec(executable="python.exe", argv=["-c", "pass"]),
+            CommandSpec(executable="python.exe", argv=["-m", "pytest"]),
+        ]
+    )
     env_svc = MissionEnvelopeService(repo)
     env = env_svc.create_envelope(
         project_id=project.id,
         goal_id="goal_3b",
         base_ref="HEAD",
         objective="Atualizar src/app.py",
+        allowed_read_paths=list(allowed_read_paths),
         allowed_write_paths=list(allowed_write_paths),
         forbidden_paths=list(forbidden_paths),
+        allowed_commands=default_cmds,
+        retry_budget=retry_budget,
+        stop_conditions=list(stop_conditions),
+        execution_policy_id=execution_policy_id,
         acceptance_criteria=["pytest pass"],
         resource_budget=resource_budget or {},
     )
@@ -588,7 +607,10 @@ def test_execute_envelope_revalidates_mandate_decisions_and_storage_fail_closed(
         base_ref="HEAD",
         objective="Com decision_ids",
         decision_ids=[extra_dec.id],
+        allowed_read_paths=["."],
         allowed_write_paths=["src"],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        execution_policy_id="local_only",
         acceptance_criteria=["ok"],
     )
     env3 = env_svc3.validate_envelope(env3.id)
@@ -626,3 +648,589 @@ def test_execute_envelope_revalidates_mandate_decisions_and_storage_fail_closed(
             appcontainer_config=_base_config(tmp_path),
             python_args=["-c", "pass"],
         )
+
+
+def test_m3_executor_propagates_egress_policy_to_materialize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3 (executor): MissionExecutorService propaga egress_policy=LOCAL_ONLY ao materializador."""
+    _db, repo, repo_root, _pid, env_id = _seed_authorized_envelope(tmp_path)
+    seen_modes: list[EgressMode | None] = []
+
+    import cockpit.services.mission_executor as exec_mod
+
+    real_materialize = exec_mod.materialize_isolated_workspace
+
+    def _spy_materialize(*args, **kwargs):
+        pol = kwargs.get("egress_policy")
+        seen_modes.append(pol.mode if pol is not None else None)
+        return real_materialize(*args, **kwargs)
+
+    monkeypatch.setattr(exec_mod, "materialize_isolated_workspace", _spy_materialize)
+    svc = MissionExecutorService(repo, harness_runner=_fake_harness_runner(tmp_path))
+    rec = svc.execute_envelope(
+        env_id,
+        repo_root=repo_root,
+        appcontainer_config=_base_config(tmp_path),
+        python_args=["-c", "pass"],
+    )
+    assert rec.final_status == MissionEnvelopeStatus.COMPLETED
+    assert seen_modes == [EgressMode.LOCAL_ONLY]
+
+
+@pytest.mark.parametrize(
+    ("allowed_commands", "python_args", "should_succeed"),
+    [
+        ([], ["-c", "pass"], False),
+        ([CommandSpec(executable="python.exe", argv=["-c", "pass"])], ["-c", "pass", "--extra"], False),
+        ([CommandSpec(executable="python.exe", argv=["-m", "pytest"])], ["-c", "print(1)"], False),
+        ([CommandSpec(executable="python.exe", argv=["-c", "pass"], timeout_seconds=4.0)], ["-c", "pass"], True),
+    ],
+)
+def test_m6_execute_envelope_enforces_exact_allowed_commands_and_timeout(
+    tmp_path: Path,
+    allowed_commands: list[CommandSpec],
+    python_args: list[str],
+    should_succeed: bool,
+) -> None:
+    """M6: python_args exige correspondência exata com allowed_commands; timeout é limitado ao CommandSpec."""
+    _db, repo, repo_root, _pid, env_id = _seed_authorized_envelope(
+        tmp_path, allowed_commands=allowed_commands
+    )
+    observed_timeouts: list[float] = []
+    inner_runner = _fake_harness_runner(tmp_path)
+
+    def _capturing_runner(config: AppContainerConfig, args: Sequence[str], **kwargs):
+        observed_timeouts.append(config.timeout_seconds)
+        return inner_runner(config, args, **kwargs)
+
+    svc = MissionExecutorService(repo, harness_runner=_capturing_runner)
+    if should_succeed:
+        rec = svc.execute_envelope(
+            env_id,
+            repo_root=repo_root,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=python_args,
+        )
+        assert rec.final_status == MissionEnvelopeStatus.COMPLETED
+        assert observed_timeouts == [4.0]
+    else:
+        with pytest.raises(ExecutionPreconditionError):
+            svc.execute_envelope(
+                env_id,
+                repo_root=repo_root,
+                appcontainer_config=_base_config(tmp_path),
+                python_args=python_args,
+            )
+        assert observed_timeouts == []
+
+
+@pytest.mark.parametrize(
+    "bad_check",
+    [
+        CommandSpec(executable="python.exe", argv=["-m", "unittest"]),
+        CommandSpec(executable="cmd.exe", argv=["/c", "echo", "hi"]),
+        CommandSpec(executable="python.exe", argv=["-m", "pytest"], env_profile="host_full"),
+        CommandSpec(executable="python.exe", argv=["-m", "pytest"], cwd_rel="src"),
+        CommandSpec(executable="python.exe", argv=["-m", "pytest"], timeout_seconds=99.0),
+    ],
+)
+def test_m7_execute_envelope_rejects_unmatched_check_commands_fail_closed(
+    tmp_path: Path, bad_check: CommandSpec
+) -> None:
+    """M7: check_commands exige correspondência exata com allowed_commands (executável, argv, cwd_rel='.', env_profile, timeout)."""
+    _db, repo, repo_root, _pid, env_id = _seed_authorized_envelope(
+        tmp_path,
+        allowed_commands=[
+            CommandSpec(executable="python.exe", argv=["-c", "pass"]),
+            CommandSpec(executable="python.exe", argv=["-m", "pytest"], timeout_seconds=10.0),
+        ],
+    )
+    called = False
+
+    def _forbidden_runner(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("harness_runner não deveria executar com check_command inválido")
+
+    svc = MissionExecutorService(repo, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError):
+        svc.execute_envelope(
+            env_id,
+            repo_root=repo_root,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+            check_commands=[bad_check],
+        )
+    assert called is False
+
+
+def test_m8_and_m9_reject_unsupported_retry_budget_and_stop_conditions(tmp_path: Path) -> None:
+    """M8 & M9: retry_budget > 0 e stop_conditions não vazias falham fechado antes do dispatch."""
+    _db1, repo1, repo_root1, _pid1, env_retry = _seed_authorized_envelope(
+        tmp_path / "retry1", retry_budget=1
+    )
+    called = False
+
+    def _forbidden_runner(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("harness_runner não deveria executar")
+
+    svc1 = MissionExecutorService(repo1, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError, match="retry_budget"):
+        svc1.execute_envelope(
+            env_retry,
+            repo_root=repo_root1,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
+
+    _db2, repo2, repo_root2, _pid2, env_stop = _seed_authorized_envelope(
+        tmp_path / "stop1", stop_conditions=["max_cost_1usd"]
+    )
+    svc2 = MissionExecutorService(repo2, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError, match="stop_conditions"):
+        svc2.execute_envelope(
+            env_stop,
+            repo_root=repo_root2,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
+    assert called is False
+
+
+def test_m10_flow2_rejects_cloud_allowlisted_and_accepts_local_only(tmp_path: Path) -> None:
+    """M10: vínculo fail-closed entre política persistida da missão e egress_policy no Fluxo 2."""
+    called = False
+
+    def _forbidden_runner(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("harness_runner não deveria executar em falha de egresso")
+
+    # 1. LOCAL_ONLY autorizado no mandato + argumento egress_policy omitido -> aceito
+    _db1, repo1, repo_root1, _pid1, env_local = _seed_authorized_envelope(
+        tmp_path / "m10_1", execution_policy_id="local_only"
+    )
+    svc1 = MissionExecutorService(repo1, harness_runner=_fake_harness_runner(tmp_path / "r1"))
+    rec1 = svc1.execute_envelope(
+        env_local,
+        repo_root=repo_root1,
+        appcontainer_config=_base_config(tmp_path),
+        python_args=["-c", "pass"],
+    )
+    assert rec1.final_status == MissionEnvelopeStatus.COMPLETED
+
+    # 2. CLOUD_ALLOWLISTED exigido pelo mandato + argumento omitido -> rejeitado (sem downgrade)
+    _db2, repo2, repo_root2, _pid2, env_cloud = _seed_authorized_envelope(
+        tmp_path / "m10_2", execution_policy_id="cloud_allowlisted"
+    )
+    svc2 = MissionExecutorService(repo2, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError, match="cloud_allowlisted"):
+        svc2.execute_envelope(
+            env_cloud,
+            repo_root=repo_root2,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
+
+    # 3. CLOUD_ALLOWLISTED exigido pelo mandato + argumento LOCAL_ONLY -> rejeitado
+    with pytest.raises(ExecutionPreconditionError, match="cloud_allowlisted"):
+        svc2.execute_envelope(
+            env_cloud,
+            repo_root=repo_root2,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+            egress_policy=EgressPolicy(mode=EgressMode.LOCAL_ONLY),
+        )
+
+    # 4. LOCAL_ONLY exigido pelo mandato + argumento CLOUD_ALLOWLISTED -> rejeitado
+    _db4, repo4, repo_root4, _pid4, env_local4 = _seed_authorized_envelope(
+        tmp_path / "m10_4", execution_policy_id="local_only"
+    )
+    svc4 = MissionExecutorService(repo4, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError, match="Divergência|cloud_allowlisted"):
+        svc4.execute_envelope(
+            env_local4,
+            repo_root=repo_root4,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+            egress_policy=EgressPolicy(mode=EgressMode.CLOUD_ALLOWLISTED),
+        )
+
+    # 5a. Ausência completa de política persistida -> rejeitado mesmo com egress_policy=LOCAL_ONLY
+    _db_none, repo_none, repo_root_none, _pid_none, env_none = _seed_authorized_envelope(
+        tmp_path / "m10_none", execution_policy_id=None
+    )
+    svc_none = MissionExecutorService(repo_none, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError, match="ausente"):
+        svc_none.execute_envelope(
+            env_none,
+            repo_root=repo_root_none,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
+    with pytest.raises(ExecutionPreconditionError, match="ausente"):
+        svc_none.execute_envelope(
+            env_none,
+            repo_root=repo_root_none,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+            egress_policy=EgressPolicy(mode=EgressMode.LOCAL_ONLY),
+        )
+
+    # 5b. Política desconhecida -> rejeitado fail-closed
+    _db5, repo5, repo_root5, _pid5, env_unk = _seed_authorized_envelope(
+        tmp_path / "m10_5", execution_policy_id="unknown_policy"
+    )
+    svc5 = MissionExecutorService(repo5, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError, match="execution_policy_id"):
+        svc5.execute_envelope(
+            env_unk,
+            repo_root=repo_root5,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
+
+    # 5c. Inconsistência entre execution_policy_id=local_only e EgressAuthorization vigente -> rejeitado
+    db6, repo6, repo_root6, _pid6, env_inconsistent = _seed_authorized_envelope(
+        tmp_path / "m10_6", execution_policy_id="local_only"
+    )
+    with db6.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO egress_authorizations (
+                authorization_ref, envelope_id, package_hash,
+                provider, model, endpoint, purpose, operation,
+                human_confirmation_evidence, expires_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                "auth_cloud_1",
+                env_inconsistent,
+                "sha256:" + ("a" * 64),
+                "openai",
+                "gpt-4.1",
+                "https://api.openai.com/v1",
+                "code_proposal",
+                "propose",
+                "human_ok",
+                "2099-01-01T00:00:00+00:00",
+                "2026-12-22T00:00:00+00:00",
+            ),
+        )
+    svc6 = MissionExecutorService(repo6, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError, match="Inconsistência"):
+        svc6.execute_envelope(
+            env_inconsistent,
+            repo_root=repo_root6,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
+    assert called is False
+
+    # 5d. Registro histórico expirado em egress_authorizations e decisão negada (allowed=0) não invalidam LOCAL_ONLY vigente
+    db7, repo7, repo_root7, _pid7, env_hist = _seed_authorized_envelope(
+        tmp_path / "m10_7", execution_policy_id="local_only"
+    )
+    with db7.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO egress_authorizations (
+                authorization_ref, envelope_id, package_hash,
+                provider, model, endpoint, purpose, operation,
+                human_confirmation_evidence, expires_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                "auth_cloud_expired",
+                env_hist,
+                "sha256:" + ("b" * 64),
+                "openai",
+                "gpt-4.1",
+                "https://api.openai.com/v1",
+                "code_proposal",
+                "propose",
+                "human_ok",
+                "2020-01-01T00:00:00+00:00",
+                "2020-01-01T00:00:00+00:00",
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO egress_decisions (
+                decision_id, envelope_id, authorization_ref,
+                package_hash, expected_package_hash, mode,
+                provider, model, endpoint, purpose, operation,
+                authenticated_principal, allowed, reason_code,
+                excluded_paths_json, secret_findings_count, execution_ref, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                "egd_denied_hist",
+                env_hist,
+                None,
+                "sha256:" + ("c" * 64),
+                None,
+                "cloud_allowlisted",
+                "openai",
+                "gpt-4.1",
+                "https://api.openai.com/v1",
+                "code_proposal",
+                "propose",
+                "human",
+                0,
+                "cloud_denied_hist",
+                "[]",
+                0,
+                None,
+                "2020-01-01T00:00:00+00:00",
+            ),
+        )
+    svc7 = MissionExecutorService(repo7, harness_runner=_fake_harness_runner(tmp_path / "r7"))
+    rec7 = svc7.execute_envelope(
+        env_hist,
+        repo_root=repo_root7,
+        appcontainer_config=_base_config(tmp_path),
+        python_args=["-c", "pass"],
+    )
+    assert rec7.final_status == MissionEnvelopeStatus.COMPLETED
+
+    # 5e. EgressAuthorization sem human_confirmation_evidence, já consumida, ou de outro envelope
+    #     não é tratada como autorização cloud vigente para este envelope
+    db8, repo8, repo_root8, _pid8, env_other = _seed_authorized_envelope(
+        tmp_path / "m10_8", execution_policy_id="local_only"
+    )
+    with db8.transaction() as conn:
+        # Sem human_confirmation_evidence
+        conn.execute(
+            """
+            INSERT INTO egress_authorizations (
+                authorization_ref, envelope_id, package_hash,
+                provider, model, endpoint, purpose, operation,
+                human_confirmation_evidence, expires_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                "auth_no_ev",
+                env_other,
+                "sha256:" + ("d" * 64),
+                "openai",
+                "gpt-4.1",
+                "https://api.openai.com/v1",
+                "code_proposal",
+                "propose",
+                "",
+                "2099-01-01T00:00:00+00:00",
+                "2026-12-22T00:00:00+00:00",
+            ),
+        )
+        # Já consumida (seal_verified_consumed)
+        conn.execute(
+            """
+            INSERT INTO egress_authorizations (
+                authorization_ref, envelope_id, package_hash,
+                provider, model, endpoint, purpose, operation,
+                human_confirmation_evidence, expires_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                "auth_consumed",
+                env_other,
+                "sha256:" + ("e" * 64),
+                "openai",
+                "gpt-4.1",
+                "https://api.openai.com/v1",
+                "code_proposal",
+                "propose",
+                "human_ok",
+                "2099-01-01T00:00:00+00:00",
+                "2026-12-22T00:00:00+00:00",
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO egress_decisions (
+                decision_id, envelope_id, authorization_ref,
+                package_hash, expected_package_hash, mode,
+                provider, model, endpoint, purpose, operation,
+                authenticated_principal, allowed, reason_code,
+                excluded_paths_json, secret_findings_count, execution_ref, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                "egd_consumed",
+                env_other,
+                "auth_consumed",
+                "sha256:" + ("e" * 64),
+                "sha256:" + ("e" * 64),
+                "cloud_allowlisted",
+                "openai",
+                "gpt-4.1",
+                "https://api.openai.com/v1",
+                "code_proposal",
+                "propose",
+                "human",
+                1,
+                "seal_verified_consumed",
+                "[]",
+                0,
+                None,
+                "2026-12-22T00:00:00+00:00",
+            ),
+        )
+        # Vinculada a outro envelope
+        conn.execute(
+            """
+            INSERT INTO egress_authorizations (
+                authorization_ref, envelope_id, package_hash,
+                provider, model, endpoint, purpose, operation,
+                human_confirmation_evidence, expires_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                "auth_other_env",
+                "env_foreign_999",
+                "sha256:" + ("f" * 64),
+                "openai",
+                "gpt-4.1",
+                "https://api.openai.com/v1",
+                "code_proposal",
+                "propose",
+                "human_ok",
+                "2099-01-01T00:00:00+00:00",
+                "2026-12-22T00:00:00+00:00",
+            ),
+        )
+    svc8 = MissionExecutorService(repo8, harness_runner=_fake_harness_runner(tmp_path / "r8"))
+    rec8 = svc8.execute_envelope(
+        env_other,
+        repo_root=repo_root8,
+        appcontainer_config=_base_config(tmp_path),
+        python_args=["-c", "pass"],
+    )
+    assert rec8.final_status == MissionEnvelopeStatus.COMPLETED
+
+
+def test_m6_m7_reject_different_python_paths_sharing_basename(tmp_path: Path) -> None:
+    """M6/M7: caminhos com separador/drive (mesmo basename python.exe) são rejeitados; múltiplos timeouts no mesmo argv casam corretamente."""
+    rogue_python = r"C:\evil\python.exe"
+    posix_rogue = "/tmp/python"
+    called = False
+
+    def _forbidden_runner(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("harness_runner não deveria executar para caminho de python.exe divergente")
+
+    # 1. Comando principal declarado com caminho contendo separador/drive -> rejeitado
+    _db1, repo1, repo_root1, _pid1, env1 = _seed_authorized_envelope(
+        tmp_path / "exe1",
+        allowed_commands=[CommandSpec(executable=rogue_python, argv=["-c", "pass"])],
+    )
+    svc1 = MissionExecutorService(repo1, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError, match="allowed_commands"):
+        svc1.execute_envelope(
+            env1,
+            repo_root=repo_root1,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
+
+    # 2. Check command com caminho diferente compartilhando basename python.exe / /tmp/python -> rejeitado
+    _db2, repo2, repo_root2, _pid2, env2 = _seed_authorized_envelope(
+        tmp_path / "exe2",
+        allowed_commands=[
+            CommandSpec(executable="python.exe", argv=["-c", "pass"]),
+            CommandSpec(executable="python.exe", argv=["-m", "pytest"]),
+        ],
+    )
+    svc2 = MissionExecutorService(repo2, harness_runner=_forbidden_runner)
+    for bad_exe in (rogue_python, posix_rogue):
+        with pytest.raises(ExecutionPreconditionError, match="não suportado"):
+            svc2.execute_envelope(
+                env2,
+                repo_root=repo_root2,
+                appcontainer_config=_base_config(tmp_path),
+                python_args=["-c", "pass"],
+                check_commands=[CommandSpec(executable=bad_exe, argv=["-m", "pytest"])],
+            )
+    assert called is False
+
+    # 3. Dois CommandSpecs com mesmo argv e timeouts diferentes (10.0 e 30.0):
+    #    timeout_seconds=20.0 casa com o segundo; timeout_seconds=40.0 falha após percorrer todos.
+    _db3, repo3, repo_root3, _pid3, env3 = _seed_authorized_envelope(
+        tmp_path / "exe3",
+        allowed_commands=[
+            CommandSpec(executable="python.exe", argv=["-c", "pass"]),
+            CommandSpec(executable="python.exe", argv=["-m", "pytest"], timeout_seconds=10.0),
+            CommandSpec(executable="python.exe", argv=["-m", "pytest"], timeout_seconds=30.0),
+        ],
+    )
+    svc3 = MissionExecutorService(
+        repo3,
+        harness_runner=_fake_harness_runner(tmp_path / "r3"),
+        check_runner=lambda ws, cmd, cfg: CheckCommandResult(
+            executable=cmd.executable,
+            argv=list(cmd.argv),
+            exit_code=0,
+            stdout="ok",
+            stderr="",
+            passed=True,
+        ),
+    )
+    rec3 = svc3.execute_envelope(
+        env3,
+        repo_root=repo_root3,
+        appcontainer_config=_base_config(tmp_path),
+        python_args=["-c", "pass"],
+        check_commands=[CommandSpec(executable="python.exe", argv=["-m", "pytest"], timeout_seconds=20.0)],
+    )
+    assert rec3.final_status == MissionEnvelopeStatus.COMPLETED
+
+    with pytest.raises(ExecutionPreconditionError, match="timeout_seconds"):
+        _db4, repo4, repo_root4, _pid4, env4 = _seed_authorized_envelope(
+            tmp_path / "exe4",
+            allowed_commands=[
+                CommandSpec(executable="python.exe", argv=["-c", "pass"]),
+                CommandSpec(executable="python.exe", argv=["-m", "pytest"], timeout_seconds=10.0),
+                CommandSpec(executable="python.exe", argv=["-m", "pytest"], timeout_seconds=30.0),
+            ],
+        )
+        svc4 = MissionExecutorService(repo4, harness_runner=_forbidden_runner)
+        svc4.execute_envelope(
+            env4,
+            repo_root=repo_root4,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+            check_commands=[CommandSpec(executable="python.exe", argv=["-m", "pytest"], timeout_seconds=40.0)],
+        )
+
+    # 4. Divergência de nome ('python' vs runtime 'python.exe') e resolução ambígua por PATH (python_exe relativo)
+    _db5, repo5, repo_root5, _pid5, env5 = _seed_authorized_envelope(
+        tmp_path / "exe5",
+        allowed_commands=[CommandSpec(executable="python", argv=["-c", "pass"])],
+    )
+    svc5 = MissionExecutorService(repo5, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError, match="allowed_commands"):
+        svc5.execute_envelope(
+            env5,
+            repo_root=repo_root5,
+            appcontainer_config=_base_config(tmp_path),  # runtime_python_exe.name == 'python.exe'
+            python_args=["-c", "pass"],
+        )
+
+    _db6, repo6, repo_root6, _pid6, env6 = _seed_authorized_envelope(tmp_path / "exe6")
+    svc6 = MissionExecutorService(repo6, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError, match="não suportado"):
+        svc6.execute_envelope(
+            env6,
+            repo_root=repo_root6,
+            appcontainer_config=AppContainerConfig(
+                python_exe=Path("python.exe"),
+                sandbox_root=tmp_path / "sandbox",
+            ),
+            python_args=["-c", "pass"],
+        )
+    assert called is False

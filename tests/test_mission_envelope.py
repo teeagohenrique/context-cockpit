@@ -850,3 +850,58 @@ def test_supersedes_chain_revoked_successor_self_ref_and_cross_project(tmp_path:
         ).status
         == MissionEnvelopeStatus.AUTHORIZED
     )
+
+
+@pytest.mark.parametrize(
+    "bad_glob",
+    ["src/*.py", "src/?.py", "src/[a-z].py"],
+)
+def test_m1_rejects_globs_in_literal_mandate_paths(tmp_path: Path, bad_glob: str) -> None:
+    """M1: rejeita globs (*, ?, [) em allowed_read_paths, allowed_write_paths, forbidden_paths e cwd_rel."""
+    db = Database(tmp_path / "m1.db")
+    repo = CockpitRepository(db)
+    project = repo.create_project(Project(name="M1", north_star="Glob reject"))
+    svc = MissionEnvelopeService(repo)
+
+    with pytest.raises(EnvelopeValidationError, match="glob"):
+        svc.create_envelope(
+            project_id=project.id,
+            goal_id="g_m1",
+            base_ref="HEAD",
+            objective="Glob em read",
+            allowed_read_paths=[bad_glob],
+            allowed_write_paths=["src/app.py"],
+            acceptance_criteria=["ok"],
+        )
+
+    with pytest.raises(EnvelopeValidationError, match="glob"):
+        svc.create_envelope(
+            project_id=project.id,
+            goal_id="g_m1",
+            base_ref="HEAD",
+            objective="Glob em write",
+            allowed_write_paths=[bad_glob],
+            acceptance_criteria=["ok"],
+        )
+
+    with pytest.raises(EnvelopeValidationError, match="glob"):
+        svc.create_envelope(
+            project_id=project.id,
+            goal_id="g_m1",
+            base_ref="HEAD",
+            objective="Glob em forbidden",
+            allowed_write_paths=["src/app.py"],
+            forbidden_paths=[bad_glob],
+            acceptance_criteria=["ok"],
+        )
+
+    with pytest.raises(EnvelopeValidationError, match="glob"):
+        svc.create_envelope(
+            project_id=project.id,
+            goal_id="g_m1",
+            base_ref="HEAD",
+            objective="Glob em cwd_rel",
+            allowed_write_paths=["src/app.py"],
+            allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"], cwd_rel=bad_glob)],
+            acceptance_criteria=["ok"],
+        )

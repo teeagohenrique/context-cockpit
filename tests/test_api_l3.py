@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from cockpit.api.app import create_app
 from cockpit.domain.enums import LifecycleState, MissionEnvelopeStatus, StageStatus
-from cockpit.domain.models import Decision, MissionExecutionRecord, Project, Stage
+from cockpit.domain.models import CommandSpec, Decision, MissionExecutionRecord, Project, Stage
 from cockpit.harness.win_appcontainer import (
     AppContainerConfig,
     AppContainerResult,
@@ -100,7 +100,10 @@ def _seed_l3_fixture(tmp_path: Path) -> dict[str, str]:
         goal_id="goal_l3",
         base_ref="HEAD",
         objective="Envelope em DRAFT",
+        allowed_read_paths=["."],
         allowed_write_paths=["src"],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        execution_policy_id="local_only",
         acceptance_criteria=["pytest pass"],
     )
     env_val = env_svc.create_envelope(
@@ -108,7 +111,10 @@ def _seed_l3_fixture(tmp_path: Path) -> dict[str, str]:
         goal_id="goal_l3",
         base_ref="HEAD",
         objective="Atualizar src/app.py",
+        allowed_read_paths=["."],
         allowed_write_paths=["src"],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        execution_policy_id="local_only",
         acceptance_criteria=["pytest pass"],
     )
     env_val = env_svc.validate_envelope(env_val.id, actor="validator")
@@ -1110,3 +1116,154 @@ def test_l3_http_rejects_blank_authorization_ref_and_fails_closed_on_sqlite_erro
     st_res = client.get(f"/api/executions/{exec_id}/integration")
     assert st_res.status_code == 200
     assert st_res.json() == {"integration": None, "events": []}
+
+
+def test_m6_http_execute_rejects_unauthorized_python_args_with_409(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M6 (HTTP): POST /execute com python_args fora de allowed_commands retorna 409 sem acionar harness_runner."""
+    ids = _seed_l3_fixture(tmp_path)
+    monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+    monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+
+    called = False
+
+    def _forbidden_runner(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("harness_runner não deveria ser chamado para comando não autorizado")
+
+    app = create_app(ids["db_path"])
+    repo = CockpitRepository(Database(ids["db_path"]))
+    app.state.l3_executor = MissionExecutorService(repo, harness_runner=_forbidden_runner)
+    with _auth_client(app) as client:
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+            ).status_code
+            == 200
+        )
+        res = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/execute",
+            json={"repo_root": ids["repo_root"], "python_args": ["-c", "print(1)"]},
+        )
+        assert res.status_code == 409
+        assert "allowed_commands" in res.json()["detail"]
+    assert called is False
+
+
+def test_api_plan_validate_authorize_execute_end_to_end_with_governed_egress_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fluxo normal da API (POST /plans -> /validate -> /authorize -> /execute) estabelece execution_policy_id='local_only'."""
+    db_path = tmp_path / "e2e_l3.db"
+    db = Database(db_path)
+    repo = CockpitRepository(db)
+    project = repo.create_project(Project(name="E2E L3", north_star="API governed egress"))
+    stage = repo.create_stage(
+        Stage(project_id=project.id, title="S1", objective="E2E", status=StageStatus.ACTIVE)
+    )
+    decision = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Aprovar E2E",
+            rationale="Governança",
+            author="lead",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    repo_root = tmp_path / "repo"
+    _init_git_repo(repo_root)
+    repo.update_project_source_root(project.id, str(repo_root))
+
+    monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+    monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+
+    def _runner(config, python_args, *, working_subdir=None, pre_execution_hook=None, post_execution_hook=None):
+        wd = tmp_path / "sb_e2e" / "cwd" / (working_subdir or "repo")
+        if pre_execution_hook:
+            pre_execution_hook(wd)
+        (wd / "src" / "app.py").write_text("print('e2e')\n", encoding="utf-8")
+        res = AppContainerResult(
+            exit_code=0,
+            stdout="OK\n",
+            stderr="",
+            output_truncated=False,
+            timed_out=False,
+            termination_state=TerminationState.TERMINATION_CONFIRMED,
+            evidence=ExecutionEvidence(
+                creation=PhaseStatus.VERIFIED,
+                identity=PhaseStatus.VERIFIED,
+                environment=PhaseStatus.VERIFIED,
+                filesystem=PhaseStatus.VERIFIED,
+                network=PhaseStatus.NOT_APPLICABLE,
+                termination=TerminationState.TERMINATION_CONFIRMED,
+                cleanup=PhaseStatus.VERIFIED,
+            ),
+            cleanup_errors=(),
+            profile_name="cockpit.ac.e2e",
+            work_root=tmp_path / "sb_e2e",
+            cwd=wd,
+        )
+        if post_execution_hook:
+            post_execution_hook(wd, res)
+        return res
+
+    app = create_app(str(db_path))
+    app.state.l3_executor = MissionExecutorService(repo, harness_runner=_runner)
+    with _auth_client(app) as client:
+        plan_res = client.post(
+            f"/api/projects/{project.id}/plans",
+            json={
+                "goal_id": "goal_e2e",
+                "objective": "Planejar e executar via API",
+                "base_ref": "HEAD",
+                "max_missions_per_goal": 2,
+                "decision_ids": [decision.id],
+                "steps": [
+                    {
+                        "step_key": "step_1",
+                        "objective": "Atualizar src/app.py",
+                        "allowed_read_paths": ["."],
+                        "allowed_write_paths": ["src"],
+                        "allowed_commands": [
+                            {"executable": "python.exe", "argv": ["-c", "pass"]}
+                        ],
+                        "acceptance_criteria": ["pass"],
+                    }
+                ],
+            },
+        )
+        assert plan_res.status_code == 201
+        env_id = plan_res.json()["steps"][0]["envelope_id"]
+
+        created_env = repo.get_mission_envelope(env_id)
+        assert created_env is not None
+        assert created_env.execution_policy_id == "local_only"
+
+        assert (
+            client.post(
+                f"/api/envelopes/{env_id}/validate",
+                json={"actor": "validator"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/envelopes/{env_id}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": decision.id},
+            ).status_code
+            == 200
+        )
+        exec_res = client.post(
+            f"/api/envelopes/{env_id}/execute",
+            json={"repo_root": str(repo_root), "python_args": ["-c", "pass"]},
+        )
+        assert exec_res.status_code == 200
+        assert exec_res.json()["final_status"] == MissionEnvelopeStatus.COMPLETED.value

@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from cockpit.api.app import create_app
 from cockpit.api.session_auth import AUTHENTICATED_PRINCIPAL
 from cockpit.domain.enums import LifecycleState, StageStatus
-from cockpit.domain.models import Decision, Project, Stage
+from cockpit.domain.models import CommandSpec, Decision, Project, Stage
 from cockpit.domain.security import compute_content_hash
 from cockpit.harness.win_appcontainer import (
     AppContainerConfig,
@@ -139,8 +139,11 @@ def _seed_env(tmp_path: Path, *, authorize: bool = True) -> dict[str, object]:
         goal_id="goal_p3",
         base_ref="HEAD",
         objective="Corrigir src/app.py",
+        allowed_read_paths=["."],
         allowed_write_paths=["src"],
         forbidden_paths=[".env"],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        execution_policy_id="local_only",
         acceptance_criteria=["pytest pass"],
     )
     env = env_svc.validate_envelope(env.id, actor="validator")
@@ -601,6 +604,9 @@ def test_http_propose_to_execute_handoff_end_to_end(
     exe = exec_resp.json()
     assert exe["proposal_attempt_id"] == prop["attempt_id"]
     assert exe["trace_id"] == "trc_e2e_1"
+    attempts = _fetch_attempts(db, env.id)  # type: ignore[attr-defined]
+    assert len(attempts) == 1
+    assert attempts[0]["egress_mode"] == "cloud_allowlisted"
 
 
 def test_adapter_error_precedence_over_output_truncated_and_invalid_output(tmp_path: Path) -> None:

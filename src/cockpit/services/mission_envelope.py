@@ -208,6 +208,10 @@ def normalize_workspace_relpath(raw_path: str) -> str:
     cleaned = raw_path.strip()
     if not cleaned:
         raise EnvelopeValidationError("Caminho não pode ser vazio.")
+    if any(ch in cleaned for ch in ("*", "?", "[")):
+        raise EnvelopeValidationError(
+            f"Caminho literal não pode conter caracteres de glob ('*', '?', '['): {raw_path!r}"
+        )
     if cleaned.startswith(("/", "\\")) or ":" in cleaned or ntpath.isabs(cleaned) or _DRIVE_PREFIX_RE.match(cleaned):
         raise EnvelopeValidationError(f"Caminho deve ser relativo ao workspace (sem drive/ADS): {raw_path!r}")
 
