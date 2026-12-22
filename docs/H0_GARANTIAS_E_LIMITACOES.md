@@ -50,6 +50,8 @@ Este documento consolida o estado técnico da fundação de engenharia **H0** do
    - Não fecha todas as possibilidades de alteração indireta em código de produção, fixtures indiretas ou dependências capazes de influenciar o comportamento dos checks sem tocar esses caminhos.
 2. **Ausência de `CapabilityCount` numérico em `AppContainerResult` (`H0.0` / `H0.2b`):**
    - Embora `win_appcontainer.py` configure `SECURITY_CAPABILITIES` com zero capabilities ao lançar o processo, `AppContainerResult` não expõe numericamente o `CapabilityCount` do token Win32 no objeto de retorno. Nenhuma inspeção numérica em runtime é afirmada além do que está no dataclass.
+3. **Credencial escopada no processo filho sob `CLOUD_ALLOWLISTED` (`Etapa 2`):**
+   - Na H0/H1 sob `CLOUD_ALLOWLISTED`, a credencial escopada do provedor único ainda entra no processo filho do `OpenCodeAdapter` (mitigada por `permission: {"*": "deny"}` em `proposal_only`, `LOCAL_ONLY` selado e uso operacional de API key com teto baixo de gasto na H1). A remoção definitiva da chave real do processo do agente via *Local Credential-Injecting Egress Proxy* (*Credential Broker* com token placeholder) fica prevista para o Pós-H1.
 
 ---
 

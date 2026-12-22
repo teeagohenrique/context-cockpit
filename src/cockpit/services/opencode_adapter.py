@@ -259,7 +259,9 @@ def _inject_scoped_provider_credentials(
         if not db_path.is_file() or db_path.is_symlink():
             continue
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            with contextlib.closing(
+                sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            ) as conn:
                 row = conn.execute(
                     "SELECT value FROM credential WHERE integration_id = ? AND active = 1 ORDER BY time_updated DESC LIMIT 1;",
                     (provider,),

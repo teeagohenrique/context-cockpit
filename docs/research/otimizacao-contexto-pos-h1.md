@@ -110,4 +110,7 @@ Critérios de evolução preservados para o Context Cockpit:
 - `arXiv:2601.06007` — economia de `41%–80%` em custo de entrada e redução de `13%–31%` em TTFT via estabilidade de prefixo em agentes.
 - `arXiv:2607.15516` — *CAPC* (estratégias de *prompt caching* cientes de custo e prefixo).
 - Workshop NeurIPS — *Prefix Stability for Prompt Caching in LLM Agents*.
-- `arXiv:2604.11839`, `arXiv:2604.23049`, `arXiv:2608.23642`, `arXiv:2612.34382`, `arXiv:2604.16790`, `arXiv:2612.06948` — referências complementares para avaliação pós-H1 de compressão estrutural, seleção de contexto e destilação determinística.
+- `arXiv:2604.11839` — governança de escopo mínimo de capacidades (como proposta determinística, nunca auto-aprovação).
+- `arXiv:2604.23049` e `arXiv:2608.23642` — HITL desacoplado e autonomia por exceção para prevenir fadiga/atrofia de supervisão humana.
+- `arXiv:2612.34382` e `arXiv:2604.16790` — calibração e mitigação de viés em *LLM-as-a-Judge* para a futura `ADR-021` (4 saídas explícitas `PASS | WARN | FAIL | ABSTAIN`, sempre subordinado à régua determinística).
+- `arXiv:2612.06948` — *SoK* de benchmarking de segurança para agentes autônomos.
