@@ -8,6 +8,8 @@ No Win32 AppContainer profiles, ACL mutations, or child processes are run.
 
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -50,11 +52,16 @@ from cockpit.harness.win_acl import (
     validate_work_root_aces,
 )
 from cockpit.harness.win_appcontainer import (
+    _FILE_ATTRIBUTE_REPARSE_POINT,
     AppContainerConfig,
     AppContainerResult,
     ExecutionEvidence,
     PhaseStatus,
     TerminationState,
+    _is_reparse_point_no_follow,
+    _make_safe_readonly_onexc,
+    _poll_job_drained,
+    _rmtree_with_retry,
     append_bounded_chunk,
     resolve_env_localappdata,
     resolve_harness_paths_from_env,
@@ -424,3 +431,567 @@ def test_termination_unconfirmed_never_promoted_to_success_by_cleanup() -> None:
         cwd=Path(r"C:\ProgramData\CockpitSandbox\run_3\cwd"),
     )
     assert cleanup_failed_res.succeeded is False
+
+
+class _WinOSError(OSError):
+    """Portable OSError subclass carrying a synthetic ``winerror`` attribute."""
+
+    def __init__(self, message: str, *, winerror: int | None = None) -> None:
+        super().__init__(message)
+        self.winerror = winerror
+
+
+class _WinPermissionError(PermissionError):
+    """Portable PermissionError subclass carrying a synthetic ``winerror`` attribute."""
+
+    def __init__(self, message: str, *, winerror: int | None = None) -> None:
+        super().__init__(message)
+        self.winerror = winerror
+
+
+@pytest.mark.parametrize("winerr", [5, 32, 33, 145])
+def test_i1_rmtree_with_retry_recovers_from_transient_winerrors(
+    tmp_path: Path, winerr: int
+) -> None:
+    target = tmp_path / f"work_{winerr}"
+    target.mkdir()
+    attempts = 0
+    sleeps: list[float] = []
+
+    def _flaky_rmtree(path: Path, *, onexc=None) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise _WinOSError(f"transient {winerr}", winerror=winerr)
+        path.rmdir()
+
+    _rmtree_with_retry(
+        target,
+        sleep_fn=sleeps.append,
+        rmtree_fn=_flaky_rmtree,
+    )
+    assert attempts == 3
+    assert sleeps == [0.05, 0.1]
+    assert not target.exists()
+
+
+def test_i2_rmtree_with_retry_fails_immediately_on_non_transient_and_succeeds_if_missing(
+    tmp_path: Path,
+) -> None:
+    missing = tmp_path / "does_not_exist"
+    called = False
+
+    def _should_not_run(path: Path, *, onexc=None) -> None:
+        nonlocal called
+        called = True
+
+    _rmtree_with_retry(missing, rmtree_fn=_should_not_run)
+    assert called is False
+
+    existing = tmp_path / "non_transient"
+    existing.mkdir()
+    sleeps: list[float] = []
+
+    def _fatal_rmtree(path: Path, *, onexc=None) -> None:
+        raise _WinOSError("non-transient failure", winerror=999)
+
+    with pytest.raises(_WinOSError, match="non-transient failure"):
+        _rmtree_with_retry(existing, sleep_fn=sleeps.append, rmtree_fn=_fatal_rmtree)
+    assert sleeps == []
+
+
+def test_i3_rmtree_with_retry_respects_six_attempt_limit_and_propagates_final_error(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "exhausted"
+    target.mkdir()
+    attempts = 0
+    sleeps: list[float] = []
+
+    def _always_locked(path: Path, *, onexc=None) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise _WinOSError(f"locked attempt {attempts}", winerror=32)
+
+    with pytest.raises(_WinOSError, match="locked attempt 6"):
+        _rmtree_with_retry(target, sleep_fn=sleeps.append, rmtree_fn=_always_locked)
+
+    assert attempts == 6
+    assert sleeps == [0.05, 0.1, 0.2, 0.4, 0.8]
+
+
+def test_i4_readonly_cleanup_removes_regular_file_and_never_chmods_links_or_outside_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cockpit.harness.win_appcontainer as wa_mod
+
+    work_root = tmp_path / "work_root"
+    work_root.mkdir()
+    ro_file = work_root / "readonly.txt"
+    ro_file.write_text("data", encoding="utf-8")
+    os.chmod(ro_file, stat.S_IREAD)
+
+    _rmtree_with_retry(work_root)
+    assert not work_root.exists()
+
+    # Garante que symlink, reparse point e caminho externo nunca recebem chmod
+    work_root2 = tmp_path / "work_root2"
+    work_root2.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep", encoding="utf-8")
+    reparse_dir = work_root2 / "junction_or_reparse"
+    reparse_dir.mkdir()
+
+    chmod_calls: list[str] = []
+    monkeypatch.setattr(os, "chmod", lambda p, mode: chmod_calls.append(str(p)))
+
+    handler = _make_safe_readonly_onexc(work_root2)
+
+    # 1. Caminho fora de work_root2
+    with pytest.raises(PermissionError):
+        handler(lambda p: None, str(outside), PermissionError("denied"))
+
+    # 2. Symlink simulado
+    symlink_target = work_root2 / "sym_entry"
+    symlink_target.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(os.path, "islink", lambda p: str(p) == str(symlink_target))
+    with pytest.raises(PermissionError):
+        handler(lambda p: None, str(symlink_target), PermissionError("denied"))
+
+    # 3. Reparse point / junction na folha via os.path.isjunction
+    with monkeypatch.context() as m:
+        m.setattr(
+            os.path,
+            "isjunction",
+            lambda p: str(p) == str(reparse_dir),
+            raising=False,
+        )
+        with pytest.raises(PermissionError):
+            handler(lambda p: None, str(reparse_dir), PermissionError("denied"))
+
+    # 4. Diretório ancestral reparse point bloqueia chmod em arquivo filho
+    orig_reparse = wa_mod._is_reparse_point_no_follow
+    monkeypatch.setattr(
+        wa_mod,
+        "_is_reparse_point_no_follow",
+        lambda p: True if str(p) == str(reparse_dir) else orig_reparse(p),
+    )
+    nested_in_reparse = reparse_dir / "nested.txt"
+    nested_in_reparse.write_text("nested", encoding="utf-8")
+    with pytest.raises(PermissionError):
+        handler(lambda p: None, str(nested_in_reparse), PermissionError("denied"))
+
+    # 5. WinError 32 (sharing violation) em PermissionError nunca aciona chmod
+    win32_perm_err = _WinPermissionError("sharing violation", winerror=32)
+    regular_file = work_root2 / "regular.txt"
+    regular_file.write_text("reg", encoding="utf-8")
+    with pytest.raises(PermissionError):
+        handler(lambda p: None, str(regular_file), win32_perm_err)
+
+    assert chmod_calls == []
+
+
+def test_i4b_reparse_point_detection_exercises_isjunction_and_win32_attr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "entry"
+    target.mkdir()
+
+    # 1. Exercita os.path.isjunction quando disponível (ou fallback via setattr)
+    with monkeypatch.context() as m:
+        m.setattr(os.path, "isjunction", lambda p: str(p) == str(target), raising=False)
+        assert _is_reparse_point_no_follow(target) is True
+
+    # 2. Exercita st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT sem islink/isjunction
+    class _FakeStat:
+        st_file_attributes = _FILE_ATTRIBUTE_REPARSE_POINT
+        st_mode = stat.S_IFDIR
+
+    with monkeypatch.context() as m:
+        m.setattr(os.path, "islink", lambda p: False)
+        m.setattr(os.path, "isjunction", lambda p: False, raising=False)
+        m.setattr(os, "lstat", lambda p: _FakeStat())
+        assert _is_reparse_point_no_follow(target) is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows-only NTFS junction test")
+def test_i4c_real_windows_junction_blocks_chmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import _winapi
+
+    create_junction = getattr(_winapi, "CreateJunction", None)
+    if not callable(create_junction):
+        pytest.skip("_winapi.CreateJunction unavailable")
+
+    outside_dir = tmp_path / "outside_real"
+    outside_dir.mkdir()
+    outside_secret = outside_dir / "secret.txt"
+    outside_secret.write_text("preserve", encoding="utf-8")
+
+    work_root = tmp_path / "work_real_junc"
+    work_root.mkdir()
+    junc_path = work_root / "junc"
+
+    orig_chmod = os.chmod
+    os.chmod(outside_secret, stat.S_IREAD)
+    try:
+        try:
+            create_junction(str(outside_dir), str(junc_path))
+        except OSError as exc:
+            if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == 5:
+                pytest.skip(f"_winapi.CreateJunction denied by environment: {exc}")
+            raise
+
+        assert os.path.isjunction(junc_path) is True
+        assert _is_reparse_point_no_follow(junc_path) is True
+
+        chmod_calls: list[str] = []
+        monkeypatch.setattr(os, "chmod", lambda p, mode: chmod_calls.append(str(p)))
+        handler = _make_safe_readonly_onexc(work_root)
+        with pytest.raises(PermissionError):
+            handler(lambda p: None, str(junc_path), PermissionError("denied"))
+        with pytest.raises(PermissionError):
+            handler(
+                lambda p: None,
+                str(junc_path / "secret.txt"),
+                PermissionError("denied"),
+            )
+
+        assert chmod_calls == []
+        assert outside_secret.read_text(encoding="utf-8") == "preserve"
+    finally:
+        monkeypatch.undo()
+        if outside_secret.exists():
+            orig_chmod(outside_secret, stat.S_IWRITE | stat.S_IREAD)
+        if os.path.lexists(junc_path):
+            junc_path.rmdir()
+
+
+def test_poll_job_drained_semantics_on_query_failure_timeout_and_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+
+    import cockpit.harness.win_appcontainer as wa_mod
+
+    class _FakeKernel32:
+        def __init__(self, responses: list[tuple[int, int]]) -> None:
+            self._responses = list(responses)
+
+        def QueryInformationJobObject(
+            self, _h_job, _info_class, info_ptr, _size, _ret_len_ptr
+        ) -> int:
+            ok, active = self._responses.pop(0)
+            info_obj = ctypes.cast(
+                info_ptr, ctypes.POINTER(wa_mod._JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)
+            ).contents
+            info_obj.ActiveProcesses = active
+            return ok
+
+    # 1. Falha de QueryInformationJobObject retorna False imediatamente sem espera
+    assert (
+        _poll_job_drained(
+            _FakeKernel32([(0, 1)]),  # type: ignore[arg-type]
+            123,
+            poll_interval_seconds=0.01,
+            poll_timeout_seconds=1.0,
+        )
+        is False
+    )
+
+    # 2. Timeout retorna False sem espera indefinida
+    ticks = iter([0.0, 0.5, 1.1])
+    monkeypatch.setattr(wa_mod.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(wa_mod.time, "sleep", lambda _s: None)
+    assert (
+        _poll_job_drained(
+            _FakeKernel32([(1, 2), (1, 1)]),  # type: ignore[arg-type]
+            123,
+            poll_interval_seconds=0.05,
+            poll_timeout_seconds=1.0,
+        )
+        is False
+    )
+
+    # 3. Drenado (ActiveProcesses == 0) retorna True
+    ticks2 = iter([0.0, 0.05, 0.1])
+    monkeypatch.setattr(wa_mod.time, "monotonic", lambda: next(ticks2))
+    assert (
+        _poll_job_drained(
+            _FakeKernel32([(1, 1), (1, 0)]),  # type: ignore[arg-type]
+            123,
+            poll_interval_seconds=0.05,
+            poll_timeout_seconds=1.0,
+        )
+        is True
+    )
+
+
+def _setup_portable_runner_stubs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    poll_side_effect,
+    create_process_ok: int = 1,
+    wait_side_effect=None,
+    post_execution_hook_raises: Exception | None = None,
+):
+    import ctypes
+    from types import SimpleNamespace
+
+    import cockpit.harness.win_appcontainer as wa_mod
+
+    sandbox_root = tmp_path / "sb"
+    sandbox_root.mkdir(parents=True, exist_ok=True)
+    work_root = sandbox_root / "run_1"
+    work_root.mkdir(exist_ok=True)
+    cwd = work_root / "cwd"
+    py_exe = tmp_path / "python.exe"
+    py_exe.write_text("", encoding="utf-8")
+
+    events: list[str] = []
+    rmtree_calls: list[Path] = []
+
+    class _FakeKernel32:
+        def LocalFree(self, _ptr) -> int:
+            return 0
+
+        def GetFileAttributesW(self, _path) -> int:
+            return 0x10
+
+        def CreateJobObjectW(self, _sa, _name) -> int:
+            return 1001
+
+        def SetInformationJobObject(self, _h, _cls, _ptr, _sz) -> int:
+            return 1
+
+        def InitializeProcThreadAttributeList(self, buf, _cnt, _res, size_ptr) -> int:
+            if buf is None:
+                ctypes.cast(size_ptr, ctypes.POINTER(ctypes.c_size_t)).contents.value = 8
+                return 0
+            return 1
+
+        def UpdateProcThreadAttribute(self, *_args) -> int:
+            return 1
+
+        def DeleteProcThreadAttributeList(self, _buf) -> None:
+            return None
+
+        def CreateProcessW(self, *_args) -> int:
+            if not create_process_ok:
+                return 0
+            pi_obj = ctypes.cast(
+                _args[-1], ctypes.POINTER(wa_mod._PROCESS_INFORMATION)
+            ).contents
+            pi_obj.hProcess = 2001
+            pi_obj.hThread = 2002
+            pi_obj.dwProcessId = 3001
+            pi_obj.dwThreadId = 3002
+            return 1
+
+        def AssignProcessToJobObject(self, _hj, _hp) -> int:
+            return 1
+
+        def ResumeThread(self, _ht) -> int:
+            return 1
+
+        def WaitForSingleObject(self, _hp, _ms) -> int:
+            if wait_side_effect is not None:
+                return wait_side_effect()
+            return 0
+
+        def GetExitCodeProcess(self, _hp, code_ptr) -> int:
+            ctypes.cast(code_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = 0
+            return 1
+
+        def TerminateJobObject(self, _hj, _code) -> int:
+            events.append("TerminateJobObject")
+            return 1
+
+        def CloseHandle(self, _h) -> int:
+            return 1
+
+    class _FakeAdvapi32:
+        def ConvertSidToStringSidW(self, _sid, p_str) -> int:
+            return 1
+
+        def FreeSid(self, _sid) -> None:
+            return None
+
+    class _FakeUserenv:
+        def CreateAppContainerProfile(self, *_args) -> int:
+            ctypes.cast(_args[-1], ctypes.POINTER(ctypes.c_void_p)).contents.value = 999
+            return 0
+
+        def DeleteAppContainerProfile(self, _name) -> int:
+            return 0
+
+    fake_k32 = _FakeKernel32()
+    fake_adv = _FakeAdvapi32()
+    fake_ue = _FakeUserenv()
+
+    def _fake_windll(name: str, use_last_error: bool = False):
+        if name == "kernel32":
+            return fake_k32
+        if name == "advapi32":
+            return fake_adv
+        if name == "userenv":
+            return fake_ue
+        raise AssertionError(f"Unexpected WinDLL: {name}")
+
+    os_proxy = SimpleNamespace(
+        name="nt",
+        environ={"LOCALAPPDATA": str(tmp_path / "host_lad"), "SYSTEMROOT": r"C:\Windows"},
+        mkdir=os.mkdir,
+        fspath=os.fspath,
+        path=os.path,
+        chmod=os.chmod,
+        lstat=os.lstat,
+        lexists=os.path.lexists,
+    )
+    monkeypatch.setattr(wa_mod, "os", os_proxy)
+    monkeypatch.setattr(wa_mod.ctypes, "WinDLL", _fake_windll, raising=False)
+    monkeypatch.setattr(wa_mod.ctypes, "get_last_error", lambda: 5, raising=False)
+    monkeypatch.setattr(wa_mod, "verify_sandbox_root", lambda _p: None)
+    monkeypatch.setattr(wa_mod, "inspect_python_runtime_acl", lambda _p, **_kw: None)
+    monkeypatch.setattr(wa_mod, "apply_execution_acls", lambda *_a: None)
+    monkeypatch.setattr(wa_mod, "get_appcontainer_folder_relpath", lambda _s, _l: "ac_rel")
+    monkeypatch.setattr(
+        wa_mod,
+        "prepare_appcontainer_localappdata_dirs",
+        lambda c, s, r: (c, c / "temp"),
+    )
+    monkeypatch.setattr(wa_mod, "resolve_env_localappdata", lambda *_a, **_kw: str(cwd))
+    monkeypatch.setattr(wa_mod, "create_unique_work_root", lambda _r, _id: work_root)
+    monkeypatch.setattr(wa_mod, "validate_handle_containment", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wa_mod, "_create_inheritable_pipe", lambda _k: (11, 12))
+    monkeypatch.setattr(wa_mod, "_read_pipe_bounded", lambda *_a, **_kw: None)
+
+    def _poll_wrapper(*args, **kwargs):
+        events.append("poll_job_drained")
+        return poll_side_effect()
+
+    orig_rmtree_retry = wa_mod._rmtree_with_retry
+
+    def _rmtree_spy(path: Path, **kwargs) -> None:
+        events.append("rmtree_with_retry")
+        rmtree_calls.append(path)
+        orig_rmtree_retry(path, **kwargs)
+
+    monkeypatch.setattr(wa_mod, "_poll_job_drained", _poll_wrapper)
+    monkeypatch.setattr(wa_mod, "_rmtree_with_retry", _rmtree_spy)
+
+    cfg = AppContainerConfig(python_exe=py_exe, sandbox_root=sandbox_root)
+    hook = None
+    if post_execution_hook_raises is not None:
+        def _hook(_cwd, _res):
+            raise post_execution_hook_raises
+        hook = _hook
+
+    return wa_mod, cfg, work_root, events, rmtree_calls, hook
+
+
+def test_t1_post_termination_drain_confirmed_allows_cleanup_only_after_confirm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    polls = iter([False, True])
+    wa_mod, cfg, work_root, events, rmtree_calls, _ = _setup_portable_runner_stubs(
+        tmp_path, monkeypatch, poll_side_effect=lambda: next(polls)
+    )
+    res = wa_mod.run_python_in_appcontainer(cfg, ["-c", "pass"])
+    assert res.termination_state == TerminationState.TERMINATION_CONFIRMED
+    assert res.evidence.cleanup == PhaseStatus.VERIFIED
+    assert rmtree_calls == [work_root]
+    assert not work_root.exists()
+    assert events == [
+        "poll_job_drained",
+        "TerminateJobObject",
+        "poll_job_drained",
+        "rmtree_with_retry",
+    ]
+
+
+def test_t2_unconfirmed_termination_blocks_cleanup_and_preserves_work_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    polls = iter([False, False])
+    wa_mod, cfg, work_root, events, rmtree_calls, _ = _setup_portable_runner_stubs(
+        tmp_path, monkeypatch, poll_side_effect=lambda: next(polls)
+    )
+    chmod_calls: list[str] = []
+    monkeypatch.setattr(os, "chmod", lambda p, m: chmod_calls.append(str(p)))
+
+    res = wa_mod.run_python_in_appcontainer(cfg, ["-c", "pass"])
+    assert res.termination_state == TerminationState.TERMINATION_UNCONFIRMED
+    assert res.evidence.cleanup == PhaseStatus.FAILED
+    assert any("skipped rmtree" in err for err in res.cleanup_errors)
+    assert rmtree_calls == []
+    assert chmod_calls == []
+    assert work_root.exists()
+    assert events == ["poll_job_drained", "TerminateJobObject", "poll_job_drained"]
+
+
+def test_t3_query_information_exception_blocks_cleanup_and_records_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _raise_query() -> bool:
+        raise RuntimeError("QueryInformationJobObject synthetic failure")
+
+    wa_mod, cfg, work_root, _events, rmtree_calls, _ = _setup_portable_runner_stubs(
+        tmp_path, monkeypatch, poll_side_effect=_raise_query
+    )
+    res = wa_mod.run_python_in_appcontainer(cfg, ["-c", "pass"])
+    assert res.termination_state == TerminationState.TERMINATION_UNCONFIRMED
+    assert res.evidence.cleanup == PhaseStatus.FAILED
+    assert rmtree_calls == []
+    assert work_root.exists()
+    assert any("QueryInformationJobObject synthetic failure" in e for e in res.cleanup_errors)
+    assert any("skipped rmtree" in e for e in res.cleanup_errors)
+
+
+def test_t4_finally_exception_path_handles_started_and_not_started_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # (a) Exceção antes do fim do try: após WaitForSingleObject (process_started=True)
+    def _wait_raises() -> int:
+        raise RuntimeError("WaitForSingleObject boom")
+
+    wa_mod1, cfg1, wr1, events1, rmtree1, _ = _setup_portable_runner_stubs(
+        tmp_path / "a1",
+        monkeypatch,
+        poll_side_effect=lambda: False,
+        wait_side_effect=_wait_raises,
+    )
+    with pytest.raises(RuntimeError, match="WaitForSingleObject boom"):
+        wa_mod1.run_python_in_appcontainer(cfg1, ["-c", "pass"])
+    assert "TerminateJobObject" in events1
+    assert "poll_job_drained" in events1
+    assert rmtree1 == []
+    assert wr1.exists()
+
+    # (a2) Exceção em post_execution_hook após drenagem confirmada -> cleanup autorizado no finally
+    polls_a2 = iter([False, True])
+    wa_mod2, cfg2, wr2, _events2, rmtree2, hook2 = _setup_portable_runner_stubs(
+        tmp_path / "a2",
+        monkeypatch,
+        poll_side_effect=lambda: next(polls_a2),
+        post_execution_hook_raises=RuntimeError("hook boom"),
+    )
+    assert hook2 is not None
+    with pytest.raises(RuntimeError, match="hook boom"):
+        wa_mod2.run_python_in_appcontainer(cfg2, ["-c", "pass"], post_execution_hook=hook2)
+    assert rmtree2 == [wr2]
+    assert not wr2.exists()
+
+    # (b) Falha de setup antes de CreateProcessW iniciar processo (process_started=False) -> limpa work_root
+    wa_mod3, cfg3, wr3, _events3, rmtree3, _ = _setup_portable_runner_stubs(
+        tmp_path / "b",
+        monkeypatch,
+        poll_side_effect=lambda: False,
+        create_process_ok=0,
+    )
+    with pytest.raises(wa_mod3.AppContainerExecutionError, match="CreateProcessW failed"):
+        wa_mod3.run_python_in_appcontainer(cfg3, ["-c", "pass"])
+    assert rmtree3 == [wr3]
+    assert not wr3.exists()
