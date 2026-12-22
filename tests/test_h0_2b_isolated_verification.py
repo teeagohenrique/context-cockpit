@@ -68,7 +68,7 @@ def _init_git_repo(repo_dir: Path) -> str:
 
 def _base_config(tmp_path: Path) -> AppContainerConfig:
     return AppContainerConfig(
-        python_exe=Path(sys.executable).resolve() if Path(sys.executable).name.lower() in {"python", "python.exe"} else (tmp_path / "python.exe"),
+        python_exe=tmp_path / "python.exe",
         sandbox_root=tmp_path / "sandbox",
         timeout_seconds=15.0,
         active_process_limit=6,
@@ -108,8 +108,8 @@ def _seed_env(
         list(allowed_commands)
         if allowed_commands is not None
         else [
-            CommandSpec(executable=Path(sys.executable).name if Path(sys.executable).name.lower() in {"python", "python.exe"} else "python.exe", argv=["-c", "pass"]),
-            CommandSpec(executable=Path(sys.executable).name if Path(sys.executable).name.lower() in {"python", "python.exe"} else "python.exe", argv=["-c", "import src.app; assert src.app.VALUE == 2"]),
+            CommandSpec(executable="python.exe", argv=["-c", "pass"]),
+            CommandSpec(executable="python.exe", argv=["-c", "import src.app; assert src.app.VALUE == 2"]),
         ]
     )
     env = env_svc.create_envelope(
@@ -667,10 +667,9 @@ def test_group7_python_check_with_dash_b_does_not_create_pycache(
     (src / "pkg" / "mod.py").write_text("VAL = 7\n", encoding="utf-8")
     expected = hash_verification_workspace(src)
 
-    py_exe = Path(sys.executable).resolve()
-    cfg = AppContainerConfig(python_exe=py_exe, sandbox_root=tmp_path / "sb")
+    cfg = _base_config(tmp_path)
     cmd = CommandSpec(
-        executable=py_exe.name,
+        executable="python.exe",
         argv=["-c", "import sys; sys.path.insert(0, '.'); import pkg.mod; assert pkg.mod.VAL == 7"],
     )
 
@@ -687,7 +686,7 @@ def test_group7_python_check_with_dash_b_does_not_create_pycache(
         if pre_execution_hook is not None:
             pre_execution_hook(wd)
         proc = subprocess.run(
-            [str(config.python_exe), "-I", *python_args],
+            [sys.executable, "-I", *python_args],
             cwd=wd,
             capture_output=True,
             text=True,
@@ -709,6 +708,11 @@ def test_group7_python_check_with_dash_b_does_not_create_pycache(
     assert chk.input_snapshot_hash == expected
     assert chk.post_check_snapshot_hash == expected
     assert not (tmp_path / "ac2_py" / "cwd" / "repo" / "pkg" / "__pycache__").exists()
+    assert MissionExecutorService._executable_matches_runtime("python", tmp_path / "python") is True
+    assert MissionExecutorService._executable_matches_runtime("python.exe", tmp_path / "python.exe") is True
+    assert MissionExecutorService._executable_matches_runtime("python3.12", tmp_path / "python3.12") is False
+    assert MissionExecutorService._executable_matches_runtime("python3.12", tmp_path / "python") is False
+    assert MissionExecutorService._executable_matches_runtime("python.exe", tmp_path / "python") is False
 
 
 # --- Grupo 8: OperationalFeedbackService (violação vs oráculo) ---
