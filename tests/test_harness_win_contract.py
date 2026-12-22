@@ -852,6 +852,7 @@ def _setup_portable_runner_stubs(
     )
     monkeypatch.setattr(wa_mod, "os", os_proxy)
     monkeypatch.setattr(wa_mod.ctypes, "WinDLL", _fake_windll, raising=False)
+    monkeypatch.setattr(wa_mod.ctypes, "get_last_error", lambda: 5, raising=False)
     monkeypatch.setattr(wa_mod, "verify_sandbox_root", lambda _p: None)
     monkeypatch.setattr(wa_mod, "inspect_python_runtime_acl", lambda _p, **_kw: None)
     monkeypatch.setattr(wa_mod, "apply_execution_acls", lambda *_a: None)
