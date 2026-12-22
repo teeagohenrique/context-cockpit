@@ -9,7 +9,6 @@ from typing import Any
 
 from cockpit.domain.enums import (
     EvidenceSourceType,
-    LifecycleState,
     MissionEnvelopeStatus,
 )
 from cockpit.domain.models import (
@@ -28,7 +27,12 @@ from cockpit.harness.win_appcontainer import (
     run_python_in_appcontainer,
 )
 from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
-from cockpit.services.mission_envelope import MissionEnvelopeService, normalize_workspace_relpath
+from cockpit.services.mission_envelope import (
+    MandateDecisionValidationError,
+    MissionEnvelopeService,
+    normalize_workspace_relpath,
+    validate_mandate_decisions,
+)
 from cockpit.services.workspace_isolation import (
     ScopeEnforcementResult,
     WorkspaceDiffResult,
@@ -617,22 +621,15 @@ class MissionExecutorService:
             )
 
         auth_ref = (envelope.authorization_ref or "").strip()
-        if not auth_ref:
-            raise ExecutionPreconditionError("authorization_ref obrigatório para despacho.")
-        if auth_ref.startswith("dec_"):
-            decision = self.repo.get_decision(auth_ref)
-            if decision is None:
-                raise ExecutionPreconditionError(
-                    f"Decisão autorizadora {auth_ref!r} não encontrada."
-                )
-            if decision.project_id != envelope.project_id:
-                raise ExecutionPreconditionError(
-                    f"Decisão autorizadora {auth_ref!r} pertence a outro projeto."
-                )
-            if decision.lifecycle_state != LifecycleState.APPROVED:
-                raise ExecutionPreconditionError(
-                    f"Decisão autorizadora {auth_ref!r} não está APPROVED."
-                )
+        try:
+            validate_mandate_decisions(
+                self.repo,
+                project_id=envelope.project_id,
+                authorization_ref=auth_ref,
+                decision_ids=envelope.decision_ids,
+            )
+        except MandateDecisionValidationError as exc:
+            raise ExecutionPreconditionError(str(exc)) from exc
 
         safe_ref = _validate_base_ref(envelope.base_ref)
         base_commit_sha = (

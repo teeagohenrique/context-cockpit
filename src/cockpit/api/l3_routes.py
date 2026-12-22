@@ -18,7 +18,6 @@ from cockpit.api.session_auth import LocalSessionManager
 from cockpit.domain.enums import (
     EngineeringMemoryType,
     IntegrationDecisionAction,
-    LifecycleState,
 )
 from cockpit.domain.models import CommandSpec
 from cockpit.harness import (
@@ -40,6 +39,8 @@ from cockpit.services.mission_envelope import (
     EnvelopeNotFoundError,
     EnvelopeStateError,
     EnvelopeValidationError,
+    MandateDecisionErrorCode,
+    MandateDecisionValidationError,
     MissionEnvelopeService,
 )
 from cockpit.services.mission_executor import (
@@ -317,14 +318,6 @@ def create_l3_router(
         request: Request,
     ) -> dict[str, Any]:
         session_ctx = request.state.session_ctx
-        auth_ref = body.authorization_ref.strip()
-        if auth_ref.startswith("dec_"):
-            decision = repo.get_decision(auth_ref)
-            if decision is not None and decision.lifecycle_state != LifecycleState.APPROVED:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Decisão autorizadora {auth_ref!r} não está APPROVED.",
-                )
         try:
             env = envelope_svc.authorize_envelope(
                 envelope_id,
@@ -338,9 +331,21 @@ def create_l3_router(
         except (EnvelopeStateError, EnvelopeIntegrityError, ConcurrentModificationError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except EnvelopeValidationError as exc:
-            msg = str(exc)
-            status = 409 if "Decisão autorizadora" in msg else 422
-            raise HTTPException(status_code=status, detail=msg) from exc
+            if isinstance(exc, MandateDecisionValidationError):
+                status = (
+                    409
+                    if exc.code
+                    in {
+                        MandateDecisionErrorCode.NOT_APPROVED,
+                        MandateDecisionErrorCode.REVOKED,
+                        MandateDecisionErrorCode.SUPERSEDED,
+                    }
+                    else 422
+                )
+            else:
+                msg = str(exc)
+                status = 409 if "Decisão autorizadora" in msg else 422
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
         return env.model_dump()
 
     @router.get("/api/projects/{project_id}/executions")

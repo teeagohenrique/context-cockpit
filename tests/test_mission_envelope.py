@@ -210,6 +210,13 @@ def test_authorize_requires_validated_and_traceable_decision_and_enforces_immuta
 
 def test_replan_atomic_supersession_and_version_increment(tmp_path: Path) -> None:
     _, repo, svc, project_id = _setup_service(tmp_path)
+    dec = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="Autorizar V1",
+            rationale="Escopo validado",
+        )
+    )
     v1 = svc.create_envelope(
         project_id=project_id,
         goal_id="g1",
@@ -219,7 +226,7 @@ def test_replan_atomic_supersession_and_version_increment(tmp_path: Path) -> Non
         acceptance_criteria=["c1"],
     )
     svc.validate_envelope(v1.id)
-    svc.authorize_envelope(v1.id, authorized_by="policy:auto", authorization_ref="pol_1")
+    svc.authorize_envelope(v1.id, authorized_by="policy:auto", authorization_ref=dec.id)
 
     with pytest.raises(EnvelopeValidationError):
         svc.replan_envelope(v1.id, actor="planner", replan_rationale="   ")
@@ -248,6 +255,13 @@ def test_replan_atomic_supersession_and_version_increment(tmp_path: Path) -> Non
 
 def test_transition_matrix_terminal_states_and_append_only_ledger(tmp_path: Path) -> None:
     db, repo, svc, project_id = _setup_service(tmp_path)
+    dec = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="Autorizar transições",
+            rationale="Escopo validado",
+        )
+    )
     env = svc.create_envelope(
         project_id=project_id,
         goal_id="g1",
@@ -264,7 +278,7 @@ def test_transition_matrix_terminal_states_and_append_only_ledger(tmp_path: Path
         )
 
     svc.validate_envelope(env.id)
-    svc.authorize_envelope(env.id, authorized_by="policy:auto", authorization_ref="pol_1")
+    svc.authorize_envelope(env.id, authorized_by="policy:auto", authorization_ref=dec.id)
     svc.transition_status(
         env.id, MissionEnvelopeStatus.DISPATCHED, actor="cockpit", reason="dispatch"
     )
@@ -302,7 +316,14 @@ def test_transition_matrix_terminal_states_and_append_only_ledger(tmp_path: Path
 
 
 def test_envelope_hash_detects_tampering_and_fk_enforced(tmp_path: Path) -> None:
-    db, _, svc, project_id = _setup_service(tmp_path)
+    db, repo, svc, project_id = _setup_service(tmp_path)
+    dec = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="Autorizar integridade",
+            rationale="Escopo validado",
+        )
+    )
     env = svc.create_envelope(
         project_id=project_id,
         goal_id="g1",
@@ -323,7 +344,7 @@ def test_envelope_hash_detects_tampering_and_fk_enforced(tmp_path: Path) -> None
     with pytest.raises(EnvelopeIntegrityError):
         svc.get_envelope_verified(env.id)
     with pytest.raises(EnvelopeIntegrityError):
-        svc.authorize_envelope(env.id, authorized_by="human", authorization_ref="dec_1")
+        svc.authorize_envelope(env.id, authorized_by="human", authorization_ref=dec.id)
 
     # FK para project_id inexistente
     with pytest.raises(sqlite3.IntegrityError):
@@ -436,3 +457,396 @@ def test_authorize_rejects_missing_or_cross_project_decision(tmp_path: Path) -> 
 
     with pytest.raises(EnvelopeValidationError):
         svc.authorize_envelope(env.id, authorized_by="human", authorization_ref=other_dec.id)
+
+
+def test_authorize_enforces_typed_mandate_decisions_without_free_string_fallback(
+    tmp_path: Path,
+) -> None:
+    from cockpit.domain.enums import LifecycleState
+    from cockpit.services.mission_envelope import (
+        MandateDecisionErrorCode,
+        MandateDecisionValidationError,
+    )
+
+    _, repo, svc, project_id = _setup_service(tmp_path)
+    other_project = repo.create_project(Project(name="Other2", north_star="Isolation"))
+    dec_ok = repo.create_decision(
+        Decision(project_id=project_id, statement="OK", rationale="R")
+    )
+    dec_in_review = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="Em revisão",
+            rationale="R",
+            lifecycle_state=LifecycleState.IN_REVIEW,
+        )
+    )
+    dec_revoked = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="Revogada",
+            rationale="R",
+            lifecycle_state=LifecycleState.REVOKED,
+            revoked_at="2026-12-21T00:00:00+00:00",
+            revocation_rationale="Motivo",
+        )
+    )
+    dec_superseded = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="Substituída",
+            rationale="R",
+            lifecycle_state=LifecycleState.SUPERSEDED,
+        )
+    )
+    dec_other = repo.create_decision(
+        Decision(project_id=other_project.id, statement="Outro", rationale="R")
+    )
+
+    env = svc.create_envelope(
+        project_id=project_id,
+        goal_id="g1",
+        base_ref="HEAD",
+        objective="Checar fallback",
+        allowed_write_paths=["src/x.py"],
+        acceptance_criteria=["ok"],
+    )
+    svc.validate_envelope(env.id)
+
+    for bad_ref, expected_code in (
+        ("dec_missing", MandateDecisionErrorCode.NOT_FOUND),
+        ("ref_missing", MandateDecisionErrorCode.NOT_FOUND),
+        ("approved", MandateDecisionErrorCode.NOT_FOUND),
+        ("pol_1", MandateDecisionErrorCode.NOT_FOUND),
+        (dec_in_review.id, MandateDecisionErrorCode.NOT_APPROVED),
+        (dec_revoked.id, MandateDecisionErrorCode.REVOKED),
+        (dec_superseded.id, MandateDecisionErrorCode.SUPERSEDED),
+        (dec_other.id, MandateDecisionErrorCode.PROJECT_MISMATCH),
+    ):
+        with pytest.raises(MandateDecisionValidationError) as exc_info:
+            svc.authorize_envelope(env.id, authorized_by="human", authorization_ref=bad_ref)
+        assert exc_info.value.code == expected_code
+
+    # decision_ids inválidos (inexistente, outro projeto, não aprovada) também bloqueiam autorização
+    for bad_dids, expected_code in (
+        (["dec_missing"], MandateDecisionErrorCode.NOT_FOUND),
+        ([dec_other.id], MandateDecisionErrorCode.PROJECT_MISMATCH),
+        ([dec_in_review.id], MandateDecisionErrorCode.NOT_APPROVED),
+        ([dec_revoked.id], MandateDecisionErrorCode.REVOKED),
+        ([dec_superseded.id], MandateDecisionErrorCode.SUPERSEDED),
+    ):
+        env_bad = svc.create_envelope(
+            project_id=project_id,
+            goal_id="g1",
+            base_ref="HEAD",
+            objective="Bad decision_ids",
+            decision_ids=bad_dids,
+            allowed_write_paths=["src/x.py"],
+            acceptance_criteria=["ok"],
+        )
+        svc.validate_envelope(env_bad.id)
+        with pytest.raises(MandateDecisionValidationError) as exc_info:
+            svc.authorize_envelope(env_bad.id, authorized_by="human", authorization_ref=dec_ok.id)
+        assert exc_info.value.code == expected_code
+
+    # decision_ids=[] continua válido com authorization_ref válida
+    authed = svc.authorize_envelope(env.id, authorized_by="human", authorization_ref=dec_ok.id)
+    assert authed.status == MissionEnvelopeStatus.AUTHORIZED
+
+
+def test_authorize_rejects_approved_decision_with_revocation_or_supersession_metadata_and_storage_fail_closed(
+    tmp_path: Path,
+) -> None:
+    from cockpit.domain.enums import LifecycleState
+    from cockpit.services.mission_envelope import (
+        MandateDecisionErrorCode,
+        MandateDecisionValidationError,
+    )
+
+    db, repo, svc, project_id = _setup_service(tmp_path)
+    dec_rev_at = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="APPROVED com revoked_at",
+            rationale="R",
+        )
+    )
+    dec_rev_rat = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="APPROVED com revocation_rationale",
+            rationale="R",
+        )
+    )
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET revoked_at = ? WHERE id = ?",
+            ("2026-12-21T00:00:00+00:00", dec_rev_at.id),
+        )
+        conn.execute(
+            "UPDATE decisions SET revocation_rationale = ? WHERE id = ?",
+            ("Revogada silenciosamente", dec_rev_rat.id),
+        )
+    dec_old = repo.create_decision(
+        Decision(project_id=project_id, statement="Antiga", rationale="R")
+    )
+    dec_successor = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="Sucessora",
+            rationale="R",
+            supersedes_id=dec_old.id,
+        )
+    )
+
+    env1 = svc.create_envelope(
+        project_id=project_id,
+        goal_id="g1",
+        base_ref="HEAD",
+        objective="Metadados",
+        allowed_write_paths=["src/x.py"],
+        acceptance_criteria=["ok"],
+    )
+    svc.validate_envelope(env1.id)
+
+    for bad_dec, expected_code in (
+        (dec_rev_at.id, MandateDecisionErrorCode.REVOKED),
+        (dec_rev_rat.id, MandateDecisionErrorCode.REVOKED),
+        (dec_old.id, MandateDecisionErrorCode.SUPERSEDED),
+    ):
+        with pytest.raises(MandateDecisionValidationError) as exc_info:
+            svc.authorize_envelope(env1.id, authorized_by="human", authorization_ref=bad_dec)
+        assert exc_info.value.code == expected_code
+
+    # Falha operacional de armazenamento durante autorização propaga fail-closed sem autorizar
+    orig_get_decision = repo.get_decision
+
+    def _failing_get_decision(*args, **kwargs):
+        raise sqlite3.OperationalError("simulated auth storage error")
+
+    repo.get_decision = _failing_get_decision  # type: ignore[method-assign]
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="simulated auth storage error"):
+            svc.authorize_envelope(env1.id, authorized_by="human", authorization_ref=dec_successor.id)
+    finally:
+        repo.get_decision = orig_get_decision  # type: ignore[method-assign]
+
+    still_validated = repo.get_mission_envelope(env1.id)
+    assert still_validated is not None
+    assert still_validated.status == MissionEnvelopeStatus.VALIDATED
+
+    # Decisão sucessora (supersedes_id apontando para antiga, sem sucessora própria) continua válida
+    authed = svc.authorize_envelope(
+        env1.id, authorized_by="human", authorization_ref=dec_successor.id
+    )
+    assert authed.status == MissionEnvelopeStatus.AUTHORIZED
+
+    # Sucessora em IN_REVIEW ou REVOKED apontando para dec_active NÃO a marca como SUPERSEDED
+    dec_active = repo.create_decision(
+        Decision(project_id=project_id, statement="Ativa", rationale="R")
+    )
+    repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="Rascunho de substituição",
+            rationale="R",
+            lifecycle_state=LifecycleState.IN_REVIEW,
+            supersedes_id=dec_active.id,
+        )
+    )
+    repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="Substituição revogada",
+            rationale="R",
+            lifecycle_state=LifecycleState.REVOKED,
+            supersedes_id=dec_active.id,
+        )
+    )
+    env2 = svc.create_envelope(
+        project_id=project_id,
+        goal_id="g2",
+        base_ref="HEAD",
+        objective="Não invalidar por sucessora em IN_REVIEW/REVOKED",
+        allowed_write_paths=["src/x.py"],
+        acceptance_criteria=["ok"],
+    )
+    svc.validate_envelope(env2.id)
+    authed2 = svc.authorize_envelope(
+        env2.id, authorized_by="human", authorization_ref=dec_active.id
+    )
+    assert authed2.status == MissionEnvelopeStatus.AUTHORIZED
+
+
+def test_supersedes_chain_revoked_successor_self_ref_and_cross_project(tmp_path: Path) -> None:
+    from cockpit.services.mission_envelope import (
+        MandateDecisionErrorCode,
+        MandateDecisionValidationError,
+    )
+
+    db, repo, svc, project_id = _setup_service(tmp_path)
+    other_project = repo.create_project(Project(name="OtherSup", north_star="Isolation"))
+
+    # C. Cadeia de sucessão dec_1 -> dec_2 -> dec_3
+    dec_1 = repo.create_decision(
+        Decision(project_id=project_id, statement="D1", rationale="R")
+    )
+    dec_2 = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="D2",
+            rationale="R",
+            supersedes_id=dec_1.id,
+        )
+    )
+    dec_3 = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="D3",
+            rationale="R",
+            supersedes_id=dec_2.id,
+        )
+    )
+    # Mesmo se dec_2 já estiver marcada como SUPERSEDED, dec_1 continua substituída
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET lifecycle_state = 'superseded' WHERE id = ?",
+            (dec_2.id,),
+        )
+
+    env_chain = svc.create_envelope(
+        project_id=project_id,
+        goal_id="g_chain",
+        base_ref="HEAD",
+        objective="Testar cadeia de sucessão",
+        allowed_write_paths=["src/x.py"],
+        acceptance_criteria=["ok"],
+    )
+    svc.validate_envelope(env_chain.id)
+
+    for superseded_id in (dec_1.id, dec_2.id):
+        with pytest.raises(MandateDecisionValidationError) as exc_info:
+            svc.authorize_envelope(
+                env_chain.id, authorized_by="human", authorization_ref=superseded_id
+            )
+        assert exc_info.value.code == MandateDecisionErrorCode.SUPERSEDED
+
+    authed_chain = svc.authorize_envelope(
+        env_chain.id, authorized_by="human", authorization_ref=dec_3.id
+    )
+    assert authed_chain.status == MissionEnvelopeStatus.AUTHORIZED
+
+    # D. Sucessora APPROVED com metadados de revogação (revoked_at ou revocation_rationale)
+    dec_base_1 = repo.create_decision(
+        Decision(project_id=project_id, statement="Base 1", rationale="R")
+    )
+    dec_sup_rev_at = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="Sucessora com revoked_at",
+            rationale="R",
+            supersedes_id=dec_base_1.id,
+        )
+    )
+    dec_base_2 = repo.create_decision(
+        Decision(project_id=project_id, statement="Base 2", rationale="R")
+    )
+    dec_sup_rev_rat = repo.create_decision(
+        Decision(
+            project_id=project_id,
+            statement="Sucessora com revocation_rationale",
+            rationale="R",
+            supersedes_id=dec_base_2.id,
+        )
+    )
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET revoked_at = ? WHERE id = ?",
+            ("2026-12-21T00:00:00+00:00", dec_sup_rev_at.id),
+        )
+        conn.execute(
+            "UPDATE decisions SET revocation_rationale = ? WHERE id = ?",
+            ("Revogada com lifecycle APPROVED", dec_sup_rev_rat.id),
+        )
+
+    for base_dec, bad_sup in (
+        (dec_base_1.id, dec_sup_rev_at.id),
+        (dec_base_2.id, dec_sup_rev_rat.id),
+    ):
+        env_d = svc.create_envelope(
+            project_id=project_id,
+            goal_id="g_rev_sup",
+            base_ref="HEAD",
+            objective="Sucessora com metadados de revogação",
+            allowed_write_paths=["src/x.py"],
+            acceptance_criteria=["ok"],
+        )
+        svc.validate_envelope(env_d.id)
+        with pytest.raises(MandateDecisionValidationError) as exc_info:
+            svc.authorize_envelope(env_d.id, authorized_by="human", authorization_ref=bad_sup)
+        assert exc_info.value.code == MandateDecisionErrorCode.REVOKED
+
+        authed_base = svc.authorize_envelope(
+            env_d.id, authorized_by="human", authorization_ref=base_dec
+        )
+        assert authed_base.status == MissionEnvelopeStatus.AUTHORIZED
+
+    # E1. Autorreferência em supersedes_id é rejeitada com INVALID_REF e preserva status VALIDATED
+    dec_self = repo.create_decision(
+        Decision(project_id=project_id, statement="Autorreferente", rationale="R")
+    )
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET supersedes_id = ? WHERE id = ?",
+            (dec_self.id, dec_self.id),
+        )
+    env_self = svc.create_envelope(
+        project_id=project_id,
+        goal_id="g_self",
+        base_ref="HEAD",
+        objective="Autorreferência",
+        allowed_write_paths=["src/x.py"],
+        acceptance_criteria=["ok"],
+    )
+    svc.validate_envelope(env_self.id)
+    with pytest.raises(MandateDecisionValidationError) as exc_self:
+        svc.authorize_envelope(
+            env_self.id, authorized_by="human", authorization_ref=dec_self.id
+        )
+    assert exc_self.value.code == MandateDecisionErrorCode.INVALID_REF
+    env_self_after = repo.get_mission_envelope(env_self.id)
+    assert env_self_after is not None
+    assert env_self_after.status == MissionEnvelopeStatus.VALIDATED
+
+    # E2. Sucessora pertencente a outro projeto não invalida decisão local nem autoriza cruzado
+    dec_local = repo.create_decision(
+        Decision(project_id=project_id, statement="Local", rationale="R")
+    )
+    dec_foreign_sup = repo.create_decision(
+        Decision(
+            project_id=other_project.id,
+            statement="Sucessora estrangeira",
+            rationale="R",
+            supersedes_id=dec_local.id,
+        )
+    )
+    env_cross = svc.create_envelope(
+        project_id=project_id,
+        goal_id="g_cross",
+        base_ref="HEAD",
+        objective="Isolamento entre projetos",
+        allowed_write_paths=["src/x.py"],
+        acceptance_criteria=["ok"],
+    )
+    svc.validate_envelope(env_cross.id)
+    with pytest.raises(MandateDecisionValidationError) as exc_info:
+        svc.authorize_envelope(
+            env_cross.id, authorized_by="human", authorization_ref=dec_foreign_sup.id
+        )
+    assert exc_info.value.code == MandateDecisionErrorCode.PROJECT_MISMATCH
+    assert (
+        svc.authorize_envelope(
+            env_cross.id, authorized_by="human", authorization_ref=dec_local.id
+        ).status
+        == MissionEnvelopeStatus.AUTHORIZED
+    )

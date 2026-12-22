@@ -280,9 +280,14 @@ def test_execute_envelope_rejects_invalid_preconditions_and_concurrent_dispatch(
         )
 
     # Decisão não APPROVED -> ExecutionPreconditionError
-    _, repo3, repo_root3, _prj3, env_id3 = _seed_authorized_envelope(
-        tmp_path / "t3", decision_state=LifecycleState.REVOKED
-    )
+    db3, repo3, repo_root3, _prj3, env_id3 = _seed_authorized_envelope(tmp_path / "t3")
+    env3 = repo3.get_mission_envelope(env_id3)
+    assert env3 is not None and env3.authorization_ref is not None
+    with db3.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET lifecycle_state = 'in_review' WHERE id = ?",
+            (env3.authorization_ref,),
+        )
     svc3 = MissionExecutorService(repo3, harness_runner=_fake_harness_runner(tmp_path / "t3"))
     with pytest.raises(ExecutionPreconditionError, match="APPROVED"):
         svc3.execute_envelope(
@@ -519,3 +524,105 @@ def test_rejects_unsupported_check_executable_and_preserves_atomic_rollback(
     reconciled = svc.reconcile_abandoned_executions(project_id=project_id)
     assert len(reconciled) == 1
     assert repo.get_mission_envelope(env_id).status == MissionEnvelopeStatus.INTERRUPTED  # type: ignore[union-attr]
+
+
+def test_execute_envelope_revalidates_mandate_decisions_and_storage_fail_closed(
+    tmp_path: Path,
+) -> None:
+    from cockpit.domain.models import Decision
+    from cockpit.services.mission_executor import ExecutionPreconditionError
+
+    # 1. Revogação de authorization_ref após autorização e antes do dispatch
+    db1, repo1, repo_root1, project_id1, env_id1 = _seed_authorized_envelope(
+        tmp_path / "revoked_auth"
+    )
+    env1 = repo1.get_mission_envelope(env_id1)
+    assert env1 is not None and env1.authorization_ref is not None
+    with db1.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET lifecycle_state = 'revoked', revoked_at = '2026-12-21T00:00:00+00:00', revocation_rationale = 'Revogada' WHERE id = ?",
+            (env1.authorization_ref,),
+        )
+    svc1 = MissionExecutorService(repo1, harness_runner=_fake_harness_runner(tmp_path / "r1"))
+    with pytest.raises(ExecutionPreconditionError, match="revogada"):
+        svc1.execute_envelope(
+            env_id1,
+            repo_root=repo_root1,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
+
+    # 2. Substituição (SUPERSEDED) de authorization_ref após autorização e antes do dispatch
+    db2, repo2, repo_root2, _pid2, env_id2 = _seed_authorized_envelope(
+        tmp_path / "superseded_auth"
+    )
+    env2 = repo2.get_mission_envelope(env_id2)
+    assert env2 is not None and env2.authorization_ref is not None
+    with db2.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET lifecycle_state = 'superseded' WHERE id = ?",
+            (env2.authorization_ref,),
+        )
+    svc2 = MissionExecutorService(repo2, harness_runner=_fake_harness_runner(tmp_path / "r2"))
+    with pytest.raises(ExecutionPreconditionError, match="substituída"):
+        svc2.execute_envelope(
+            env_id2,
+            repo_root=repo_root2,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
+
+    # 3. decision_ids revogada após autorização e antes do dispatch
+    db3, repo3, repo_root3, project_id3, env_id3_base = _seed_authorized_envelope(
+        tmp_path / "revoked_did"
+    )
+    env3_base = repo3.get_mission_envelope(env_id3_base)
+    assert env3_base is not None and env3_base.authorization_ref is not None
+    extra_dec = repo3.create_decision(
+        Decision(project_id=project_id3, statement="Premissa extra", rationale="OK")
+    )
+    env_svc3 = MissionEnvelopeService(repo3)
+    env3 = env_svc3.create_envelope(
+        project_id=project_id3,
+        goal_id="g_did",
+        base_ref="HEAD",
+        objective="Com decision_ids",
+        decision_ids=[extra_dec.id],
+        allowed_write_paths=["src"],
+        acceptance_criteria=["ok"],
+    )
+    env3 = env_svc3.validate_envelope(env3.id)
+    env3 = env_svc3.authorize_envelope(
+        env3.id, authorized_by="lead", authorization_ref=env3_base.authorization_ref
+    )
+    with db3.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET lifecycle_state = 'revoked' WHERE id = ?",
+            (extra_dec.id,),
+        )
+    svc3 = MissionExecutorService(repo3, harness_runner=_fake_harness_runner(tmp_path / "r3"))
+    with pytest.raises(ExecutionPreconditionError, match="revogada"):
+        svc3.execute_envelope(
+            env3.id,
+            repo_root=repo_root3,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
+
+    # 4. Falha operacional de repositório durante revalidação propaga fail-closed (sem mascarar)
+    _db4, repo4, repo_root4, _pid4, env_id4 = _seed_authorized_envelope(
+        tmp_path / "db_fail"
+    )
+
+    def _failing_get_decision(*args, **kwargs):
+        raise sqlite3.OperationalError("simulated storage failure")
+
+    repo4.get_decision = _failing_get_decision  # type: ignore[method-assign]
+    svc4 = MissionExecutorService(repo4, harness_runner=_fake_harness_runner(tmp_path / "r4"))
+    with pytest.raises(sqlite3.OperationalError, match="simulated storage failure"):
+        svc4.execute_envelope(
+            env_id4,
+            repo_root=repo_root4,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
