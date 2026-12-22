@@ -686,3 +686,181 @@ def test_termination_unconfirmed_rejects_proposal_but_preserves_hash_and_repo_in
     assert res.observable_repo_integrity_verified is True
     assert res.mission_completed is False
     assert res.patch_integrated is False
+
+
+def test_local_only_injects_zero_credentials_even_when_present_in_host(tmp_path: Path) -> None:
+    auth_file = tmp_path / "host_auth.json"
+    auth_file.write_text(
+        json.dumps({"groq": {"type": "api", "key": "dummy_groq_auth"}, "openai": {"type": "api", "key": "dummy_openai_auth"}}),
+        encoding="utf-8",
+    )
+    captured_envs: list[dict[str, str]] = []
+    auth_present_in_xdg: list[bool] = []
+
+    def _runner(inv: OpenCodeInvocation) -> OpenCodeRawProcessResult:
+        captured_envs.append(dict(inv.env))
+        xdg_data = Path(inv.env["XDG_DATA_HOME"])
+        auth_present_in_xdg.append((xdg_data / "opencode" / "auth.json").exists())
+        return OpenCodeRawProcessResult(exit_code=0, stdout_bytes=b"{}", stderr_bytes=b"", output_truncated=False)
+
+    adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
+        opencode_exe="opencode",
+        env_source={
+            "COCKPIT_OPENCODE_ENABLED": "1",
+            "GROQ_API_KEY": "dummy_groq_host",
+            "OPENAI_API_KEY": "dummy_openai_host",
+            "GITHUB_TOKEN": "dummy_gh_host",
+        },
+        host_auth_path=auth_file,
+        runner=_runner,
+    )
+    for mode in (None, "local_only"):
+        adapter.generate_proposal(_base_request(model="groq/openai/gpt-oss-20b", egress_mode=mode))
+
+    assert len(captured_envs) == 2
+    for env in captured_envs:
+        assert "GROQ_API_KEY" not in env
+        assert "OPENAI_API_KEY" not in env
+        assert "GITHUB_TOKEN" not in env
+    assert auth_present_in_xdg == [False, False]
+
+
+def test_cloud_allowlisted_injects_only_matching_provider_env_or_auth_entry(tmp_path: Path) -> None:
+    captured_envs: list[dict[str, str]] = []
+    captured_auth_contents: list[dict[str, object] | None] = []
+
+    def _runner(inv: OpenCodeInvocation) -> OpenCodeRawProcessResult:
+        captured_envs.append(dict(inv.env))
+        auth_dest = Path(inv.env["XDG_DATA_HOME"]) / "opencode" / "auth.json"
+        captured_auth_contents.append(
+            json.loads(auth_dest.read_text(encoding="utf-8")) if auth_dest.exists() else None
+        )
+        return OpenCodeRawProcessResult(exit_code=0, stdout_bytes=b"{}", stderr_bytes=b"", output_truncated=False)
+
+    adapter_env = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
+        opencode_exe="opencode",
+        env_source={
+            "COCKPIT_OPENCODE_ENABLED": "1",
+            "GROQ_API_KEY": "dummy_only_groq",
+            "OPENAI_API_KEY": "dummy_must_not_leak",
+            "GITHUB_TOKEN": "dummy_gh_must_not_leak",
+        },
+        runner=_runner,
+    )
+    adapter_env.generate_proposal(
+        _base_request(model="groq/openai/gpt-oss-20b", egress_mode="cloud_allowlisted")
+    )
+    assert captured_envs[-1].get("GROQ_API_KEY") == "dummy_only_groq"
+    assert "OPENAI_API_KEY" not in captured_envs[-1]
+    assert "GITHUB_TOKEN" not in captured_envs[-1]
+    assert captured_auth_contents[-1] is None
+
+    auth_file = tmp_path / "host_auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {
+                "groq": {"type": "api", "key": "dummy_from_auth"},
+                "openai": {"type": "api", "key": "dummy_other_provider"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    adapter_auth = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1", "GITHUB_TOKEN": "dummy_gh_must_not_leak"},
+        host_auth_path=auth_file,
+        runner=_runner,
+    )
+    adapter_auth.generate_proposal(
+        _base_request(model="groq/openai/gpt-oss-20b", egress_mode="cloud_allowlisted")
+    )
+    assert "GROQ_API_KEY" not in captured_envs[-1]
+    assert "GITHUB_TOKEN" not in captured_envs[-1]
+    assert captured_auth_contents[-1] == {"groq": {"type": "api", "key": "dummy_from_auth"}}
+
+
+def test_cloud_allowlisted_unmapped_provider_fails_closed(tmp_path: Path) -> None:
+    auth_file = tmp_path / "host_auth.json"
+    auth_file.write_text(json.dumps({"unknown_prov": {"key": "dummy_secret"}}), encoding="utf-8")
+    captured_envs: list[dict[str, str]] = []
+    auth_present_in_xdg: list[bool] = []
+
+    def _runner(inv: OpenCodeInvocation) -> OpenCodeRawProcessResult:
+        captured_envs.append(dict(inv.env))
+        xdg_data = Path(inv.env["XDG_DATA_HOME"])
+        auth_present_in_xdg.append((xdg_data / "opencode" / "auth.json").exists())
+        return OpenCodeRawProcessResult(exit_code=0, stdout_bytes=b"{}", stderr_bytes=b"", output_truncated=False)
+
+    adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1", "GROQ_API_KEY": "dummy_must_not_leak"},
+        host_auth_path=auth_file,
+        runner=_runner,
+    )
+    adapter.generate_proposal(
+        _base_request(model="unknown_prov/model-x", egress_mode="cloud_allowlisted")
+    )
+    assert "GROQ_API_KEY" not in captured_envs[-1]
+    assert auth_present_in_xdg == [False]
+
+
+def test_minimal_env_preserves_uppercase_comspec_systemroot_and_scoped_opencode_db(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "opencode.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE credential (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT,
+                label TEXT NOT NULL,
+                value TEXT NOT NULL,
+                connector_id TEXT,
+                method_id TEXT,
+                active INTEGER,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO credential VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)",
+            ("c1", "groq", "Groq", json.dumps({"key": "dummy_db_groq"}), 1, 100, 200),
+        )
+        conn.execute(
+            "INSERT INTO credential VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)",
+            ("c2", "openai", "OpenAI", json.dumps({"key": "dummy_db_openai"}), 1, 100, 200),
+        )
+
+    captured_envs: list[dict[str, str]] = []
+
+    def _runner(inv: OpenCodeInvocation) -> OpenCodeRawProcessResult:
+        captured_envs.append(dict(inv.env))
+        return OpenCodeRawProcessResult(exit_code=0, stdout_bytes=b"{}", stderr_bytes=b"", output_truncated=False)
+
+    adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
+        opencode_exe="opencode",
+        env_source={
+            "COCKPIT_OPENCODE_ENABLED": "1",
+            "COMSPEC": r"C:\Windows\System32\cmd.exe",
+            "SYSTEMROOT": r"C:\Windows",
+        },
+        host_auth_path=tmp_path / "auth.json",
+        runner=_runner,
+    )
+    adapter.generate_proposal(
+        _base_request(model="groq/openai/gpt-oss-20b", egress_mode="cloud_allowlisted")
+    )
+    env = captured_envs[-1]
+    assert env.get("ComSpec") == r"C:\Windows\System32\cmd.exe"
+    assert env.get("SystemRoot") == r"C:\Windows"
+    assert env.get("GROQ_API_KEY") == "dummy_db_groq"
+    assert "OPENAI_API_KEY" not in env

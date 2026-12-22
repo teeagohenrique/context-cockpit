@@ -95,3 +95,22 @@ Critérios de evolução preservados para o Context Cockpit:
 - **Observabilidade e auditoria** como capacidades estruturais.
 - **Persistência local-first** em SQLite.
 - **Evitar nesta etapa:** microsserviços, Kubernetes, event sourcing completo, banco vetorial obrigatório e complexidade arquitetural sem problema concreto que a justifique.
+
+---
+
+## 7. Auditoria de Estabilidade de Prefixo (`renderer.py`) e Referências Científicas Pós-H1 / ADR-021
+
+### Comportamento verificado em `src/cockpit/export/renderer.py`
+
+- `render_package_markdown` **não** inclui `timestamp`, `created_at`, `uuid` ou `package_id` antes das seções estáticas.
+- O cabeçalho contém `estimated_tokens` e `content_hash` do snapshot, permanecendo determinístico para o mesmo snapshot congelado; a reavaliação de separação entre pacotes distintos fica condicionada ao pós-H1, caso os dados experimentais da H1 evidenciem gargalo de *prompt caching*.
+
+### Referências científicas verificadas para avaliação Pós-H1 e `ADR-021`
+
+- `arXiv:2601.06007` — economia de `41%–80%` em custo de entrada e redução de `13%–31%` em TTFT via estabilidade de prefixo em agentes.
+- `arXiv:2607.15516` — *CAPC* (estratégias de *prompt caching* cientes de custo e prefixo).
+- Workshop NeurIPS — *Prefix Stability for Prompt Caching in LLM Agents*.
+- `arXiv:2604.11839` — governança de escopo mínimo de capacidades (como proposta determinística, nunca auto-aprovação).
+- `arXiv:2604.23049` e `arXiv:2608.23642` — HITL desacoplado e autonomia por exceção para prevenir fadiga/atrofia de supervisão humana.
+- `arXiv:2612.34382` e `arXiv:2604.16790` — calibração e mitigação de viés em *LLM-as-a-Judge* para a futura `ADR-021` (4 saídas explícitas `PASS | WARN | FAIL | ABSTAIN`, sempre subordinado à régua determinística).
+- `arXiv:2612.06948` — *SoK* de benchmarking de segurança para agentes autônomos.

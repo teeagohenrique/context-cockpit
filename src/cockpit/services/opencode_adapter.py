@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -44,6 +45,14 @@ _SAFE_ENV_KEYS = (
     "SystemRoot",
     "WINDIR",
 )
+
+_PROVIDER_ENV_ALLOWLIST: dict[str, tuple[str, ...]] = {
+    "google": ("GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"),
+    "groq": ("GROQ_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+}
 
 
 class OpenCodeAdapterError(RuntimeError):
@@ -156,8 +165,11 @@ def _build_minimal_env(
     xdg_root: Path,
 ) -> dict[str, str]:
     env: dict[str, str] = {}
+    upper_lookup = {k.upper(): v for k, v in host_env.items()}
     for key in _SAFE_ENV_KEYS:
         val = host_env.get(key)
+        if val is None:
+            val = upper_lookup.get(key.upper())
         if val is not None:
             env[key] = val
 
@@ -171,6 +183,111 @@ def _build_minimal_env(
     env["TEMP"] = str(xdg_root / "tmp")
     env["TMP"] = str(xdg_root / "tmp")
     return env
+
+
+def _extract_model_provider(model: str) -> str:
+    if "/" not in model:
+        return ""
+    return model.split("/", 1)[0].strip().lower()
+
+
+def _resolve_host_auth_paths(
+    host_env: Mapping[str, str],
+    host_auth_path: Path | None,
+) -> tuple[Path, ...]:
+    if host_auth_path is not None:
+        return (host_auth_path,)
+    candidates: list[Path] = []
+    xdg_data = host_env.get("XDG_DATA_HOME", "").strip()
+    if xdg_data:
+        candidates.append(Path(xdg_data) / "opencode" / "auth.json")
+    for home_key in ("USERPROFILE", "HOME"):
+        home_val = host_env.get(home_key, "").strip()
+        if home_val:
+            candidates.append(Path(home_val) / ".local" / "share" / "opencode" / "auth.json")
+    local_app_data = host_env.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "opencode" / "auth.json")
+    return tuple(dict.fromkeys(candidates))
+
+
+def _inject_scoped_provider_credentials(
+    env: dict[str, str],
+    *,
+    host_env: Mapping[str, str],
+    xdg_root: Path,
+    model: str,
+    egress_mode: str | None,
+    scoped_env: Mapping[str, str] | None = None,
+    host_auth_path: Path | None = None,
+) -> None:
+    """Injeta credencial estritamente escopada apenas sob ``cloud_allowlisted``."""
+    if egress_mode != "cloud_allowlisted":
+        return
+    provider = _extract_model_provider(model)
+    allowed_keys = _PROVIDER_ENV_ALLOWLIST.get(provider)
+    if not allowed_keys:
+        return
+
+    cred_source = host_env if scoped_env is None else scoped_env
+    injected = False
+    for key in allowed_keys:
+        val = cred_source.get(key)
+        if isinstance(val, str) and val.strip():
+            env[key] = val
+            injected = True
+    if injected:
+        return
+
+    for candidate in _resolve_host_auth_paths(host_env, host_auth_path):
+        if not candidate.is_file() or candidate.is_symlink():
+            continue
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(raw, dict) and provider in raw and raw[provider] is not None:
+            dest = xdg_root / "data" / "opencode" / "auth.json"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps({provider: raw[provider]}, indent=2), encoding="utf-8")
+            with contextlib.suppress(OSError):
+                os.chmod(dest, 0o600)
+            return
+
+    db_candidates = [c.parent / "opencode.db" for c in _resolve_host_auth_paths(host_env, host_auth_path)]
+    for db_path in db_candidates:
+        if not db_path.is_file() or db_path.is_symlink():
+            continue
+        try:
+            with contextlib.closing(
+                sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+            ) as conn:
+                row = conn.execute(
+                    "SELECT value FROM credential WHERE integration_id = ? AND active = 1 ORDER BY time_updated DESC LIMIT 1;",
+                    (provider,),
+                ).fetchone()
+        except sqlite3.Error:
+            continue
+        if not row or not isinstance(row[0], str) or not row[0].strip():
+            continue
+        raw_val = row[0].strip()
+        secret_key: str | None = None
+        if raw_val.startswith("{"):
+            try:
+                parsed = json.loads(raw_val)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, dict):
+                for field in ("key", "apiKey", "token"):
+                    cand = parsed.get(field)
+                    if isinstance(cand, str) and cand.strip():
+                        secret_key = cand.strip()
+                        break
+        else:
+            secret_key = raw_val
+        if secret_key:
+            env[allowed_keys[0]] = secret_key
+            return
 
 
 def _build_restrictive_opencode_config(model: str) -> dict[str, Any]:
@@ -814,6 +931,8 @@ class OpenCodeAdapter:
         provider: str = "",
         endpoint: str = "",
         egress_verifier: Callable[[AgentProposalRequest, dict[str, Any]], None] | None = None,
+        scoped_env: Mapping[str, str] | None = None,
+        host_auth_path: Path | None = None,
     ) -> None:
         self._opencode_exe = opencode_exe
         self._runner = runner or _default_subprocess_runner
@@ -821,6 +940,8 @@ class OpenCodeAdapter:
         self._provider = provider.strip()
         self._endpoint = endpoint.strip()
         self._egress_verifier = egress_verifier
+        self._scoped_env = scoped_env
+        self._host_auth_path = host_auth_path
 
     def effective_egress_metadata(self, request: AgentProposalRequest) -> dict[str, Any]:
         """Retorna destino e configuração efetivos que serão usados por ``opencode run``."""
@@ -941,10 +1062,21 @@ class OpenCodeAdapter:
                 "--",
                 prompt,
             ]
+            host_env = self._get_env_source()
+            minimal_env = _build_minimal_env(host_env, xdg_dir)
+            _inject_scoped_provider_credentials(
+                minimal_env,
+                host_env=host_env,
+                xdg_root=xdg_dir,
+                model=request.model,
+                egress_mode=request.egress_mode,
+                scoped_env=self._scoped_env,
+                host_auth_path=self._host_auth_path,
+            )
             invocation = OpenCodeInvocation(
                 cmd=cmd,
                 cwd=work_dir,
-                env=_build_minimal_env(self._get_env_source(), xdg_dir),
+                env=minimal_env,
                 timeout_seconds=request.timeout_seconds,
                 max_output_bytes=request.max_output_bytes,
                 context_file=context_file,

@@ -44,6 +44,7 @@ class AgentProposalRequest(BaseModel):
     operation: str = "propose"
     authorization_ref: str = ""
     expected_package_hash: str = ""
+    egress_mode: Literal["local_only", "cloud_allowlisted"] | None = None
     timeout_seconds: int = Field(default=60, ge=1, le=300)
     max_output_bytes: int = Field(default=262_144, ge=1024, le=4_194_304)
     repo_root: Path | None = None
