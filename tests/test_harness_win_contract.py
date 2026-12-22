@@ -8,6 +8,7 @@ No Win32 AppContainer profiles, ACL mutations, or child processes are run.
 
 from __future__ import annotations
 
+import ntpath
 import os
 import stat
 from pathlib import Path
@@ -881,6 +882,18 @@ def _setup_portable_runner_stubs(
 
     monkeypatch.setattr(wa_mod, "_poll_job_drained", _poll_wrapper)
     monkeypatch.setattr(wa_mod, "_rmtree_with_retry", _rmtree_spy)
+
+    if os.name != "nt":
+        orig_build_minimal_env_block = wa_mod.build_minimal_env_block
+
+        def _portable_build_minimal_env_block(*args, **kwargs):
+            # Python 3.13+ ntpath.isabs rejects drive-relative \tmp\... from Linux tmp_path.
+            py_dir = kwargs.get("python_runtime_dir")
+            if isinstance(py_dir, str) and py_dir.startswith("/"):
+                kwargs = {**kwargs, "python_runtime_dir": f"C:{ntpath.normpath(py_dir)}"}
+            return orig_build_minimal_env_block(*args, **kwargs)
+
+        monkeypatch.setattr(wa_mod, "build_minimal_env_block", _portable_build_minimal_env_block)
 
     cfg = AppContainerConfig(python_exe=py_exe, sandbox_root=sandbox_root)
     hook = None
