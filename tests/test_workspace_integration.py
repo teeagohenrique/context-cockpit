@@ -653,3 +653,169 @@ def test_reconcile_integration_preserves_valid_and_none_behaviors(tmp_path: Path
         )
     rec2, _ = svc2.reconcile_integration(exec_id2, repo_root=None)
     assert rec2.status == IntegrationStatus.OUTCOME_UNKNOWN
+
+
+def test_post_dispatch_mandate_invalidation_blocks_apply_without_git_and_preserves_reject_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cockpit.services.workspace_integration as wi_mod
+
+    def _forbid_git(*args, **kwargs):
+        raise AssertionError(f"_run_git não deveria ser chamado após revogação: {args}")
+
+    # 1. authorization_ref revogada após dispatch -> ACCEPT_AND_APPLY bloqueado sem Git; HOLD e REJECT funcionam
+    db1, repo1, repo_root1, exec_id1, _sha1 = _seed_completed_execution(tmp_path / "post_dispatch_rev")
+    svc1 = WorkspaceIntegrationService(repo1)
+    ex1 = repo1.get_mission_execution(exec_id1)
+    assert ex1 is not None
+    env1 = repo1.get_mission_envelope(ex1.envelope_id)
+    assert env1 is not None and env1.authorization_ref is not None
+
+    with db1.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET lifecycle_state = 'revoked', revoked_at = '2026-12-21T00:00:00+00:00', revocation_rationale = 'Revogada pós-dispatch' WHERE id = ?",
+            (env1.authorization_ref,),
+        )
+
+    monkeypatch.setattr(wi_mod, "_run_git", _forbid_git)
+    with pytest.raises(IntegrationConflictError, match="revogada"):
+        svc1.decide_and_integrate(
+            exec_id1,
+            action=IntegrationDecisionAction.ACCEPT_AND_APPLY,
+            decided_by="lead",
+            rationale="Tentar aplicar com mandato revogado",
+            repo_root=repo_root1,
+        )
+    assert (repo_root1 / "src" / "app.py").read_text(encoding="utf-8") == "print('base')\n"
+
+    # HOLD_FOR_REVIEW e REJECT_AND_DISCARD continuam operacionais sem decision_ref inválido
+    held, _ = svc1.decide_and_integrate(
+        exec_id1,
+        action=IntegrationDecisionAction.HOLD_FOR_REVIEW,
+        decided_by="lead",
+        rationale="Reter após revogação",
+    )
+    assert held.status == IntegrationStatus.HELD
+
+    # decision_ref inválido mesmo em REJECT/HOLD deve ser rejeitado
+    with pytest.raises(IntegrationValidationError, match="não encontrada"):
+        svc1.decide_and_integrate(
+            exec_id1,
+            action=IntegrationDecisionAction.REJECT_AND_DISCARD,
+            decided_by="lead",
+            rationale="Rejeitar com ref livre",
+            decision_ref="free_string",
+        )
+
+    rejected, _ = svc1.decide_and_integrate(
+        exec_id1,
+        action=IntegrationDecisionAction.REJECT_AND_DISCARD,
+        decided_by="lead",
+        rationale="Rejeitar com mandato revogado",
+    )
+    assert rejected.status == IntegrationStatus.REJECTED
+
+    # 2. decision_ids substituída (SUPERSEDED) após dispatch -> ACCEPT_AND_APPLY bloqueado sem Git
+    db2 = Database(tmp_path / "post_dispatch_sup.db")
+    repo2 = CockpitRepository(db2)
+    repo_root2 = tmp_path / "repo_sup"
+    _init_git_repo(repo_root2)
+    proj2 = repo2.create_project(
+        Project(name="P2", north_star="N", source_root=str(repo_root2))
+    )
+    dec_auth2 = repo2.create_decision(
+        Decision(project_id=proj2.id, statement="Auth", rationale="OK")
+    )
+    dec_extra2 = repo2.create_decision(
+        Decision(project_id=proj2.id, statement="Extra", rationale="OK")
+    )
+    env_svc2 = MissionEnvelopeService(repo2)
+    env2 = env_svc2.create_envelope(
+        project_id=proj2.id,
+        goal_id="g2",
+        base_ref="HEAD",
+        objective="Atualizar src/app.py",
+        decision_ids=[dec_extra2.id],
+        allowed_write_paths=["src"],
+        acceptance_criteria=["ok"],
+    )
+    env2 = env_svc2.validate_envelope(env2.id)
+    env2 = env_svc2.authorize_envelope(env2.id, authorized_by="lead", authorization_ref=dec_auth2.id)
+
+    def _runner2(config, python_args, *, working_subdir=None, pre_execution_hook=None, post_execution_hook=None):
+        wd = tmp_path / "sb_sup" / "cwd" / (working_subdir or "repo")
+        if pre_execution_hook:
+            pre_execution_hook(wd)
+        (wd / "src" / "app.py").write_text("print('sup')\n", encoding="utf-8")
+        res = AppContainerResult(
+            exit_code=0,
+            stdout="ok",
+            stderr="",
+            output_truncated=False,
+            timed_out=False,
+            termination_state=TerminationState.TERMINATION_CONFIRMED,
+            evidence=ExecutionEvidence(
+                creation=PhaseStatus.VERIFIED,
+                identity=PhaseStatus.VERIFIED,
+                environment=PhaseStatus.VERIFIED,
+                filesystem=PhaseStatus.VERIFIED,
+                network=PhaseStatus.NOT_APPLICABLE,
+                termination=TerminationState.TERMINATION_CONFIRMED,
+                cleanup=PhaseStatus.VERIFIED,
+            ),
+            cleanup_errors=(),
+            profile_name="ac_sup",
+            work_root=tmp_path / "sb_sup",
+            cwd=wd,
+        )
+        if post_execution_hook:
+            post_execution_hook(wd, res)
+        return res
+
+    exec_svc2 = MissionExecutorService(repo2, harness_runner=_runner2)
+    ex2 = exec_svc2.execute_envelope(
+        env2.id,
+        repo_root=repo_root2,
+        appcontainer_config=AppContainerConfig(
+            python_exe=Path(r"C:\Python314\python.exe"),
+            sandbox_root=tmp_path / "sb_sup_root",
+        ),
+        python_args=["-c", "pass"],
+    )
+    with db2.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET lifecycle_state = 'superseded' WHERE id = ?",
+            (dec_extra2.id,),
+        )
+    svc2 = WorkspaceIntegrationService(repo2)
+    with pytest.raises(IntegrationConflictError, match="substituída"):
+        svc2.decide_and_integrate(
+            ex2.id,
+            action=IntegrationDecisionAction.ACCEPT_AND_APPLY,
+            decided_by="lead",
+            rationale="Tentar aplicar após substituição",
+            repo_root=repo_root2,
+        )
+    assert (repo_root2 / "src" / "app.py").read_text(encoding="utf-8") == "print('base')\n"
+
+    # 3. Falha operacional de armazenamento na pré-integração propaga fail-closed sem Git nem mutação
+    _db3, repo3, repo_root3, exec_id3, _sha3 = _seed_completed_execution(tmp_path / "int_db_fail")
+    svc3 = WorkspaceIntegrationService(repo3)
+    monkeypatch.setattr(wi_mod, "_run_git", _forbid_git)
+
+    def _failing_get_decision(*args, **kwargs):
+        raise sqlite3.OperationalError("simulated integration storage error")
+
+    repo3.get_decision = _failing_get_decision  # type: ignore[method-assign]
+    with pytest.raises(sqlite3.OperationalError, match="simulated integration storage error"):
+        svc3.decide_and_integrate(
+            exec_id3,
+            action=IntegrationDecisionAction.ACCEPT_AND_APPLY,
+            decided_by="lead",
+            rationale="Tentar aplicar com falha de DB",
+            repo_root=repo_root3,
+        )
+    assert (repo_root3 / "src" / "app.py").read_text(encoding="utf-8") == "print('base')\n"
+    st3, ev3 = svc3.get_integration_state(exec_id3)
+    assert st3 is None
+    assert ev3 == []

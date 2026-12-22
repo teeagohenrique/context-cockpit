@@ -234,13 +234,13 @@ def test_l3_authorize_happy_path_and_negative_cases(tmp_path: Path) -> None:
             == 409
         )
 
-        # 409 dec_ de outro projeto
+        # 422 dec_ de outro projeto
         assert (
             client.post(
                 f"/api/envelopes/{ids['env_val_id']}/authorize",
                 json={"authorized_by": "lead", "authorization_ref": ids["dec_other_id"]},
             ).status_code
-            == 409
+            == 422
         )
 
         # 200 fluxo feliz VALIDATED -> AUTHORIZED
@@ -905,3 +905,208 @@ def test_l3_reconcile_preserves_valid_and_null_repo_root_behaviors(
             )
             assert r_null.status_code == 200
             assert r_null.json()["integration"]["status"] == "outcome_unknown"
+
+
+def test_l3_authorize_rejects_free_strings_and_integrate_blocks_post_dispatch_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import cockpit.services.workspace_integration as wi_mod
+
+    ids = _seed_l3_fixture(tmp_path / "mandate_http")
+    monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+    monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+
+    app = create_app(ids["db_path"])
+    repo = CockpitRepository(Database(ids["db_path"]))
+    app.state.l3_executor = MissionExecutorService(repo, harness_runner=_fake_runner(tmp_path))
+
+    with _auth_client(app) as client:
+        from cockpit.domain.enums import LifecycleState
+        from cockpit.domain.models import Decision
+
+        dec_in_review = repo.create_decision(
+            Decision(
+                project_id=ids["project_id"],
+                statement="Em revisão",
+                rationale="R",
+                lifecycle_state=LifecycleState.IN_REVIEW,
+            )
+        )
+        dec_superseded = repo.create_decision(
+            Decision(
+                project_id=ids["project_id"],
+                statement="Substituída",
+                rationale="R",
+                lifecycle_state=LifecycleState.SUPERSEDED,
+            )
+        )
+
+        # Strings livres / inexistentes / outro projeto -> 422
+        for bad_ref in ("approved", "pol_1", "dec_missing", "ref_missing", ids["dec_other_id"]):
+            res_bad = client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": bad_ref},
+            )
+            assert res_bad.status_code == 422
+
+        # Decisão não aprovada, revogada ou substituída -> 409
+        for conflict_ref in (dec_in_review.id, ids["dec_revoked_id"], dec_superseded.id):
+            res_conflict = client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": conflict_ref},
+            )
+            assert res_conflict.status_code == 409
+
+        # Autoriza e executa com decisão válida
+        assert (
+            client.post(
+                f"/api/envelopes/{ids['env_val_id']}/authorize",
+                json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+            ).status_code
+            == 200
+        )
+        exec_id = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/execute",
+            json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+        ).json()["id"]
+
+        # Revoga a decisão após o dispatch
+        with repo.db.transaction() as conn:
+            conn.execute(
+                "UPDATE decisions SET lifecycle_state = 'revoked', revoked_at = '2026-12-21T00:00:00+00:00', revocation_rationale = 'Revogada' WHERE id = ?",
+                (ids["dec_ok_id"],),
+            )
+
+        def _forbid_git(*args, **kwargs):
+            raise AssertionError(f"_run_git não deveria ser chamado após revogação: {args}")
+
+        monkeypatch.setattr(wi_mod, "_run_git", _forbid_git)
+
+        # accept_and_apply bloqueado com 409 sem Git
+        res_apply = client.post(
+            f"/api/executions/{exec_id}/integrate",
+            json={
+                "action": "accept_and_apply",
+                "decided_by": "lead",
+                "rationale": "Tentar aplicar",
+                "repo_root": ids["repo_root"],
+            },
+        )
+        assert res_apply.status_code == 409
+
+        # hold_for_review e reject_and_discard continuam 200
+        assert (
+            client.post(
+                f"/api/executions/{exec_id}/integrate",
+                json={
+                    "action": "hold_for_review",
+                    "decided_by": "lead",
+                    "rationale": "Reter",
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/executions/{exec_id}/integrate",
+                json={
+                    "action": "reject_and_discard",
+                    "decided_by": "lead",
+                    "rationale": "Descartar",
+                },
+            ).status_code
+            == 200
+        )
+
+
+def test_l3_http_rejects_blank_authorization_ref_and_fails_closed_on_sqlite_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    import cockpit.services.workspace_integration as wi_mod
+
+    ids = _seed_l3_fixture(tmp_path / "mandate_http_gaps")
+    monkeypatch.setenv("COCKPIT_HARNESS_ENABLED", "1")
+    monkeypatch.setattr("cockpit.api.l3_routes.os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setenv("COCKPIT_PYTHON_EXE", str(tmp_path / "python.exe"))
+    monkeypatch.setenv("COCKPIT_SANDBOX_ROOT", str(tmp_path / "sandbox"))
+
+    app = create_app(ids["db_path"])
+    repo = CockpitRepository(Database(ids["db_path"]))
+    app.state.l3_executor = MissionExecutorService(repo, harness_runner=_fake_runner(tmp_path))
+
+    def _forbid_git(*args, **kwargs):
+        raise AssertionError(f"_run_git não deveria ser chamado: {args}")
+
+    monkeypatch.setattr(wi_mod, "_run_git", _forbid_git)
+
+    client = TestClient(app, raise_server_exceptions=False)
+    code = app.state.session_manager.initial_bootstrap_code
+    assert code is not None
+    assert client.get(f"/?bootstrap={code}", follow_redirects=False).status_code == 303
+
+    # A. Entradas vazias / whitespace na fronteira HTTP -> 422 sem mutação
+    for blank_ref in ("", "   "):
+        res_blank = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/authorize",
+            json={"authorized_by": "lead", "authorization_ref": blank_ref},
+        )
+        assert res_blank.status_code == 422
+        env_after = repo.get_mission_envelope(ids["env_val_id"])
+        assert env_after is not None
+        assert env_after.status == MissionEnvelopeStatus.VALIDATED
+        assert env_after.authorization_ref is None
+
+    # B1. sqlite3.OperationalError na rota HTTP de autorização -> 500 fail-closed sem autorizar
+    def _failing_get_decision(self, decision_id: str):
+        raise sqlite3.OperationalError("simulated http auth sqlite error")
+
+    with monkeypatch.context() as m:
+        m.setattr(CockpitRepository, "get_decision", _failing_get_decision)
+        res_auth_err = client.post(
+            f"/api/envelopes/{ids['env_val_id']}/authorize",
+            json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+        )
+        assert res_auth_err.status_code == 500
+
+    env_still_val = repo.get_mission_envelope(ids["env_val_id"])
+    assert env_still_val is not None
+    assert env_still_val.status == MissionEnvelopeStatus.VALIDATED
+    assert env_still_val.authorization_ref is None
+
+    # Autoriza e executa normalmente para testar falha SQLite na integração HTTP
+    assert (
+        client.post(
+            f"/api/envelopes/{ids['env_val_id']}/authorize",
+            json={"authorized_by": "lead", "authorization_ref": ids["dec_ok_id"]},
+        ).status_code
+        == 200
+    )
+    exec_res = client.post(
+        f"/api/envelopes/{ids['env_val_id']}/execute",
+        json={"repo_root": ids["repo_root"], "python_args": ["-c", "pass"]},
+    )
+    assert exec_res.status_code == 200
+    exec_id = exec_res.json()["id"]
+
+    # B2. sqlite3.OperationalError na rota HTTP de integração (accept_and_apply) -> 500 fail-closed, sem Git/patch
+    with monkeypatch.context() as m:
+        m.setattr(CockpitRepository, "get_decision", _failing_get_decision)
+        res_int_err = client.post(
+            f"/api/executions/{exec_id}/integrate",
+            json={
+                "action": "accept_and_apply",
+                "decided_by": "lead",
+                "rationale": "Tentar aplicar com falha SQLite",
+                "repo_root": ids["repo_root"],
+            },
+        )
+        assert res_int_err.status_code == 500
+
+    assert (Path(ids["repo_root"]) / "src" / "app.py").read_text(encoding="utf-8") == "print('base')\n"
+    st_res = client.get(f"/api/executions/{exec_id}/integration")
+    assert st_res.status_code == 200
+    assert st_res.json() == {"integration": None, "events": []}

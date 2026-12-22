@@ -10,7 +10,6 @@ from pathlib import Path
 from cockpit.domain.enums import (
     IntegrationDecisionAction,
     IntegrationStatus,
-    LifecycleState,
     MissionEnvelopeStatus,
 )
 from cockpit.domain.models import (
@@ -25,8 +24,12 @@ from cockpit.harness.win_appcontainer import TerminationState
 from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
 from cockpit.services.mission_envelope import (
     EnvelopeValidationError,
+    MandateDecisionErrorCode,
+    MandateDecisionValidationError,
     normalize_workspace_relpath,
     paths_overlap,
+    validate_decision_record,
+    validate_mandate_decisions,
 )
 from cockpit.services.repo_root_guard import (
     RepoRootValidationError,
@@ -246,7 +249,9 @@ class WorkspaceIntegrationService:
             raise IntegrationValidationError("decided_by e rationale são obrigatórios.")
 
         execution, _envelope, target_paths, patch_hash = self._validate_execution_and_patch(
-            execution_id, decision_ref=decision_ref
+            execution_id,
+            decision_ref=decision_ref,
+            require_valid_mandate=(action == IntegrationDecisionAction.ACCEPT_AND_APPLY),
         )
         now = utc_now_iso()
 
@@ -580,6 +585,7 @@ class WorkspaceIntegrationService:
         execution_id: str,
         *,
         decision_ref: str | None,
+        require_valid_mandate: bool = True,
     ) -> tuple[MissionExecutionRecord, MissionEnvelope, list[str], str]:
         execution = self.repo.get_mission_execution(execution_id)
         if execution is None:
@@ -611,14 +617,28 @@ class WorkspaceIntegrationService:
                 f"Falha de integridade no envelope {envelope.id}; integração bloqueada."
             )
 
-        if decision_ref and decision_ref.strip().startswith("dec_"):
-            dec = self.repo.get_decision(decision_ref.strip())
-            if dec is None:
-                raise IntegrationConflictError(f"Decisão {decision_ref!r} não encontrada.")
-            if dec.project_id != execution.project_id:
-                raise IntegrationConflictError(f"Decisão {decision_ref!r} pertence a outro projeto.")
-            if dec.lifecycle_state != LifecycleState.APPROVED:
-                raise IntegrationConflictError(f"Decisão {decision_ref!r} não está APPROVED.")
+        try:
+            if require_valid_mandate:
+                validate_mandate_decisions(
+                    self.repo,
+                    project_id=execution.project_id,
+                    authorization_ref=envelope.authorization_ref or "",
+                    decision_ids=envelope.decision_ids,
+                )
+            if decision_ref is not None:
+                validate_decision_record(
+                    self.repo,
+                    project_id=execution.project_id,
+                    decision_ref=decision_ref,
+                    label="Decisão",
+                )
+        except MandateDecisionValidationError as exc:
+            if exc.code in {
+                MandateDecisionErrorCode.INVALID_REF,
+                MandateDecisionErrorCode.NOT_FOUND,
+            }:
+                raise IntegrationValidationError(str(exc)) from exc
+            raise IntegrationConflictError(str(exc)) from exc
 
         target_paths = extract_target_paths_from_diff(execution.diff_text)
         allowed_norm = [normalize_workspace_relpath(p) for p in envelope.allowed_write_paths]
