@@ -56,6 +56,7 @@ def _init_sample_repo(tmp_path: Path) -> Path:
 
 def _authorized_envelope(
     *,
+    allowed_read_paths: list[str] | None = None,
     allowed_write_paths: list[str] | None = None,
     forbidden_paths: list[str] | None = None,
     status: MissionEnvelopeStatus = MissionEnvelopeStatus.AUTHORIZED,
@@ -65,6 +66,9 @@ def _authorized_envelope(
         project_id="prj_1",
         base_ref="HEAD",
         objective="Editar módulo",
+        allowed_read_paths=(
+            allowed_read_paths if allowed_read_paths is not None else ["."]
+        ),
         allowed_write_paths=(
             allowed_write_paths if allowed_write_paths is not None else ["src/pkg"]
         ),
@@ -533,4 +537,120 @@ def test_verify_workspace_bytes_integrity_rejects_injected_junction_or_symlink(
         )
 
     assert created_real_link or os.path.islink(link_path)
+    assert verify_workspace_bytes_integrity(manifest) is False
+
+
+@pytest.mark.parametrize(
+    ("allowed_read_paths", "expected_files"),
+    [
+        ([], set()),
+        (["src"], {"src/pkg/mod.py", "src/pkg/old.py"}),
+        (["."], {"src/pkg/mod.py", "src/pkg/old.py", "README.txt", "secret_sibling.txt"}),
+    ],
+)
+def test_m2_materialize_positive_allowed_read_paths_in_real_filesystem(
+    tmp_path: Path,
+    allowed_read_paths: list[str],
+    expected_files: set[str],
+) -> None:
+    """M2: allowed_read_paths filtra positivamente o filesystem materializado ([] = 0, ['src'] = só src, ['.'] = tudo)."""
+    repo = _init_sample_repo(tmp_path)
+    (repo / "secret_sibling.txt").write_text("sibling_secret\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add sibling")
+
+    ws = tmp_path / "ws_m2"
+    env = _authorized_envelope(allowed_read_paths=allowed_read_paths)
+    manifest = materialize_isolated_workspace(repo, "HEAD", ws, envelope=env)
+
+    assert set(manifest.files.keys()) == expected_files
+    actual_on_disk = {
+        p.relative_to(ws).as_posix()
+        for p in ws.rglob("*")
+        if p.is_file()
+    }
+    assert actual_on_disk == expected_files
+    if allowed_read_paths == ["src"]:
+        assert not (ws / "secret_sibling.txt").exists()
+        assert not (ws / "README.txt").exists()
+
+
+def test_m3_precedence_forbidden_over_restricted_over_allowed_read_paths(tmp_path: Path) -> None:
+    """M3: forbidden_paths > restricted_paths (CLOUD_ALLOWLISTED) > allowed_read_paths=['.']."""
+    repo = _init_sample_repo(tmp_path)
+    (repo / "secrets.env").write_text("SECRET=1\n", encoding="utf-8")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "internal.md").write_text("interno\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add forbidden and restricted")
+
+    env = _authorized_envelope(allowed_read_paths=["."], forbidden_paths=["secrets.env"])
+    cloud_policy = EgressPolicy(
+        mode=EgressMode.CLOUD_ALLOWLISTED,
+        restricted_paths=("docs",),
+    )
+    ws = tmp_path / "ws_m3"
+    manifest = materialize_isolated_workspace(
+        repo,
+        "HEAD",
+        ws,
+        envelope=env,
+        egress_policy=cloud_policy,
+    )
+    assert not (ws / "secrets.env").exists()
+    assert not (ws / "docs" / "internal.md").exists()
+    assert (ws / "src" / "pkg" / "mod.py").exists()
+    assert set(manifest.excluded_paths) == {"docs/internal.md", "secrets.env"}
+
+
+def test_m4_partial_materialization_diff_no_false_deletes_and_rejects_outside_create(
+    tmp_path: Path,
+) -> None:
+    """M4: arquivo omitido por allowed_read_paths não vira deleção no diff; criação fora de allowed_write_paths descarta patch."""
+    repo = _init_sample_repo(tmp_path)
+    (repo / "secret_sibling.txt").write_text("sibling\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add sibling")
+
+    env = _authorized_envelope(
+        allowed_read_paths=["src"],
+        allowed_write_paths=["src/pkg/mod.py"],
+    )
+    ws = tmp_path / "ws_m4"
+    manifest = materialize_isolated_workspace(repo, "HEAD", ws, envelope=env)
+    assert not (ws / "secret_sibling.txt").exists()
+
+    (ws / "src" / "pkg" / "mod.py").write_text("def hello():\n    return 'v2'\n", encoding="utf-8")
+    diff_ok = inspect_workspace_changes(manifest)
+    assert diff_ok.deleted_files == ()
+    assert diff_ok.modified_files == ("src/pkg/mod.py",)
+    scope_ok = enforce_envelope_scope(env, diff_ok)
+    assert scope_ok.allowed is True
+    assert scope_ok.patch_discarded is False
+
+    (ws / "secret_sibling.txt").write_text("forged\n", encoding="utf-8")
+    diff_bad = inspect_workspace_changes(manifest)
+    scope_bad = enforce_envelope_scope(env, diff_bad)
+    assert scope_bad.allowed is False
+    assert scope_bad.patch_discarded is True
+    assert scope_bad.unified_diff == ""
+
+
+def test_m5_inspect_and_integrity_reject_real_hardlink_inside_cwd(tmp_path: Path) -> None:
+    """M5: hardlink real criado pós-execução (os.link) é rejeitado com WorkspaceContainmentViolation."""
+    repo = _init_sample_repo(tmp_path)
+    ws = tmp_path / "ws_m5"
+    manifest = materialize_isolated_workspace(repo, "HEAD", ws)
+
+    target = ws / "src" / "pkg" / "mod.py"
+    hardlink = ws / "src" / "pkg" / "mod_link.py"
+    try:
+        os.link(target, hardlink)
+    except OSError as exc:
+        if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == 5:
+            pytest.skip(f"os.link denied by environment: {exc}")
+        raise
+
+    with pytest.raises(WorkspaceContainmentViolation, match="Hardlink rejeitado"):
+        inspect_workspace_changes(manifest)
     assert verify_workspace_bytes_integrity(manifest) is False

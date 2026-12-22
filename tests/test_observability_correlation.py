@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from cockpit.api.app import create_app
 from cockpit.domain.enums import LifecycleState, MissionEnvelopeStatus, StageStatus
-from cockpit.domain.models import Decision, MissionExecutionRecord, Project, Stage
+from cockpit.domain.models import CommandSpec, Decision, MissionExecutionRecord, Project, Stage
 from cockpit.harness.win_appcontainer import (
     AppContainerConfig,
     AppContainerResult,
@@ -158,8 +158,11 @@ def _seed_authorized_envelope(
         goal_id="goal_64a",
         base_ref="HEAD",
         objective="Executar verificação segura",
+        allowed_read_paths=["."],
         allowed_write_paths=["src"],
         forbidden_paths=[".env"],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        execution_policy_id="local_only",
         acceptance_criteria=["pytest pass"],
     )
     envelope = env_service.validate_envelope(envelope.id, actor="validator")
@@ -195,8 +198,11 @@ def _create_extra_authorized_envelope(
         goal_id="goal_64a",
         base_ref="HEAD",
         objective=objective,
+        allowed_read_paths=["."],
         allowed_write_paths=["src"],
         forbidden_paths=[".env"],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        execution_policy_id="local_only",
         acceptance_criteria=["pytest pass"],
     )
     env = env_service.validate_envelope(env.id, actor="validator")

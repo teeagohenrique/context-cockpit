@@ -251,6 +251,10 @@ def _read_regular_file_no_follow(path: Path, max_bytes: int) -> bytes:
                 raise WorkspaceContainmentViolation(
                     f"Handle aberto aponta para reparse point ou diretório: {path}"
                 )
+            if info.nNumberOfLinks > 1:
+                raise WorkspaceContainmentViolation(
+                    f"Hardlink rejeitado no workspace (nNumberOfLinks={info.nNumberOfLinks}): {path}"
+                )
             chunks: list[bytes] = []
             total = 0
             buf = ctypes.create_string_buffer(65536)
@@ -279,6 +283,10 @@ def _read_regular_file_no_follow(path: Path, max_bytes: int) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise WorkspaceContainmentViolation(f"Arquivo não regular rejeitado: {path}")
+        if st.st_nlink > 1:
+            raise WorkspaceContainmentViolation(
+                f"Hardlink rejeitado no workspace (st_nlink={st.st_nlink}): {path}"
+            )
         if st.st_size > max_bytes:
             raise WorkspaceIsolationError(f"Arquivo {path} excede max_file_bytes={max_bytes}")
         data = os.read(fd, max_bytes + 1)
@@ -461,6 +469,18 @@ def materialize_isolated_workspace(
                     if not member.isdir():
                         excluded_paths.append(norm_rel)
                     continue
+
+                if envelope is not None:
+                    if member.isdir():
+                        if not any(
+                            is_within_path(norm_rel, r) or is_within_path(r, norm_rel)
+                            for r in envelope.allowed_read_paths
+                        ):
+                            continue
+                    elif not any(
+                        is_within_path(norm_rel, r) for r in envelope.allowed_read_paths
+                    ):
+                        continue
 
                 dest_path = workspace_dir.joinpath(*norm_rel.split("/"))
                 if member.isdir():
