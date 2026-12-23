@@ -642,7 +642,7 @@ def _materialize_get_url(path_template: str) -> str:
         .replace("{execution_id}", "ex1")
     )
     if url == "/api/packages/diff":
-        return f"{url}?base=a&target=b"
+        return f"{url}?previous_id=a&current_id=b"
     if url.endswith("/evolution-snapshots/compare"):
         return f"{url}?from_id=a&to_id=b"
     return url
@@ -716,12 +716,44 @@ def test_get_ciclo_de_vida_sessao_health_redigido_e_bloqueio_cross_origin(
                 "Access-Control-Request-Method": "GET",
             },
         )
-        assert preflight.headers.get("access-control-allow-origin") != "https://evil.example"
-        assert preflight.headers.get("access-control-allow-credentials") != "true"
+        assert preflight.status_code == 403
+        assert preflight.headers.get("access-control-allow-origin") is None
+        assert preflight.headers.get("access-control-allow-credentials") is None
 
-        # Bootstrap -> GET autenticado 200 -> logout -> GET 401
-        assert client.get("/?bootstrap=get-life-boot", follow_redirects=False).status_code == 303
-        assert client.get("/api/projects").status_code == 200
+        # Origem autorizada (ex.: frontend local) + bootstrap válido + GET autenticado -> 200
+        ok_preflight = client.options(
+            "/api/projects",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert ok_preflight.status_code == 200
+        assert ok_preflight.headers.get("access-control-allow-origin") == "http://localhost:5173"
+        assert ok_preflight.headers.get("access-control-allow-credentials") is None
+
+        assert (
+            client.get(
+                "/?bootstrap=get-life-boot",
+                headers={"Origin": "http://127.0.0.1:8000", "Sec-Fetch-Site": "same-origin"},
+                follow_redirects=False,
+            ).status_code
+            == 303
+        )
+        assert (
+            client.get(
+                "/api/projects",
+                headers={"Origin": "http://127.0.0.1:8000", "Sec-Fetch-Site": "same-origin"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                "/api/packages/diff?previous_id=a&current_id=b",
+                headers={"Origin": "http://localhost:5173", "Sec-Fetch-Site": "same-site"},
+            ).status_code
+            == 200
+        )
         assert client.post("/api/session/logout").status_code == 200
         assert client.get("/api/projects").status_code == 401
 

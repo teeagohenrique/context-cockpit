@@ -390,7 +390,7 @@ def create_app(
     )
 
     @app.middleware("http")
-    async def reject_cross_origin_writes(request: Request, call_next: Any) -> Any:
+    async def reject_cross_origin_api_requests(request: Request, call_next: Any) -> Any:
         if request.method in {"POST", "PUT", "PATCH", "DELETE"} or request.url.path.startswith(
             "/api/"
         ):
