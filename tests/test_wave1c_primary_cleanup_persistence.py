@@ -462,3 +462,111 @@ def test_mission_executor_persists_primary_cleanup_failed_and_reloads_verify(
     assert reloaded.primary_cleanup_status == "failed"
     assert reloaded.scope_allowed is False
     assert reloaded.governance_verdict == GovernanceVerdict.VERIFY
+
+
+def test_v22_migration_fails_closed_when_mission_executions_missing(tmp_path: Path) -> None:
+    db_path = tmp_path / "missing_me_v21.db"
+    raw = sqlite3.connect(db_path)
+    raw.executescript(
+        """
+        CREATE TABLE projects (id TEXT PRIMARY KEY);
+        PRAGMA user_version = 21;
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    with pytest.raises(sqlite3.OperationalError, match="mission_executions"):
+        Database(db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        assert conn.in_transaction is False
+        assert conn.execute("PRAGMA user_version;").fetchone()[0] == 21
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table';"
+            ).fetchall()
+        }
+        assert tables == {"projects"}
+
+
+def test_import_cockpit_api_app_is_lazy_and_preserves_uvicorn_entrypoint(tmp_path: Path) -> None:
+    import os
+    import sys
+
+    src_root = Path(__file__).resolve().parent.parent / "src"
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"COCKPIT_DB_PATH", "COCKPIT_ENV"}
+    }
+    base_env["PYTHONPATH"] = str(src_root)
+
+    # 1. Import de create_app não inicializa app nem cria data/cockpit.db
+    proc_lazy = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import cockpit.api.app as mod; "
+                "from cockpit.api.app import create_app; "
+                "assert callable(create_app); "
+                "assert mod._LAZY_APP is None"
+            ),
+        ],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_lazy.returncode == 0, proc_lazy.stderr
+    assert not (tmp_path / "data" / "cockpit.db").exists()
+
+    # 2. Import explícito de app inicializa FastAPI usando COCKPIT_DB_PATH isolado
+    explicit_db = tmp_path / "explicit_app.db"
+    env_explicit = dict(base_env, COCKPIT_DB_PATH=str(explicit_db))
+    proc_app = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from fastapi import FastAPI; "
+                "from cockpit.api.app import app; "
+                "assert isinstance(app, FastAPI)"
+            ),
+        ],
+        cwd=tmp_path,
+        env=env_explicit,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_app.returncode == 0, proc_app.stderr
+    assert explicit_db.exists()
+
+    # 3. Entrypoint uvicorn cockpit.api.app:app resolve normalmente
+    uvicorn_db = tmp_path / "uvicorn_app.db"
+    env_uvicorn = dict(base_env, COCKPIT_DB_PATH=str(uvicorn_db))
+    proc_uvicorn = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from fastapi import FastAPI; "
+                "from uvicorn.importer import import_from_string; "
+                "resolved = import_from_string('cockpit.api.app:app'); "
+                "assert isinstance(resolved, FastAPI)"
+            ),
+        ],
+        cwd=tmp_path,
+        env=env_uvicorn,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_uvicorn.returncode == 0, proc_uvicorn.stderr
+    assert uvicorn_db.exists()

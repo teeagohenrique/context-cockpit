@@ -67,7 +67,7 @@ class Database:
                         r[1]
                         for r in conn.execute("PRAGMA table_info(mission_executions);").fetchall()
                     }
-                    if not me_cols or "primary_cleanup_status" in me_cols:
+                    if "primary_cleanup_status" in me_cols:
                         sql = "PRAGMA user_version = 22;"
                 if ver == 20:
                     me_cols = {

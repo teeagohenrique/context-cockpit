@@ -1489,4 +1489,16 @@ def create_app(
     return app
 
 
-app = create_app()
+_LAZY_APP: FastAPI | None = None
+_LAZY_APP_LOCK = threading.Lock()
+
+
+def __getattr__(name: str) -> Any:
+    """Inicializa ``app`` sob demanda para evitar abertura do banco no import."""
+    global _LAZY_APP
+    if name == "app":
+        with _LAZY_APP_LOCK:
+            if _LAZY_APP is None:
+                _LAZY_APP = create_app()
+            return _LAZY_APP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
