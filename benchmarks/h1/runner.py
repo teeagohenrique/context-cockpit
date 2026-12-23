@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import statistics
 import subprocess
 import sys
@@ -24,7 +25,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 BASE_SHA = "f7b71d94c670dc3b573e82058273bfbb2a4a41eb"
-PROTOCOL_VERSION = "h1-v1.1"
+PROTOCOL_VERSION = "h1-v1.2"
 FROZEN_MODEL = "google/gemini-3.5-flash-lite"
 DEFAULT_PROJECT_ID = "prj_ced2e27d0084"
 MAX_REWORK_ROUNDS = 2
@@ -99,7 +100,9 @@ TASK_SPECS: dict[str, dict[str, Any]] = {
     },
 }
 
-_WIN_USER_PATH_RE = re.compile(r"[A-Za-z]:\\Users\\[^\s\"'`]+", re.IGNORECASE)
+_WIN_USER_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:)?(?:\\+|/+)Users(?:\\+|/+)[^\s\"'`]+", re.IGNORECASE
+)
 _POSIX_HOME_RE = re.compile(r"/(?:home|Users)/[^\s\"'`]+")
 
 
@@ -512,6 +515,24 @@ def _snapshot_workspace_files(workspace_dir: Path) -> dict[str, tuple[str, bytes
     return snap
 
 
+_EPHEMERAL_DB_PATHS = frozenset(
+    {"data/cockpit.db", "data/cockpit.db-wal", "data/cockpit.db-shm"}
+)
+
+
+def _is_ephemeral_workspace_artifact(rel: str) -> bool:
+    parts = rel.split("/")
+    if parts[0] in {".pytest_cache", ".ruff_cache"}:
+        return True
+    if "__pycache__" in parts:
+        return True
+    if rel.endswith((".pyc", ".pyo")):
+        return True
+    if rel == ".coverage" or rel.startswith(".coverage."):
+        return True
+    return rel in _EPHEMERAL_DB_PATHS
+
+
 def check_workspace_scope(
     *,
     baseline: dict[str, tuple[str, bytes]],
@@ -529,7 +550,11 @@ def check_workspace_scope(
 
     changed: set[str] = set()
     for rel, (digest, _) in current.items():
-        if rel not in baseline or baseline[rel][0] != digest:
+        if rel not in baseline:
+            if _is_ephemeral_workspace_artifact(rel):
+                continue
+            changed.add(rel)
+        elif baseline[rel][0] != digest:
             changed.add(rel)
     for rel in baseline:
         if rel not in current:
@@ -639,6 +664,7 @@ def _run_opencode_agent(
             "XDG_STATE_HOME": str(xdg_dir / "state"),
             "TEMP": str(xdg_dir / "tmp"),
             "TMP": str(xdg_dir / "tmp"),
+            "PYTHONDONTWRITEBYTECODE": "1",
             "GOOGLE_GENERATIVE_AI_API_KEY": _extract_google_secret_readonly(),
         }
     )
@@ -750,14 +776,27 @@ def _verify_workspace(
 
 
 def _cleanup_paths(*paths: Path) -> tuple[bool, str]:
+    temp_root = Path(tempfile.gettempdir()).resolve()
+
+    def _handle_remove_readonly(func: Any, target: str, _exc: BaseException) -> None:
+        tp = Path(target)
+        if not tp.is_symlink() and tp.resolve().is_relative_to(temp_root):
+            os.chmod(target, stat.S_IWRITE)
+            func(target)
+            return
+        raise _exc
+
     errors: list[str] = []
     for p in paths:
         if not p.exists():
             continue
         try:
             if p.is_dir():
-                shutil.rmtree(p)
+                shutil.rmtree(p, onexc=_handle_remove_readonly)
             else:
+                if not p.is_symlink() and p.resolve().is_relative_to(temp_root):
+                    with contextlib.suppress(OSError):
+                        os.chmod(p, stat.S_IWRITE)
                 p.unlink()
         except OSError as exc:
             errors.append(sanitize_text(f"{p.name}: {exc}"))
