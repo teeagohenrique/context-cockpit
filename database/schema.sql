@@ -2,7 +2,7 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 21;
+PRAGMA user_version = 22;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -508,7 +508,9 @@ CREATE TABLE IF NOT EXISTS mission_executions (
     auth_mechanism TEXT NULL,
     human_confirmation_evidence TEXT NULL,
     proposal_attempt_id TEXT NULL REFERENCES proposal_attempts(attempt_id) ON DELETE RESTRICT,
-    trace_id TEXT NULL
+    trace_id TEXT NULL,
+    primary_cleanup_status TEXT NULL
+        CHECK (primary_cleanup_status IS NULL OR primary_cleanup_status IN ('verified', 'failed'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_me_project ON mission_executions(project_id, started_at DESC);

@@ -630,6 +630,7 @@ class MissionExecutorService:
                         "final_status": MissionEnvelopeStatus.COMPLETED,
                         "error_message": "",
                         "finished_at": now,
+                        "primary_cleanup_status": "verified",
                         "self_modified_oracle": False,
                         "governance_verdict": GovernanceVerdict.ALLOW,
                     }
@@ -699,6 +700,7 @@ class MissionExecutorService:
                 primary_res.evidence.cleanup == PhaseStatus.VERIFIED
                 and not primary_res.cleanup_errors
             )
+            primary_cleanup_status = "verified" if primary_cleanup_ok else "failed"
             if self_modified_oracle:
                 verdict = GovernanceVerdict.ESCALATE
             elif not primary_cleanup_ok:
@@ -712,6 +714,7 @@ class MissionExecutorService:
                     check_results=check_dicts,
                     result_state_hash=result_hash,
                     error_message=failure_reason,
+                    primary_cleanup_status=primary_cleanup_status,
                 )
             record = record.model_copy(
                 update={
@@ -731,6 +734,7 @@ class MissionExecutorService:
                     "final_status": MissionEnvelopeStatus.INTERRUPTED,
                     "error_message": failure_reason,
                     "finished_at": now,
+                    "primary_cleanup_status": primary_cleanup_status,
                     "self_modified_oracle": self_modified_oracle,
                     "governance_verdict": verdict,
                 }

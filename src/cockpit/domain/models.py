@@ -869,6 +869,7 @@ class MissionExecutionRecord(BaseModel):
     human_confirmation_evidence: str | None = None
     proposal_attempt_id: str | None = None
     trace_id: str | None = None
+    primary_cleanup_status: Literal["verified", "failed"] | None = None
     self_modified_oracle: bool = False
     governance_verdict: GovernanceVerdict | None = None
 
@@ -894,6 +895,8 @@ class MissionExecutionRecord(BaseModel):
         if self.final_status == MissionEnvelopeStatus.COMPLETED:
             if self.self_modified_oracle:
                 raise ValueError("Execução COMPLETED não pode ter self_modified_oracle=True.")
+            if self.primary_cleanup_status == "failed":
+                raise ValueError("Execução COMPLETED não pode ter primary_cleanup_status='failed'.")
             if self.governance_verdict is None:
                 self.governance_verdict = GovernanceVerdict.ALLOW
             elif self.governance_verdict != GovernanceVerdict.ALLOW:
@@ -931,6 +934,7 @@ class MissionExecutionRecord(BaseModel):
                     check_results=self.check_results,
                     result_state_hash=self.result_state_hash,
                     error_message=self.error_message,
+                    primary_cleanup_status=self.primary_cleanup_status,
                 )
             return self
 
@@ -1014,9 +1018,10 @@ def classify_interrupted_verdict(
     check_results: list[dict[str, Any]],
     result_state_hash: str,
     error_message: str,
+    primary_cleanup_status: str | None = None,
 ) -> GovernanceVerdict:
     """Reconstrói deterministicamente ``DENY`` vs ``VERIFY`` para execução ``INTERRUPTED`` sem oráculo."""
-    if timed_out or termination_state != "termination_confirmed":
+    if primary_cleanup_status == "failed" or timed_out or termination_state != "termination_confirmed":
         return GovernanceVerdict.VERIFY
 
     structured_scope = [
