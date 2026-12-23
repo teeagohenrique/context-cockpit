@@ -16,6 +16,7 @@ from cockpit.services.opencode_adapter import (
     AgentProposalRequest,
     AgentProposalStatus,
     OpenCodeAdapter,
+    OpenCodeAdapterError,
     OpenCodeDisabledError,
     OpenCodeInvocation,
     OpenCodeRawProcessResult,
@@ -729,9 +730,11 @@ def test_local_only_injects_zero_credentials_even_when_present_in_host(tmp_path:
 def test_cloud_allowlisted_injects_only_matching_provider_env_or_auth_entry(tmp_path: Path) -> None:
     captured_envs: list[dict[str, str]] = []
     captured_auth_contents: list[dict[str, object] | None] = []
+    captured_cfgs: list[dict[str, object]] = []
 
     def _runner(inv: OpenCodeInvocation) -> OpenCodeRawProcessResult:
         captured_envs.append(dict(inv.env))
+        captured_cfgs.append(json.loads(inv.opencode_config_path.read_text(encoding="utf-8")))
         auth_dest = Path(inv.env["XDG_DATA_HOME"]) / "opencode" / "auth.json"
         captured_auth_contents.append(
             json.loads(auth_dest.read_text(encoding="utf-8")) if auth_dest.exists() else None
@@ -752,10 +755,14 @@ def test_cloud_allowlisted_injects_only_matching_provider_env_or_auth_entry(tmp_
     adapter_env.generate_proposal(
         _base_request(model="groq/openai/gpt-oss-20b", egress_mode="cloud_allowlisted")
     )
-    assert captured_envs[-1].get("GROQ_API_KEY") == "dummy_only_groq"
+    assert "GROQ_API_KEY" not in captured_envs[-1]
     assert "OPENAI_API_KEY" not in captured_envs[-1]
     assert "GITHUB_TOKEN" not in captured_envs[-1]
     assert captured_auth_contents[-1] is None
+    groq_opts = captured_cfgs[-1]["provider"]["groq"]["options"]  # type: ignore[index]
+    assert str(groq_opts["baseURL"]).startswith("http://127.0.0.1:")
+    assert groq_opts["apiKey"] != "dummy_only_groq"
+    assert len(str(groq_opts["apiKey"])) >= 32
 
     auth_file = tmp_path / "host_auth.json"
     auth_file.write_text(
@@ -779,19 +786,18 @@ def test_cloud_allowlisted_injects_only_matching_provider_env_or_auth_entry(tmp_
     )
     assert "GROQ_API_KEY" not in captured_envs[-1]
     assert "GITHUB_TOKEN" not in captured_envs[-1]
-    assert captured_auth_contents[-1] == {"groq": {"type": "api", "key": "dummy_from_auth"}}
+    assert captured_auth_contents[-1] is None
+    groq_opts_auth = captured_cfgs[-1]["provider"]["groq"]["options"]  # type: ignore[index]
+    assert groq_opts_auth["apiKey"] != "dummy_from_auth"
 
 
 def test_cloud_allowlisted_unmapped_provider_fails_closed(tmp_path: Path) -> None:
     auth_file = tmp_path / "host_auth.json"
     auth_file.write_text(json.dumps({"unknown_prov": {"key": "dummy_secret"}}), encoding="utf-8")
     captured_envs: list[dict[str, str]] = []
-    auth_present_in_xdg: list[bool] = []
 
     def _runner(inv: OpenCodeInvocation) -> OpenCodeRawProcessResult:
         captured_envs.append(dict(inv.env))
-        xdg_data = Path(inv.env["XDG_DATA_HOME"])
-        auth_present_in_xdg.append((xdg_data / "opencode" / "auth.json").exists())
         return OpenCodeRawProcessResult(exit_code=0, stdout_bytes=b"{}", stderr_bytes=b"", output_truncated=False)
 
     adapter = OpenCodeAdapter(
@@ -801,11 +807,11 @@ def test_cloud_allowlisted_unmapped_provider_fails_closed(tmp_path: Path) -> Non
         host_auth_path=auth_file,
         runner=_runner,
     )
-    adapter.generate_proposal(
-        _base_request(model="unknown_prov/model-x", egress_mode="cloud_allowlisted")
-    )
-    assert "GROQ_API_KEY" not in captured_envs[-1]
-    assert auth_present_in_xdg == [False]
+    with pytest.raises(OpenCodeAdapterError, match="não suportado|ausente"):
+        adapter.generate_proposal(
+            _base_request(model="unknown_prov/model-x", egress_mode="cloud_allowlisted")
+        )
+    assert captured_envs == []
 
 
 def test_minimal_env_preserves_uppercase_comspec_systemroot_and_scoped_opencode_db(
@@ -862,5 +868,5 @@ def test_minimal_env_preserves_uppercase_comspec_systemroot_and_scoped_opencode_
     env = captured_envs[-1]
     assert env.get("ComSpec") == r"C:\Windows\System32\cmd.exe"
     assert env.get("SystemRoot") == r"C:\Windows"
-    assert env.get("GROQ_API_KEY") == "dummy_db_groq"
+    assert "GROQ_API_KEY" not in env
     assert "OPENAI_API_KEY" not in env

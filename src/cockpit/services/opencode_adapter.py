@@ -24,7 +24,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from cockpit.domain.models import utc_now_iso
-from cockpit.domain.security import compute_content_hash, detect_secrets, redact_secrets
+from cockpit.domain.security import (
+    build_contextual_secrets,
+    compute_content_hash,
+    detect_secrets,
+    redact_secrets,
+)
 from cockpit.services.agent_gateway import (
     AgentProposalRequest,
     AgentProposalResult,
@@ -32,6 +37,10 @@ from cockpit.services.agent_gateway import (
 )
 from cockpit.services.agent_gateway import (
     ExternalAgentAdapter as ExternalAgentAdapter,
+)
+from cockpit.services.egress_proxy import (
+    LocalCredentialEgressProxy,
+    normalize_model_for_provider,
 )
 
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?[ \t]*\r?\n(.*?)\r?\n```$", re.DOTALL | re.IGNORECASE)
@@ -211,33 +220,27 @@ def _resolve_host_auth_paths(
     return tuple(dict.fromkeys(candidates))
 
 
-def _inject_scoped_provider_credentials(
-    env: dict[str, str],
+def _resolve_trusted_provider_credential(
     *,
     host_env: Mapping[str, str],
-    xdg_root: Path,
     model: str,
     egress_mode: str | None,
     scoped_env: Mapping[str, str] | None = None,
     host_auth_path: Path | None = None,
-) -> None:
-    """Injeta credencial estritamente escopada apenas sob ``cloud_allowlisted``."""
+) -> str | None:
+    """Resolve credencial do provedor apenas no processo confiável sob ``cloud_allowlisted``."""
     if egress_mode != "cloud_allowlisted":
-        return
+        return None
     provider = _extract_model_provider(model)
     allowed_keys = _PROVIDER_ENV_ALLOWLIST.get(provider)
     if not allowed_keys:
-        return
+        return None
 
     cred_source = host_env if scoped_env is None else scoped_env
-    injected = False
     for key in allowed_keys:
         val = cred_source.get(key)
         if isinstance(val, str) and val.strip():
-            env[key] = val
-            injected = True
-    if injected:
-        return
+            return val.strip()
 
     for candidate in _resolve_host_auth_paths(host_env, host_auth_path):
         if not candidate.is_file() or candidate.is_symlink():
@@ -247,12 +250,14 @@ def _inject_scoped_provider_credentials(
         except (OSError, json.JSONDecodeError):
             continue
         if isinstance(raw, dict) and provider in raw and raw[provider] is not None:
-            dest = xdg_root / "data" / "opencode" / "auth.json"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(json.dumps({provider: raw[provider]}, indent=2), encoding="utf-8")
-            with contextlib.suppress(OSError):
-                os.chmod(dest, 0o600)
-            return
+            entry = raw[provider]
+            if isinstance(entry, str) and entry.strip():
+                return entry.strip()
+            if isinstance(entry, dict):
+                for field in ("key", "apiKey", "token"):
+                    cand = entry.get(field)
+                    if isinstance(cand, str) and cand.strip():
+                        return cand.strip()
 
     db_candidates = [c.parent / "opencode.db" for c in _resolve_host_auth_paths(host_env, host_auth_path)]
     for db_path in db_candidates:
@@ -271,7 +276,6 @@ def _inject_scoped_provider_credentials(
         if not row or not isinstance(row[0], str) or not row[0].strip():
             continue
         raw_val = row[0].strip()
-        secret_key: str | None = None
         if raw_val.startswith("{"):
             try:
                 parsed = json.loads(raw_val)
@@ -281,16 +285,20 @@ def _inject_scoped_provider_credentials(
                 for field in ("key", "apiKey", "token"):
                     cand = parsed.get(field)
                     if isinstance(cand, str) and cand.strip():
-                        secret_key = cand.strip()
-                        break
+                        return cand.strip()
         else:
-            secret_key = raw_val
-        if secret_key:
-            env[allowed_keys[0]] = secret_key
-            return
+            return raw_val
+    return None
 
 
-def _build_restrictive_opencode_config(model: str) -> dict[str, Any]:
+def _build_restrictive_opencode_config(
+    model: str,
+    *,
+    proxy_provider: str | None = None,
+    proxy_base_url: str | None = None,
+    proxy_placeholder: str | None = None,
+    proxy_model_id: str | None = None,
+) -> dict[str, Any]:
     deny_all = {
         "*": "deny",
         "bash": "deny",
@@ -301,7 +309,7 @@ def _build_restrictive_opencode_config(model: str) -> dict[str, Any]:
         "webfetch": "deny",
         "question": "deny",
     }
-    return {
+    cfg: dict[str, Any] = {
         "$schema": "https://opencode.ai/config.json",
         "default_agent": "cockpit_proposal_only",
         "permission": dict(deny_all),
@@ -314,6 +322,19 @@ def _build_restrictive_opencode_config(model: str) -> dict[str, Any]:
             }
         },
     }
+    if proxy_provider and proxy_base_url and proxy_placeholder and proxy_model_id:
+        cfg["provider"] = {
+            proxy_provider: {
+                "options": {
+                    "baseURL": proxy_base_url,
+                    "apiKey": proxy_placeholder,
+                },
+                "models": {
+                    proxy_model_id: {"name": proxy_model_id},
+                },
+            }
+        }
+    return cfg
 
 
 def _read_stream_capped(stream: Any, limit: int, out_buf: bytearray, truncated_flag: list[bool]) -> None:
@@ -933,6 +954,7 @@ class OpenCodeAdapter:
         egress_verifier: Callable[[AgentProposalRequest, dict[str, Any]], None] | None = None,
         scoped_env: Mapping[str, str] | None = None,
         host_auth_path: Path | None = None,
+        allow_loopback_http_for_test: bool = False,
     ) -> None:
         self._opencode_exe = opencode_exe
         self._runner = runner or _default_subprocess_runner
@@ -942,6 +964,7 @@ class OpenCodeAdapter:
         self._egress_verifier = egress_verifier
         self._scoped_env = scoped_env
         self._host_auth_path = host_auth_path
+        self._allow_loopback_http_for_test = allow_loopback_http_for_test
 
     def effective_egress_metadata(self, request: AgentProposalRequest) -> dict[str, Any]:
         """Retorna destino e configuração efetivos que serão usados por ``opencode run``."""
@@ -1018,6 +1041,34 @@ class OpenCodeAdapter:
             pre_snap = _capture_git_snapshot(request.repo_root)
 
         exe = self._resolve_exe()
+        host_env = self._get_env_source()
+        proxy: LocalCredentialEgressProxy | None = None
+        contextual_secrets: tuple[str, ...] = ()
+
+        if request.egress_mode == "cloud_allowlisted":
+            prov = _extract_model_provider(request.model) or (
+                self._provider.lower() or request.provider.strip().lower()
+            )
+            real_credential = _resolve_trusted_provider_credential(
+                host_env=host_env,
+                model=request.model,
+                egress_mode=request.egress_mode,
+                scoped_env=self._scoped_env,
+                host_auth_path=self._host_auth_path,
+            )
+            if not real_credential:
+                raise OpenCodeAdapterError(
+                    "Credencial real do provedor ausente ou provedor não suportado sob cloud_allowlisted."
+                )
+            upstream_base = self._endpoint or request.endpoint.strip() or None
+            proxy = LocalCredentialEgressProxy(
+                provider=prov,
+                authorized_models=(request.model,),
+                real_credential=real_credential,
+                upstream_base_url=upstream_base,
+                allow_loopback_http_for_test=self._allow_loopback_http_for_test,
+            )
+
         sandbox_tmp = Path(tempfile.mkdtemp(prefix="cockpit_oc_"))
         work_dir = sandbox_tmp / "_oc_work"
         xdg_dir = sandbox_tmp / "_oc_xdg"
@@ -1029,11 +1080,25 @@ class OpenCodeAdapter:
             for sub in ("data", "config/opencode", "cache", "state", "tmp", "localappdata"):
                 (xdg_dir / sub).mkdir(parents=True, exist_ok=True)
 
+            if proxy is not None:
+                proxy_base_url = proxy.start()
+                contextual_secrets = build_contextual_secrets(
+                    real_credential,
+                    proxy.placeholder_token,
+                )
+                norm_model = normalize_model_for_provider(proxy.provider, request.model)
+                opencode_cfg = _build_restrictive_opencode_config(
+                    request.model,
+                    proxy_provider=proxy.provider,
+                    proxy_base_url=proxy_base_url,
+                    proxy_placeholder=proxy.placeholder_token,
+                    proxy_model_id=norm_model,
+                )
+            else:
+                opencode_cfg = _build_restrictive_opencode_config(request.model)
+
             config_path = xdg_dir / "config" / "opencode" / "opencode.json"
-            config_path.write_text(
-                json.dumps(_build_restrictive_opencode_config(request.model), indent=2),
-                encoding="utf-8",
-            )
+            config_path.write_text(json.dumps(opencode_cfg, indent=2), encoding="utf-8")
 
             context_file = work_dir / "context_bundle.md"
             context_file.write_text(request.compiled_context, encoding="utf-8")
@@ -1062,17 +1127,7 @@ class OpenCodeAdapter:
                 "--",
                 prompt,
             ]
-            host_env = self._get_env_source()
             minimal_env = _build_minimal_env(host_env, xdg_dir)
-            _inject_scoped_provider_credentials(
-                minimal_env,
-                host_env=host_env,
-                xdg_root=xdg_dir,
-                model=request.model,
-                egress_mode=request.egress_mode,
-                scoped_env=self._scoped_env,
-                host_auth_path=self._host_auth_path,
-            )
             invocation = OpenCodeInvocation(
                 cmd=cmd,
                 cwd=work_dir,
@@ -1084,17 +1139,28 @@ class OpenCodeAdapter:
             )
             raw_res = self._runner(invocation)
         finally:
+            if proxy is not None:
+                proxy_closed = proxy.close()
+                if not proxy_closed:
+                    cleanup_verified = False
+                    cleanup_error = "proxy_thread_not_terminated"
             if sys.exc_info()[0] is not None:
                 with contextlib.suppress(OSError):
                     _rmtree_force(sandbox_tmp, max_attempts=3)
             else:
-                cleanup_verified, cleanup_error = _rmtree_force(sandbox_tmp)
+                fs_cleaned, fs_err = _rmtree_force(sandbox_tmp)
+                if not fs_cleaned:
+                    cleanup_verified = False
+                    cleanup_error = redact_secrets(
+                        fs_err or cleanup_error,
+                        extra_secrets=contextual_secrets,
+                    )
 
         finished_at = utc_now_iso()
         raw_stdout = raw_res.stdout_bytes.decode("utf-8", errors="replace")
         raw_stderr = raw_res.stderr_bytes.decode("utf-8", errors="replace")
-        sanitized_stdout = redact_secrets(raw_stdout)
-        sanitized_stderr = redact_secrets(raw_stderr)
+        sanitized_stdout = redact_secrets(raw_stdout, extra_secrets=contextual_secrets)
+        sanitized_stderr = redact_secrets(raw_stderr, extra_secrets=contextual_secrets)
         stream_complete = (
             raw_res.output_truncated is False
             and raw_res.timed_out is False
@@ -1173,12 +1239,15 @@ class OpenCodeAdapter:
                 output_hash=raw_output_hash,
             )
 
-        # 4. Bloqueio de segredos na saída bruta antes de aceitar qualquer proposta
+        # 4. Bloqueio de segredos (estáticos ou contextuais) na saída bruta antes de aceitar qualquer proposta
         out_findings = detect_secrets(
             {"stdout": raw_stdout, "stderr": raw_stderr},
             field_path="opencode_output",
         )
-        if out_findings:
+        contextual_leaked = any(
+            sec in raw_stdout or sec in raw_stderr for sec in contextual_secrets
+        )
+        if out_findings or contextual_leaked:
             return _make_result(
                 status=AgentProposalStatus.SECRET_BLOCKED,
                 integrity=integrity_verified,
