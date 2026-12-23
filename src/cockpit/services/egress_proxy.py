@@ -7,11 +7,13 @@ import hmac
 import http.client
 import http.server
 import json
+import re
 import secrets
 import socket
 import socketserver
 import ssl
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -40,6 +42,38 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
         "content-length",
     }
 )
+
+_ALLOWED_RESPONSE_HEADERS: frozenset[str] = frozenset(
+    {
+        "content-type",
+        "cache-control",
+        "pragma",
+        "expires",
+        "etag",
+        "last-modified",
+        "retry-after",
+        "x-request-id",
+        "request-id",
+        "openai-version",
+        "openai-organization",
+        "openai-processing-ms",
+        "anthropic-ratelimit-requests-limit",
+        "anthropic-ratelimit-requests-remaining",
+        "anthropic-ratelimit-requests-reset",
+        "anthropic-ratelimit-tokens-limit",
+        "anthropic-ratelimit-tokens-remaining",
+        "anthropic-ratelimit-tokens-reset",
+        "x-ratelimit-limit-requests",
+        "x-ratelimit-remaining-requests",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-limit-tokens",
+        "x-ratelimit-remaining-tokens",
+        "x-ratelimit-reset-tokens",
+    }
+)
+
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_DIGITS_RE = re.compile(r"^[0-9]+$")
 
 _ALL_AUTH_HEADERS: frozenset[str] = frozenset(
     {"authorization", "x-api-key", "x-goog-api-key", "api-key", "x-auth-token"}
@@ -106,6 +140,26 @@ _PROVIDER_CONTRACTS: dict[str, ProviderRouteContract] = {
         model_in_body=True,
     ),
 }
+
+
+def sanitize_response_header(name: str, value: str) -> tuple[str, str] | None:
+    """Valida e filtra header de resposta upstream contra allowlist e HTTP Response Splitting."""
+    if not isinstance(name, str) or not isinstance(value, str):
+        return None
+    lower_name = name.strip().lower()
+    if lower_name in _HOP_BY_HOP_HEADERS or lower_name == "set-cookie":
+        return None
+    if lower_name not in _ALLOWED_RESPONSE_HEADERS:
+        return None
+    if not _HEADER_NAME_RE.fullmatch(lower_name):
+        return None
+    if any(ord(ch) < 0x20 and ch != "\t" or ord(ch) == 0x7F for ch in value):
+        return None
+    if "\r" in value or "\n" in value or "\x00" in value:
+        return None
+    clean_name = "".join(ch for ch in lower_name)
+    clean_value = "".join(ch for ch in value)
+    return clean_name, clean_value
 
 
 def normalize_model_for_provider(provider: str, model: str) -> str:
@@ -237,9 +291,16 @@ class LocalCredentialEgressProxy:
         self._max_request_bytes = max_request_bytes
         self._max_response_bytes = max_response_bytes
         self._concurrency_sem = threading.BoundedSemaphore(max_concurrent_requests)
-        self._ssl_context = ssl_context or (
-            ssl.create_default_context() if self._scheme == "https" else None
-        )
+
+        if self._scheme == "https":
+            ctx = ssl_context or ssl.create_default_context()
+            if ctx.verify_mode != ssl.CERT_REQUIRED or not ctx.check_hostname:
+                raise EgressProxyError(
+                    "Contexto TLS inseguro: CERT_REQUIRED e check_hostname=True são obrigatórios."
+                )
+            self._ssl_context: ssl.SSLContext | None = ctx
+        else:
+            self._ssl_context = None
 
         self._lock = threading.Lock()
         self._started = False
@@ -247,6 +308,8 @@ class LocalCredentialEgressProxy:
         self._server: _LoopbackThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._port: int = 0
+        self._active_handlers: set[threading.Thread] = set()
+        self._active_conns: set[http.client.HTTPConnection] = set()
 
     @property
     def provider(self) -> str:
@@ -268,13 +331,45 @@ class LocalCredentialEgressProxy:
     @property
     def thread_alive(self) -> bool:
         t = self._thread
-        return t is not None and t.is_alive()
+        if t is not None and t.is_alive():
+            return True
+        with self._lock:
+            return any(h.is_alive() for h in self._active_handlers)
+
+    @property
+    def active_handler_count(self) -> int:
+        with self._lock:
+            return sum(1 for h in self._active_handlers if h.is_alive())
 
     @property
     def provider_base_url(self) -> str:
         if not self._started or self._port <= 0:
             raise EgressProxyError("Proxy local ainda não foi iniciado.")
         return f"http://127.0.0.1:{self._port}/{self._provider}/v1"
+
+    def _register_handler(self) -> bool:
+        cur = threading.current_thread()
+        with self._lock:
+            if self._closed:
+                return False
+            self._active_handlers.add(cur)
+            return True
+
+    def _unregister_handler(self) -> None:
+        cur = threading.current_thread()
+        with self._lock:
+            self._active_handlers.discard(cur)
+
+    def _register_conn(self, conn: http.client.HTTPConnection) -> bool:
+        with self._lock:
+            if self._closed:
+                return False
+            self._active_conns.add(conn)
+            return True
+
+    def _unregister_conn(self, conn: http.client.HTTPConnection) -> None:
+        with self._lock:
+            self._active_conns.discard(conn)
 
     def start(self) -> str:
         """Inicia o servidor HTTP exclusivamente em 127.0.0.1:<porta efêmera>."""
@@ -293,23 +388,26 @@ class LocalCredentialEgressProxy:
                     return
 
                 def _send_json_error(self, status: int, code: str, message: str) -> None:
+                    self.close_connection = True
                     if not getattr(self, "_body_consumed", False):
-                        with contextlib.suppress(OSError, ValueError):
-                            cl = int(self.headers.get("content-length") or "0")
+                        te_vals = self.headers.get_all("transfer-encoding") or []
+                        cl_vals = self.headers.get_all("content-length") or []
+                        if not te_vals and len(cl_vals) == 1 and _DIGITS_RE.fullmatch(cl_vals[0].strip()):
+                            cl = int(cl_vals[0].strip())
                             if 0 < cl <= 65_536:
-                                self.rfile.read(cl)
-                                self._body_consumed = True
+                                with contextlib.suppress(OSError):
+                                    self.rfile.read(cl)
+                                    self._body_consumed = True
                     safe_msg = redact_secrets(message, extra_secrets=proxy._contextual_secrets)
                     body = json.dumps({"error": code, "detail": safe_msg}).encode("utf-8")
-                    try:
+                    with contextlib.suppress(OSError):
                         self.send_response(status)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(body)))
                         self.send_header("Connection", "close")
                         self.end_headers()
                         self.wfile.write(body)
-                    except OSError:
-                        pass
+                        self.wfile.flush()
 
                 def _reject_upgrade_or_method(self) -> bool:
                     upgrade = (self.headers.get("upgrade") or "").strip().lower()
@@ -323,43 +421,55 @@ class LocalCredentialEgressProxy:
                         return True
                     return False
 
-                def do_GET(self) -> None:
-                    if self._reject_upgrade_or_method():
-                        return
-                    self._send_json_error(405, "method_not_allowed", "Método HTTP não permitido.")
-
-                def do_PUT(self) -> None:
-                    self._send_json_error(405, "method_not_allowed", "Método HTTP não permitido.")
-
-                def do_DELETE(self) -> None:
-                    self._send_json_error(405, "method_not_allowed", "Método HTTP não permitido.")
-
-                def do_PATCH(self) -> None:
-                    self._send_json_error(405, "method_not_allowed", "Método HTTP não permitido.")
-
-                def do_HEAD(self) -> None:
-                    self._send_json_error(405, "method_not_allowed", "Método HTTP não permitido.")
-
-                def do_OPTIONS(self) -> None:
-                    self._send_json_error(405, "method_not_allowed", "Método HTTP não permitido.")
-
-                def do_POST(self) -> None:
-                    if proxy.is_closed:
+                def _dispatch_rejected_method(self) -> None:
+                    if not proxy._register_handler():
                         self._send_json_error(401, "proxy_closed", "Sessão de proxy encerrada.")
                         return
-                    if self._reject_upgrade_or_method():
-                        return
-                    if not proxy._concurrency_sem.acquire(blocking=False):
-                        self._send_json_error(
-                            429,
-                            "concurrency_limit_exceeded",
-                            "Limite de concorrência do proxy atingido.",
-                        )
+                    try:
+                        if self._reject_upgrade_or_method():
+                            return
+                        self._send_json_error(405, "method_not_allowed", "Método HTTP não permitido.")
+                    finally:
+                        proxy._unregister_handler()
+
+                def do_GET(self) -> None:
+                    self._dispatch_rejected_method()
+
+                def do_PUT(self) -> None:
+                    self._dispatch_rejected_method()
+
+                def do_DELETE(self) -> None:
+                    self._dispatch_rejected_method()
+
+                def do_PATCH(self) -> None:
+                    self._dispatch_rejected_method()
+
+                def do_HEAD(self) -> None:
+                    self._dispatch_rejected_method()
+
+                def do_OPTIONS(self) -> None:
+                    self._dispatch_rejected_method()
+
+                def do_POST(self) -> None:
+                    if not proxy._register_handler():
+                        self._send_json_error(401, "proxy_closed", "Sessão de proxy encerrada.")
                         return
                     try:
-                        proxy._handle_post(self)
+                        if self._reject_upgrade_or_method():
+                            return
+                        if not proxy._concurrency_sem.acquire(blocking=False):
+                            self._send_json_error(
+                                429,
+                                "concurrency_limit_exceeded",
+                                "Limite de concorrência do proxy atingido.",
+                            )
+                            return
+                        try:
+                            proxy._handle_post(self)
+                        finally:
+                            proxy._concurrency_sem.release()
                     finally:
-                        proxy._concurrency_sem.release()
+                        proxy._unregister_handler()
 
             self._server = _LoopbackThreadingHTTPServer(("127.0.0.1", 0), _ProxyHandler)
             self._port = int(self._server.server_address[1])
@@ -372,21 +482,38 @@ class LocalCredentialEgressProxy:
             self._started = True
             return f"http://127.0.0.1:{self._port}/{self._provider}/v1"
 
-    def close(self) -> bool:
-        """Encerra o proxy, revoga logicamente o placeholder e aguarda término da thread."""
+    def close(self, timeout: float = 5.0) -> bool:
+        """Encerra o proxy, fecha conexões upstream ativas e aguarda todos os handlers."""
+        deadline = time.monotonic() + max(0.1, timeout)
         with self._lock:
-            if self._closed:
-                return not self.thread_alive
             self._closed = True
             srv = self._server
             thr = self._thread
+            conns = list(self._active_conns)
+            handlers = list(self._active_handlers)
+
+        for conn in conns:
+            with contextlib.suppress(OSError):
+                if conn.sock is not None:
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(Exception):
+                conn.close()
+
         if srv is not None:
             with contextlib.suppress(OSError):
                 srv.shutdown()
             with contextlib.suppress(OSError):
                 srv.server_close()
+
         if thr is not None:
-            thr.join(timeout=5.0)
+            rem = max(0.0, deadline - time.monotonic())
+            thr.join(timeout=rem)
+
+        for h in handlers:
+            rem = max(0.0, deadline - time.monotonic())
+            if h.is_alive():
+                h.join(timeout=rem)
+
         return not self.thread_alive
 
     def __enter__(self) -> LocalCredentialEgressProxy:
@@ -423,6 +550,25 @@ class LocalCredentialEgressProxy:
         if not candidate:
             return False
         return hmac.compare_digest(candidate, self._placeholder_token)
+
+    def _validate_input_framing(self, handler: Any) -> tuple[int | None, tuple[int, str, str] | None]:
+        te_vals = handler.headers.get_all("transfer-encoding") or []
+        cl_vals = handler.headers.get_all("content-length") or []
+        if te_vals and cl_vals:
+            return None, (400, "ambiguous_framing", "Transfer-Encoding e Content-Length simultâneos rejeitados.")
+        if te_vals:
+            return None, (400, "unsupported_transfer_encoding", "Transfer-Encoding não suportado.")
+        if len(cl_vals) > 1:
+            return None, (400, "duplicate_content_length", "Múltiplos Content-Length rejeitados.")
+        if len(cl_vals) == 0:
+            return None, (411, "length_required", "Content-Length obrigatório.")
+        raw_cl = cl_vals[0].strip()
+        if not _DIGITS_RE.fullmatch(raw_cl):
+            return None, (400, "invalid_content_length", "Content-Length malformado.")
+        cl = int(raw_cl)
+        if cl > self._max_request_bytes:
+            return None, (413, "payload_too_large", "Payload excede o limite permitido.")
+        return cl, None
 
     def _validate_path_and_query(self, raw_target: str) -> tuple[str, str, str | None] | None:
         if "\x00" in raw_target or "\\" in raw_target:
@@ -472,6 +618,7 @@ class LocalCredentialEgressProxy:
         return upstream_path, subpath, path_model
 
     def _handle_post(self, handler: Any) -> None:
+        handler.close_connection = True
         if not self._validate_host_header(handler):
             handler._send_json_error(403, "invalid_host", "Host header não autorizado.")
             return
@@ -479,23 +626,17 @@ class LocalCredentialEgressProxy:
             handler._send_json_error(401, "invalid_proxy_auth", "Credencial do proxy inválida ou ausente.")
             return
 
+        content_length, framing_err = self._validate_input_framing(handler)
+        if framing_err is not None or content_length is None:
+            st, code, msg = framing_err or (400, "invalid_framing", "Framing HTTP inválido.")
+            handler._send_json_error(st, code, msg)
+            return
+
         validated_route = self._validate_path_and_query(handler.path)
         if validated_route is None:
             handler._send_json_error(403, "route_not_allowed", "Rota ou query não autorizada pela política.")
             return
         upstream_path, _subpath, path_model = validated_route
-
-        try:
-            content_length = int(handler.headers.get("content-length") or "-1")
-        except ValueError:
-            handler._send_json_error(400, "invalid_content_length", "Content-Length inválido.")
-            return
-        if content_length < 0:
-            handler._send_json_error(411, "length_required", "Content-Length obrigatório.")
-            return
-        if content_length > self._max_request_bytes:
-            handler._send_json_error(413, "payload_too_large", "Payload excede o limite permitido.")
-            return
 
         raw_body = handler.rfile.read(content_length)
         handler._body_consumed = True
@@ -557,6 +698,7 @@ class LocalCredentialEgressProxy:
             upstream_headers[self._contract.auth_header] = self._real_credential
 
         conn: http.client.HTTPConnection | None = None
+        headers_sent = False
         try:
             if self._scheme == "https":
                 conn = http.client.HTTPSConnection(
@@ -571,6 +713,10 @@ class LocalCredentialEgressProxy:
                     self._upstream_port,
                     timeout=self._connect_timeout,
                 )
+            if not self._register_conn(conn):
+                handler._send_json_error(401, "proxy_closed", "Sessão de proxy encerrada.")
+                return
+
             conn.request("POST", upstream_path, body=raw_body, headers=upstream_headers)
             if conn.sock is not None:
                 conn.sock.settimeout(self._read_timeout)
@@ -584,39 +730,84 @@ class LocalCredentialEgressProxy:
                 )
                 return
 
+            upstream_cl_vals = resp.headers.get_all("content-length") or []
+            upstream_cl: int | None = None
+            if len(upstream_cl_vals) > 1:
+                handler._send_json_error(502, "invalid_upstream_framing", "Resposta upstream com Content-Length duplicado.")
+                return
+            if len(upstream_cl_vals) == 1:
+                raw_ucl = upstream_cl_vals[0].strip()
+                if not _DIGITS_RE.fullmatch(raw_ucl):
+                    handler._send_json_error(502, "invalid_upstream_framing", "Content-Length upstream inválido.")
+                    return
+                upstream_cl = int(raw_ucl)
+                if upstream_cl > self._max_response_bytes:
+                    handler._send_json_error(
+                        502,
+                        "response_too_large",
+                        "Resposta upstream excede o limite permitido.",
+                    )
+                    return
+
             handler.send_response(resp.status)
             for hk, hv in resp.getheaders():
-                lhk = hk.lower()
-                if lhk in _HOP_BY_HOP_HEADERS or lhk == "set-cookie":
-                    continue
-                handler.send_header(hk, hv)
+                sanitized = sanitize_response_header(hk, hv)
+                if sanitized is not None:
+                    handler.send_header(sanitized[0], sanitized[1])
+            if upstream_cl is not None:
+                handler.send_header("Content-Length", str(upstream_cl))
+            else:
+                handler.send_header("Transfer-Encoding", "chunked")
             handler.send_header("Connection", "close")
             handler.end_headers()
+            headers_sent = True
 
             total_bytes = 0
+            completed_cleanly = False
             while True:
-                if proxy_closed := self.is_closed:
-                    _ = proxy_closed
+                if self.is_closed:
                     break
                 chunk = resp.read(8192)
                 if not chunk:
+                    completed_cleanly = True
                     break
                 total_bytes += len(chunk)
                 if total_bytes > self._max_response_bytes:
                     break
-                handler.wfile.write(chunk)
+                if upstream_cl is not None:
+                    handler.wfile.write(chunk)
+                else:
+                    handler.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                 handler.wfile.flush()
+
+            if completed_cleanly and upstream_cl is None and not self.is_closed:
+                handler.wfile.write(b"0\r\n\r\n")
+                handler.wfile.flush()
+            elif not completed_cleanly or (upstream_cl is not None and total_bytes != upstream_cl):
+                with contextlib.suppress(OSError):
+                    handler.connection.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    handler.connection.close()
         except TimeoutError:
-            handler._send_json_error(504, "upstream_timeout", "Timeout na comunicação com o provedor upstream.")
+            if not headers_sent:
+                handler._send_json_error(504, "upstream_timeout", "Timeout na comunicação com o provedor upstream.")
+            else:
+                with contextlib.suppress(OSError):
+                    handler.connection.shutdown(socket.SHUT_RDWR)
         except (BrokenPipeError, ConnectionResetError):
             return
         except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
-            handler._send_json_error(
-                502,
-                "upstream_error",
-                f"Falha na comunicação upstream: {type(exc).__name__}",
-            )
+            if not headers_sent:
+                handler._send_json_error(
+                    502,
+                    "upstream_error",
+                    f"Falha na comunicação upstream: {type(exc).__name__}",
+                )
+            else:
+                with contextlib.suppress(OSError):
+                    handler.connection.shutdown(socket.SHUT_RDWR)
         finally:
             if conn is not None:
+                self._unregister_conn(conn)
                 with contextlib.suppress(Exception):
                     conn.close()

@@ -598,15 +598,17 @@ def test_opencode_v230_openai_websocket_rejection_and_sse_fallback_real(tmp_path
                 provider="openai",
                 endpoint=f"http://127.0.0.1:{up_port}/v1",
                 egress_mode="cloud_allowlisted",
-                timeout_seconds=25,
+                timeout_seconds=45,
                 repo_root=repo_dir,
             )
         )
         assert res.cleanup_verified is True
         assert len(upstream_hits) >= 1
         assert all(h == f"Bearer {real_secret}" for h in upstream_hits)
-        assert "fallback_sse_ok" in res.sanitized_stdout
-        assert res.status in {AgentProposalStatus.PROPOSAL_READY, AgentProposalStatus.TIMED_OUT}
+        assert res.status == AgentProposalStatus.PROPOSAL_READY
+        assert res.termination_state == "termination_confirmed"
+        assert res.output_truncated is False
+        assert res.proposed_plan == {"steps": ["fallback_sse_ok"]}
         assert real_secret not in res.sanitized_stdout
         assert real_secret not in res.sanitized_stderr
     finally:
@@ -657,3 +659,205 @@ def _serve_openai_sse(handler: http.server.BaseHTTPRequestHandler) -> None:
     handler.send_header("Content-Length", str(len(payload)))
     handler.end_headers()
     handler.wfile.write(payload)
+
+
+def test_proxy_response_header_allowlist_and_crlf_protection() -> None:
+    import ssl
+
+    from cockpit.services.egress_proxy import sanitize_response_header
+
+    assert sanitize_response_header("Content-Type", "application/json") == (
+        "content-type",
+        "application/json",
+    )
+    assert sanitize_response_header("X-Evil-Header", "val") is None
+    assert sanitize_response_header("Set-Cookie", "a=b") is None
+    assert sanitize_response_header("Content-Type", "text/plain\r\nX-Injected: 1") is None
+    assert sanitize_response_header("Content-Type", "text/plain\x00") is None
+
+    # TLS inseguro rejeitado em produção
+    bad_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    bad_ctx.check_hostname = False
+    bad_ctx.verify_mode = ssl.CERT_NONE
+    with pytest.raises(EgressProxyError, match="TLS inseguro"):
+        LocalCredentialEgressProxy(
+            provider="openai",
+            authorized_models=("openai/gpt-4o-mini",),
+            real_credential="sk-real-key-01234567890123456789",
+            upstream_base_url="https://api.openai.com/v1",
+            ssl_context=bad_ctx,
+        )
+
+
+def test_proxy_input_framing_rejects_duplicate_te_ambiguous_and_pipelined_bytes() -> None:
+    srv, up_port, recorded = _start_mock_upstream(mode="ok")
+    try:
+        with LocalCredentialEgressProxy(
+            provider="openai",
+            authorized_models=("openai/gpt-4o-mini",),
+            real_credential="sk-real-key-01234567890123456789",
+            upstream_base_url=f"http://127.0.0.1:{up_port}/v1",
+            allow_loopback_http_for_test=True,
+        ) as proxy:
+            raw_cases = [
+                # Content-Length duplicado
+                (
+                    f"POST /openai/v1/responses HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{proxy.port}\r\n"
+                    f"Authorization: Bearer {proxy.placeholder_token}\r\n"
+                    f"Content-Length: 23\r\n"
+                    f"Content-Length: 23\r\n\r\n"
+                    f'{{"model":"gpt-4o-mini"}}'
+                ),
+                # Transfer-Encoding não suportado
+                (
+                    f"POST /openai/v1/responses HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{proxy.port}\r\n"
+                    f"Authorization: Bearer {proxy.placeholder_token}\r\n"
+                    f"Transfer-Encoding: chunked\r\n\r\n"
+                    f"17\r\n{{\"model\":\"gpt-4o-mini\"}}\r\n0\r\n\r\n"
+                ),
+                # Ambíguo: Transfer-Encoding + Content-Length + tentativa de pipelining
+                (
+                    f"POST /openai/v1/responses HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{proxy.port}\r\n"
+                    f"Authorization: Bearer {proxy.placeholder_token}\r\n"
+                    f"Transfer-Encoding: chunked\r\n"
+                    f"Content-Length: 23\r\n\r\n"
+                    f'{{"model":"gpt-4o-mini"}}'
+                    f"POST /openai/v1/responses HTTP/1.1\r\nHost: 127.0.0.1:{proxy.port}\r\n\r\n"
+                ),
+            ]
+            for raw_req in raw_cases:
+                with socket.create_connection(("127.0.0.1", proxy.port), timeout=5.0) as sock:
+                    sock.sendall(raw_req.encode("utf-8"))
+                    chunks = []
+                    while True:
+                        data = sock.recv(4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                    full_resp = b"".join(chunks).decode("utf-8", errors="replace")
+                    assert full_resp.startswith("HTTP/1.1 400 ")
+                    # Conexão encerrada após erro: apenas uma resposta HTTP
+                    assert full_resp.count("HTTP/1.1 ") == 1
+
+            assert recorded == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_proxy_response_truncation_detected_and_utf8_chunked_sse_preserved() -> None:
+    # 1. Resposta com Content-Length > max_response_bytes -> 502 antes dos headers
+    srv_ok, up_port_ok, _ = _start_mock_upstream(mode="ok")
+    try:
+        with LocalCredentialEgressProxy(
+            provider="openai",
+            authorized_models=("openai/gpt-4o-mini",),
+            real_credential="sk-real-key-01234567890123456789",
+            upstream_base_url=f"http://127.0.0.1:{up_port_ok}/v1",
+            max_response_bytes=10,
+            allow_loopback_http_for_test=True,
+        ) as proxy_small:
+            st, data, _ = _post_proxy(
+                proxy_small.port,
+                "/openai/v1/responses",
+                {"model": "gpt-4o-mini"},
+                {"Authorization": f"Bearer {proxy_small.placeholder_token}"},
+            )
+            assert st == 502
+            assert b"response_too_large" in data
+    finally:
+        srv_ok.shutdown()
+        srv_ok.server_close()
+
+    # 2. Resposta chunked excedendo max_response_bytes -> cliente detecta IncompleteRead
+    srv_sse, up_port_sse, _ = _start_mock_upstream(mode="sse_fragmented")
+    try:
+        with LocalCredentialEgressProxy(
+            provider="openai",
+            authorized_models=("openai/gpt-4o-mini",),
+            real_credential="sk-real-key-01234567890123456789",
+            upstream_base_url=f"http://127.0.0.1:{up_port_sse}/v1",
+            max_response_bytes=20,
+            allow_loopback_http_for_test=True,
+        ) as proxy_trunc:
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_trunc.port, timeout=5.0)
+            try:
+                conn.request(
+                    "POST",
+                    "/openai/v1/responses",
+                    body=json.dumps({"model": "gpt-4o-mini", "stream": True}),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {proxy_trunc.placeholder_token}",
+                    },
+                )
+                resp = conn.getresponse()
+                with pytest.raises(http.client.IncompleteRead):
+                    resp.read()
+            finally:
+                conn.close()
+    finally:
+        srv_sse.shutdown()
+        srv_sse.server_close()
+
+
+def test_proxy_shutdown_cancels_active_upstream_requests_and_isolates_concurrent_proxies() -> None:
+    srv, up_port, _ = _start_mock_upstream(mode="ok", delay_seconds=3.0)
+    try:
+        proxy_a = LocalCredentialEgressProxy(
+            provider="anthropic",
+            authorized_models=("anthropic/claude-3-5-sonnet-20241022",),
+            real_credential="sk-ant-real-a-0123456789012345",
+            upstream_base_url=f"http://127.0.0.1:{up_port}/v1",
+            allow_loopback_http_for_test=True,
+        )
+        proxy_b = LocalCredentialEgressProxy(
+            provider="groq",
+            authorized_models=("groq/llama-3.3-70b-versatile",),
+            real_credential="gsk_real_b_01234567890123456789",
+            upstream_base_url=f"http://127.0.0.1:{up_port}/v1",
+            allow_loopback_http_for_test=True,
+        )
+        proxy_a.start()
+        proxy_b.start()
+        assert proxy_a.placeholder_token != proxy_b.placeholder_token
+
+        # Query Anthropic ?beta=false rejeitada (403)
+        st_bad_beta, _, _ = _post_proxy(
+            proxy_a.port,
+            "/anthropic/v1/messages?beta=false",
+            {"model": "claude-3-5-sonnet-20241022"},
+            {"x-api-key": proxy_a.placeholder_token},
+        )
+        assert st_bad_beta == 403
+
+        # Dispara requisição bloqueada no upstream em proxy_a e encerra proxy_a durante voo
+        errors: list[Exception] = []
+
+        def _slow_call() -> None:
+            try:
+                _post_proxy(
+                    proxy_a.port,
+                    "/anthropic/v1/messages?beta=true",
+                    {"model": "claude-3-5-sonnet-20241022"},
+                    {"x-api-key": proxy_a.placeholder_token},
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t_call = threading.Thread(target=_slow_call, daemon=True)
+        t_call.start()
+        time.sleep(0.2)
+
+        assert proxy_a.close(timeout=3.0) is True
+        t_call.join(timeout=2.0)
+        assert proxy_a.thread_alive is False
+        assert proxy_a.active_handler_count == 0
+        assert proxy_b.is_closed is False
+        assert proxy_b.close(timeout=3.0) is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
