@@ -739,15 +739,54 @@ class LocalCredentialEgressProxy:
                 )
                 return
 
+            # Política explícita fail-closed de framing upstream (RFC 9112):
+            # - Rejeitar Transfer-Encoding + Content-Length simultâneos;
+            # - Rejeitar múltiplos Transfer-Encoding ou codificações diferentes de 'chunked';
+            # - Rejeitar múltiplos Content-Length ou Content-Length malformado;
+            # - Rejeitar resposta sem framing explícito (nem Content-Length nem TE: chunked).
+            upstream_te_vals = resp.headers.get_all("transfer-encoding") or []
             upstream_cl_vals = resp.headers.get_all("content-length") or []
+            if upstream_te_vals and upstream_cl_vals:
+                handler._send_json_error(
+                    502,
+                    "ambiguous_upstream_framing",
+                    "Resposta upstream com Transfer-Encoding e Content-Length simultâneos rejeitada.",
+                )
+                return
+            if len(upstream_te_vals) > 1:
+                handler._send_json_error(
+                    502,
+                    "invalid_upstream_framing",
+                    "Resposta upstream com múltiplos Transfer-Encoding rejeitada.",
+                )
+                return
+            upstream_is_chunked = False
+            if len(upstream_te_vals) == 1:
+                if upstream_te_vals[0].strip().lower() != "chunked":
+                    handler._send_json_error(
+                        502,
+                        "unsupported_upstream_transfer_encoding",
+                        "Codificação Transfer-Encoding upstream não suportada.",
+                    )
+                    return
+                upstream_is_chunked = True
+
             upstream_cl: int | None = None
             if len(upstream_cl_vals) > 1:
-                handler._send_json_error(502, "invalid_upstream_framing", "Resposta upstream com Content-Length duplicado.")
+                handler._send_json_error(
+                    502,
+                    "invalid_upstream_framing",
+                    "Resposta upstream com Content-Length duplicado.",
+                )
                 return
             if len(upstream_cl_vals) == 1:
                 raw_ucl = upstream_cl_vals[0].strip()
                 if not _DIGITS_RE.fullmatch(raw_ucl):
-                    handler._send_json_error(502, "invalid_upstream_framing", "Content-Length upstream inválido.")
+                    handler._send_json_error(
+                        502,
+                        "invalid_upstream_framing",
+                        "Content-Length upstream inválido.",
+                    )
                     return
                 upstream_cl = int(raw_ucl)
                 if upstream_cl > self._max_response_bytes:
@@ -757,6 +796,13 @@ class LocalCredentialEgressProxy:
                         "Resposta upstream excede o limite permitido.",
                     )
                     return
+            elif not upstream_is_chunked:
+                handler._send_json_error(
+                    502,
+                    "missing_upstream_framing",
+                    "Resposta upstream sem Content-Length ou Transfer-Encoding: chunked rejeitada.",
+                )
+                return
 
             handler.send_response(resp.status)
             for hk, hv in resp.getheaders():
@@ -805,7 +851,7 @@ class LocalCredentialEgressProxy:
                     handler.connection.shutdown(socket.SHUT_RDWR)
         except (BrokenPipeError, ConnectionResetError):
             return
-        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+        except (OSError, http.client.HTTPException, ssl.SSLError, ValueError) as exc:
             if not headers_sent:
                 handler._send_json_error(
                     502,
@@ -815,6 +861,8 @@ class LocalCredentialEgressProxy:
             else:
                 with contextlib.suppress(OSError):
                     handler.connection.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    handler.connection.close()
         finally:
             if conn is not None:
                 self._unregister_conn(conn)

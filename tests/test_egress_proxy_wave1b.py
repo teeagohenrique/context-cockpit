@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
 import http.server
 import json
@@ -522,6 +523,7 @@ def test_opencode_adapter_local_only_never_starts_proxy_and_blocks_leaked_placeh
     assert "[REDACTED:contextual_secret]" in res_leak.sanitized_stdout
 
 
+@pytest.mark.external_cli
 def test_opencode_v230_openai_websocket_rejection_and_sse_fallback_real(tmp_path: Path) -> None:
     """Integração real com opencode v2.3.0 se instalado: prova rejeição WS e fallback POST SSE."""
     opencode_exe = shutil.which("opencode")
@@ -914,3 +916,199 @@ def test_opencode_adapter_propagates_proxy_close_failure_to_cleanup_verified(
     )
     assert res.cleanup_verified is False
     assert "proxy_thread_not_terminated" in res.cleanup_error
+
+
+@pytest.mark.parametrize(
+    ("raw_http_response", "expected_status", "expected_error_code", "expect_incomplete_read"),
+    [
+        # 1. TE: chunked + Content-Length simultâneos -> 502 antes de headers
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            502,
+            b"ambiguous_upstream_framing",
+            False,
+        ),
+        # 2. Content-Length duplicado -> 502 antes de headers
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            502,
+            b"invalid_upstream_framing",
+            False,
+        ),
+        # 3. Transfer-Encoding duplicado -> 502 antes de headers
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+            502,
+            b"invalid_upstream_framing",
+            False,
+        ),
+        # 4. Transfer-Encoding não suportado -> 502 antes de headers
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: gzip\r\n\r\n{}",
+            502,
+            b"unsupported_upstream_transfer_encoding",
+            False,
+        ),
+        # 5. Sem framing explícito (nem CL nem TE) -> 502 antes de headers
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+            502,
+            b"missing_upstream_framing",
+            False,
+        ),
+        # 6. Framing chunked malformado após headers -> cliente detecta IncompleteRead
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\nbad\r\n",
+            200,
+            b"",
+            True,
+        ),
+        # 7. Resposta chunked interrompida antes de 0\r\n\r\n -> cliente detecta IncompleteRead
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            200,
+            b"",
+            True,
+        ),
+        # 8. Resposta com tamanho recebido inferior ao Content-Length -> cliente detecta IncompleteRead
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{\"short\":true}",
+            200,
+            b"",
+            True,
+        ),
+    ],
+)
+def test_proxy_upstream_framing_matrix_raw_socket(
+    raw_http_response: bytes,
+    expected_status: int,
+    expected_error_code: bytes,
+    expect_incomplete_read: bool,
+) -> None:
+    stop_event = threading.Event()
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(4)
+    srv_sock.settimeout(0.2)
+    up_port = int(srv_sock.getsockname()[1])
+
+    def _raw_upstream() -> None:
+        while not stop_event.is_set():
+            try:
+                client_sock, _ = srv_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with client_sock:
+                client_sock.settimeout(1.0)
+                with contextlib.suppress(OSError):
+                    buf = b""
+                    while b"\r\n\r\n" not in buf:
+                        chunk = client_sock.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    hdr_part, _, rest = buf.partition(b"\r\n\r\n")
+                    cl = 0
+                    for line in hdr_part.decode("iso-8859-1").splitlines():
+                        if line.lower().startswith("content-length:"):
+                            cl = int(line.split(":", 1)[1].strip())
+                    while len(rest) < cl:
+                        chunk = client_sock.recv(4096)
+                        if not chunk:
+                            break
+                        rest += chunk
+                client_sock.sendall(raw_http_response)
+                if not expect_incomplete_read:
+                    with contextlib.suppress(OSError):
+                        client_sock.recv(1)
+
+    thr = threading.Thread(target=_raw_upstream, daemon=True)
+    thr.start()
+    try:
+        with LocalCredentialEgressProxy(
+            provider="openai",
+            authorized_models=("openai/gpt-4o-mini",),
+            real_credential="sk-real-key-01234567890123456789",
+            upstream_base_url=f"http://127.0.0.1:{up_port}/v1",
+            allow_loopback_http_for_test=True,
+        ) as proxy:
+            conn = http.client.HTTPConnection("127.0.0.1", proxy.port, timeout=5.0)
+            try:
+                conn.request(
+                    "POST",
+                    "/openai/v1/responses",
+                    body=json.dumps({"model": "gpt-4o-mini"}),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {proxy.placeholder_token}",
+                    },
+                )
+                resp = conn.getresponse()
+                assert resp.status == expected_status
+                if expect_incomplete_read:
+                    with pytest.raises(http.client.IncompleteRead):
+                        resp.read()
+                else:
+                    body = resp.read()
+                    if expected_error_code:
+                        assert expected_error_code in body
+            finally:
+                conn.close()
+        assert proxy.active_handler_count == 0
+        assert proxy.thread_alive is False
+    finally:
+        stop_event.set()
+        srv_sock.close()
+        thr.join(timeout=2.0)
+
+
+def test_proxy_concurrent_close_and_active_handler_timeout_returns_false() -> None:
+    srv, up_port, _ = _start_mock_upstream(mode="ok", delay_seconds=0.5)
+    try:
+        proxy = LocalCredentialEgressProxy(
+            provider="openai",
+            authorized_models=("openai/gpt-4o-mini",),
+            real_credential="sk-real-key-01234567890123456789",
+            upstream_base_url=f"http://127.0.0.1:{up_port}/v1",
+            allow_loopback_http_for_test=True,
+        )
+        proxy.start()
+
+        # Chamadas concorrentes a close() são idempotentes e seguras
+        results: list[bool] = []
+        t1 = threading.Thread(target=lambda: results.append(proxy.close(timeout=2.0)))
+        t2 = threading.Thread(target=lambda: results.append(proxy.close(timeout=2.0)))
+        t1.start()
+        t2.start()
+        t1.join(timeout=3.0)
+        t2.join(timeout=3.0)
+        assert results == [True, True]
+
+        # Handler simulado travado além do prazo -> close() retorna False
+        stuck_ev = threading.Event()
+
+        def _stuck_handler() -> None:
+            stuck_ev.wait(timeout=2.0)
+
+        stuck_thr = threading.Thread(target=_stuck_handler, daemon=True)
+        stuck_thr.start()
+        try:
+            proxy2 = LocalCredentialEgressProxy(
+                provider="openai",
+                authorized_models=("openai/gpt-4o-mini",),
+                real_credential="sk-real-key-01234567890123456789",
+                upstream_base_url=f"http://127.0.0.1:{up_port}/v1",
+                allow_loopback_http_for_test=True,
+            )
+            proxy2.start()
+            with proxy2._lock:
+                proxy2._active_handlers.add(stuck_thr)
+            assert proxy2.close(timeout=0.1) is False
+        finally:
+            stuck_ev.set()
+            stuck_thr.join(timeout=2.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
