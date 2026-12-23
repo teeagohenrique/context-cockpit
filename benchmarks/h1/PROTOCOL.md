@@ -20,16 +20,18 @@
 - **Fórmula primária (`actual_tokens`):**
   `actual_tokens = input_uncached + cache_write + output + reasoning`
 - **Campos paralelos obrigatórios em `benchmarks/h1/runs.json`:**
-  `cache_read`, `total_tokens_with_cache`, `cost_usd`, `step_count`, `rework_rounds`, `task_succeeded`, `missing_context`, `unnecessary_context`, `human_sec`, `compile_sec`, `agent_sec`.
+  `run_id`, `effective_order`, `run_status`, `scope_valid`, `cache_read`, `total_tokens_with_cache`, `cost_usd`, `step_count`, `rework_rounds`, `task_succeeded`, `missing_context`, `unnecessary_context`, `human_sec` (`null` se não medido explicitamente via `--human-sec`), `human_sec_measured`, `compile_sec`, `agent_sec`, `prompt_sha256`, `oracle_sha256`, `diff_sha256`, `cleanup_verified` e, no braço *Com Cockpit*, `db_copy_sha256`, `db_copy_bytes` e `db_copy_user_version`.
 - **Teto de retrabalho:** máximo de **2 `rework_rounds`** por execução. O feedback entre rodadas contém exclusivamente a saída padronizada das falhas de `pytest`/`ruff`.
+- **Fiscalização de escopo:** somente os arquivos listados em `TASK_SPECS[task_id]["targets"]` podem ser alterados pelo agente; qualquer modificação, criação ou remoção fora do escopo invalida a execução (`scope_valid = false`).
 
 ## 3. Regra de Veredito pela Mediana (`docs/PROPOSTA_MARCO_5.md:60-66`)
+A avaliação exige **exatamente 10 execuções válidas** (5 pares completos `T1..T5`, sem duplicatas, sem omissões, com `tokens_source = "PROVIDER_REPORTED"`, `scope_valid = true` e `run_status = "completed"`). Primeiro calculam-se as diferenças pareadas dentro de cada tarefa (`tokens_diff = sem - com`, `rework_diff = sem - com`); em seguida aplicam-se os limiares pré-registrados sobre as medianas dos braços:
 1. **`GANHO_REAL_COMPROVADO`:**
-   - `task_succeeded = true` em todas as execuções pareadas (sem piora na taxa de conclusão) **e**:
+   - `task_succeeded = true` em todas as 10 execuções pareadas (sem piora na taxa de conclusão) **e**:
      - redução `>= 20%` na mediana de `actual_tokens` sem aumentar a mediana de `rework_rounds`, **ou**
      - redução `>= 30%` na mediana de `rework_rounds` sem aumentar a mediana de `actual_tokens`.
 2. **`FALHA_HONESTA`:**
    - redução `< 10%` (incluindo qualquer aumento) na mediana de `actual_tokens` sem redução na mediana de `rework_rounds`, **ou**
    - piora na taxa de `task_succeeded` com Cockpit.
 3. **`INCONCLUSIVO`:**
-   - qualquer resultado intermediário (ex.: redução de `10%` a `19,9%` na mediana de `actual_tokens` sem redução `>= 30%` em `rework_rounds`, ou trade-off com melhora em uma métrica e piora na outra).
+   - qualquer resultado intermediário (ex.: redução de `10%` a `19,9%` na mediana de `actual_tokens` sem redução `>= 30%` em `rework_rounds`, ou trade-off com melhora em uma métrica e piora na outra), ou amostra incompleta / telemetria indisponível / violação de escopo.
