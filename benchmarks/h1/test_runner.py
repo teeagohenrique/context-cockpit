@@ -471,3 +471,75 @@ def test_with_cockpit_records_sqlite_copy_integrity_and_cleans_up(
     assert len(rec["db_copy_sha256"]) == 64
     assert rec["cleanup_verified"] is True
     assert list((temp_root / "h1-runs").iterdir()) == []
+
+
+def test_check_workspace_scope_ignores_ephemeral_artifacts_but_blocks_unauthorized_edits(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    (ws / "src" / "cockpit" / "export").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    target = ws / "src" / "cockpit" / "export" / "renderer.py"
+    ref_test = ws / "tests" / "test_renderer.py"
+    target.write_text("a = 1\n", encoding="utf-8")
+    ref_test.write_text("def test_ok(): assert True\n", encoding="utf-8")
+    baseline = runner._snapshot_workspace_files(ws)
+
+    # Artefatos efêmeros não rastreados devem ser ignorados
+    (ws / ".pytest_cache" / "v").mkdir(parents=True)
+    (ws / ".pytest_cache" / "v" / "nodeids").write_text("[]", encoding="utf-8")
+    (ws / ".ruff_cache").mkdir()
+    (ws / ".ruff_cache" / "CACHEDIR.TAG").write_text("tag", encoding="utf-8")
+    (ws / "src" / "cockpit" / "export" / "__pycache__").mkdir()
+    (ws / "src" / "cockpit" / "export" / "__pycache__" / "renderer.cpython-314.pyc").write_bytes(b"0")
+    (ws / "data").mkdir()
+    (ws / "data" / "cockpit.db").write_bytes(b"sqlite")
+    target.write_text("a = 2\n", encoding="utf-8")
+
+    ok, unauth, mod, _ = check_workspace_scope(
+        baseline=baseline,
+        workspace_dir=ws,
+        allowed_targets=["src/cockpit/export/renderer.py"],
+    )
+    assert ok is True
+    assert unauth == []
+    assert mod == ["src/cockpit/export/renderer.py"]
+
+    # Edição em arquivo fora do escopo continua bloqueada como scope_violation
+    ref_test.write_text("def test_ok(): assert False\n", encoding="utf-8")
+    ok2, unauth2, _, _ = check_workspace_scope(
+        baseline=baseline,
+        workspace_dir=ws,
+        allowed_targets=["src/cockpit/export/renderer.py"],
+    )
+    assert ok2 is False
+    assert unauth2 == ["tests/test_renderer.py"]
+
+
+def test_cleanup_paths_removes_readonly_files_inside_temp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import stat
+
+    monkeypatch.setattr(runner.tempfile, "gettempdir", lambda: str(tmp_path))
+    ro_dir = tmp_path / "h1-ro-dir" / ".git" / "objects"
+    ro_dir.mkdir(parents=True)
+    ro_file = ro_dir / "pack.idx"
+    ro_file.write_bytes(b"readonly")
+    ro_file.chmod(stat.S_IREAD)
+
+    ok, err = runner._cleanup_paths(tmp_path / "h1-ro-dir")
+    assert ok is True
+    assert err == ""
+    assert not (tmp_path / "h1-ro-dir").exists()
+
+
+def test_sanitize_text_redacts_escaped_and_forward_slash_win_user_paths() -> None:
+    raw = (
+        r"[WinError 5] 'C:\\Users\\alice\\AppData\\Local\\Temp\\x' "
+        r"and '\\Users\\alice\\tmp' and 'C:/Users/alice/repo'"
+    )
+    sanitized = runner.sanitize_text(raw)
+    assert "alice" not in sanitized
+    assert "Users" not in sanitized
+    assert sanitized.count("<USER_PATH>") == 3

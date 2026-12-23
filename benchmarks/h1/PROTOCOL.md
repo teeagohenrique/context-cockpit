@@ -1,7 +1,7 @@
-# Protocolo Pré-Registrado — Experimento Empírico A/B da H1 (`h1-v1.1`)
+# Protocolo Pré-Registrado — Experimento Empírico A/B da H1 (`h1-v1.2`)
 
 ## 1. Parâmetros Congelados
-- **`protocol_version`:** `h1-v1.1`
+- **`protocol_version`:** `h1-v1.2`
 - **`base_sha`:** `f7b71d94c670dc3b573e82058273bfbb2a4a41eb` (`main`)
 - **Modelo congelado:** `google/gemini-3.5-flash-lite` (executado via `opencode v2.3.0`)
 - **MCP:** explicitamente **desligado** em ambos os braços (`{"mcp": {}}` em `opencode.json` isolado por XDG)
@@ -42,3 +42,4 @@ A avaliação exige **exatamente 10 execuções válidas** (5 pares completos `T
   - `h1-v1` (`google/gemini-3.8-flash`) abortou tecnicamente na Rodada 1 (`T1`, `without_cockpit`) por `timeout_after_300s` após 3 passos (~100s/passo), sem executar `with_cockpit` (zero contaminação A/B).
   - Na sonda diagnóstica multi-step (~15k tokens de contexto em `%TEMP%`), `groq/openai/gpt-oss-120b` falhou com `Request too large`.
   - Na mesma sonda de 4 passos, `google/gemini-3.5-flash-lite` concluiu em `18,27s` (`retry_count=0`, `test_passed=True`, `tokens_in=21155`, `cache_read=35895`, `cost=$0.007696`).
+- **`h1-v1.2` (higiene de infraestrutura no `runner.py`):** ignora artefatos efêmeros não rastreados (`.pytest_cache`, `.ruff_cache`, `__pycache__`, `*.pyc`, `data/cockpit.db*`) em `check_workspace_scope`, adiciona `PYTHONDONTWRITEBYTECODE=1`, limpeza `onexc` para read-only em `%TEMP%` e sanitização de caminhos Windows com barras escapadas/duplas.
