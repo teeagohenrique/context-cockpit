@@ -76,3 +76,22 @@ Este documento consolida o estado técnico da fundação de engenharia **H0** do
 | Falha isolada de cleanup do AC1 | `VERIFY` reconstruído |
 | Falha de cleanup do AC1 + outra violação determinística | `VERIFY` em memória; pode reconstruir `DENY` após reload |
 | Migração v22 | Adiada conscientemente nesta fase |
+
+---
+
+## F. Onda 1B (`AUD-003`) — Local Credential-Injecting Egress Proxy e Redação Contextual
+
+1. **Arquitetura e fluxo de credenciais (`src/cockpit/services/egress_proxy.py`, `src/cockpit/services/opencode_adapter.py`):**
+   - Sob `CLOUD_ALLOWLISTED` no Fluxo 1 (`OpenCodeAdapter`), a credencial real do provedor permanece exclusivamente no processo confiável do Cockpit/proxy (`_resolve_trusted_provider_credential`), nunca sendo gravada no bloco de ambiente do processo filho, em `xdg_root/data/opencode/auth.json` ou em `opencode.db` do filho.
+   - O `LocalCredentialEgressProxy` faz bind exclusivo em `127.0.0.1:0` (IPv4), gera um `placeholder_token` criptográfico de 256 bits por execução (`secrets.token_urlsafe(32)`), configura `provider.<id>.options.baseURL` e `provider.<id>.options.apiKey` no `opencode.json` isolado e valida o placeholder com `hmac.compare_digest` antes de injetar a credencial real apenas na requisição HTTPS upstream (`ssl.create_default_context()`, redirects 3xx bloqueados).
+2. **Contratos por provedor, pinagem de modelo, chamadas auxiliares e WebSocket/SSE:**
+   - Contratos explícitos para `openrouter` (`POST /openrouter/v1/chat/completions`, `Authorization: Bearer`), `openai` (`POST /openai/v1/responses`, `Authorization: Bearer`), `anthropic` (`POST /anthropic/v1/messages?beta=true`, `x-api-key`), `google` (`POST /google/v1/models/<model>:streamGenerateContent?alt=sse`, `x-goog-api-key`) e `groq` (`POST /groq/v1/chat/completions`, `Authorization: Bearer`).
+   - Modelos são normalizados por provedor e validados contra a lista autorizada (`EgressPolicy`); modelos auxiliares não autorizados (ex.: `gemini-flash-lite-latest` no Google) são bloqueados com HTTP `403`. `:generateContent` no Google permanece não habilitado/não verificado.
+   - Tentativas de `GET` ou `Upgrade: websocket` (observadas na OpenAI Responses API) são rejeitadas com HTTP `403` (`websocket_upgrade_blocked`), sem abertura de túnel; o fallback para `POST /openai/v1/responses` SSE foi demonstrado contra mock local com `opencode v2.3.0`.
+   - O streaming SSE é encaminhado em chunks com limites de request/response e timeouts explícitos, e o proxy é encerrado deterministicamente em `finally` (`proxy.close()`, revogação lógica do placeholder, encerramento da thread e fechamento do socket).
+3. **Sanitização estática e contextual (`src/cockpit/domain/security.py`):**
+   - `redact_secrets` inclui padrão para chaves Groq (`gsk_[A-Za-z0-9_-]{20,}`) e aceita `extra_secrets` (credencial real, placeholder e variantes URL-encoded/Base64) aplicadas em `stdout`, `stderr` e `cleanup_error`, além de bloqueio `SECRET_BLOCKED` se o segredo contextual vazar na saída bruta.
+   - **Limite conhecido em Python:** não há garantia de apagamento seguro imediato de objetos/buffers imutáveis (`str`/`bytes`) em memória até coleta pelo GC.
+4. **Diferença entre proteção de credencial e isolamento de rede (limitação residual):**
+   - O Fluxo 2 (`MissionExecutorService` + AppContainer `CapabilityCount = 0`) permanece estritamente `LOCAL_ONLY`, sem credenciais, sem placeholder e sem proxy/loopback exemption.
+   - O Fluxo 1 (`OpenCodeAdapter`) executa fora do AppContainer (token Win32 do usuário sob Job Object); portanto, o proxy **protege a credencial real**, mas **não constitui firewall nem prova bloqueio em nível de SO contra tentativas de conexão externa direta** por um subprocesso comprometido (que ainda não possuirá a chave real). Uma barreira OS-level no Fluxo 1 depende de evolução futura se exigida pelo modelo de ameaça.
