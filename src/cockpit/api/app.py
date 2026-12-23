@@ -391,13 +391,15 @@ def create_app(
 
     @app.middleware("http")
     async def reject_cross_origin_writes(request: Request, call_next: Any) -> Any:
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} or request.url.path.startswith(
+            "/api/"
+        ):
             origin = request.headers.get("origin")
             if origin and origin not in allowed_origins_set:
                 return JSONResponse(
                     status_code=403,
                     content={
-                        "detail": "Origem não permitida para operações de escrita na API local."
+                        "detail": "Origem não permitida para operações na API local."
                     },
                 )
             sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
@@ -412,11 +414,11 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "version": __version__, "db_path": str(resolved_db)}
+        return {"status": "ok", "version": __version__}
 
     # --- Projects & Stages ---
 
-    @app.get("/api/projects")
+    @app.get("/api/projects", dependencies=[Depends(session_manager.require_session)])
     def list_projects() -> list[dict[str, Any]]:
         return [p.model_dump() for p in repo.list_projects()]
 
@@ -430,7 +432,7 @@ def create_app(
         assert res.data is not None
         return res.data.model_dump()
 
-    @app.get("/api/projects/{project_id}/stages")
+    @app.get("/api/projects/{project_id}/stages", dependencies=[Depends(session_manager.require_session)])
     def list_stages(project_id: str) -> list[dict[str, Any]]:
         if not repo.get_project(project_id):
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
@@ -460,7 +462,7 @@ def create_app(
 
     # --- Context Items, Decisions, Evidence & Skills ---
 
-    @app.get("/api/projects/{project_id}/items")
+    @app.get("/api/projects/{project_id}/items", dependencies=[Depends(session_manager.require_session)])
     def list_items(project_id: str) -> list[dict[str, Any]]:
         return [i.model_dump() for i in repo.list_context_items(project_id)]
 
@@ -533,7 +535,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=res.message)
         return res.model_dump()
 
-    @app.get("/api/projects/{project_id}/decisions")
+    @app.get("/api/projects/{project_id}/decisions", dependencies=[Depends(session_manager.require_session)])
     def list_decisions(project_id: str) -> list[dict[str, Any]]:
         return [d.model_dump() for d in repo.list_decisions(project_id)]
 
@@ -560,7 +562,7 @@ def create_app(
         assert res.data is not None
         return res.data.model_dump()
 
-    @app.get("/api/projects/{project_id}/evidence")
+    @app.get("/api/projects/{project_id}/evidence", dependencies=[Depends(session_manager.require_session)])
     def list_evidence(project_id: str) -> list[dict[str, Any]]:
         return [e.model_dump() for e in repo.list_evidence(project_id)]
 
@@ -571,14 +573,14 @@ def create_app(
     def verify_sources(project_id: str) -> dict[str, Any]:
         return gov.verify_local_sources(project_id).model_dump()
 
-    @app.get("/api/projects/{project_id}/metrics")
+    @app.get("/api/projects/{project_id}/metrics", dependencies=[Depends(session_manager.require_session)])
     def get_project_metrics(project_id: str) -> dict[str, Any]:
         res = gov.get_project_metrics(project_id)
         if res.status.value == "not_found":
             raise HTTPException(status_code=404, detail=res.message)
         return res.model_dump()
 
-    @app.get("/api/projects/{project_id}/skills")
+    @app.get("/api/projects/{project_id}/skills", dependencies=[Depends(session_manager.require_session)])
     def list_project_skills(project_id: str) -> list[dict[str, Any]]:
         all_skills = repo.list_skills()
         enabled_ids = {s.id for s in repo.list_enabled_skills_for_project(project_id)}
@@ -647,7 +649,10 @@ def create_app(
                             detail={"error_code": "origin_not_verifiable", "message": "Origem Git verificável indisponível para o projeto/commit."},
                         ) from exc
 
-    @app.get("/api/projects/{project_id}/skills/{skill_id}/resources")
+    @app.get(
+        "/api/projects/{project_id}/skills/{skill_id}/resources",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def list_skill_resources(
         project_id: str,
         skill_id: str,
@@ -873,7 +878,7 @@ def create_app(
 
     # --- Mapa Vivo de Contexto (Cytoscape.js) ---
 
-    @app.get("/api/stages/{stage_id}/graph")
+    @app.get("/api/stages/{stage_id}/graph", dependencies=[Depends(session_manager.require_session)])
     def get_stage_graph(
         stage_id: str,
         budget_limit: Annotated[int, Query(ge=50)] = 1200,
@@ -1135,18 +1140,18 @@ def create_app(
             return JSONResponse(status_code=409, content=res.model_dump())
         return res.model_dump()
 
-    @app.get("/api/stages/{stage_id}/packages")
+    @app.get("/api/stages/{stage_id}/packages", dependencies=[Depends(session_manager.require_session)])
     def list_stage_packages(stage_id: str) -> list[dict[str, Any]]:
         return [p.model_dump() for p in repo.list_packages_for_stage(stage_id)]
 
-    @app.get("/api/packages/diff")
+    @app.get("/api/packages/diff", dependencies=[Depends(session_manager.require_session)])
     def diff_packages(
         previous_id: str = Query(..., min_length=1),
         current_id: str = Query(..., min_length=1),
     ) -> dict[str, Any]:
         return gov.diff_packages(previous_id, current_id).model_dump()
 
-    @app.get("/api/packages/{package_id}")
+    @app.get("/api/packages/{package_id}", dependencies=[Depends(session_manager.require_session)])
     def get_package(package_id: str) -> dict[str, Any]:
         pkg = repo.get_package(package_id)
         if not pkg:
@@ -1154,7 +1159,7 @@ def create_app(
         items = [i.model_dump() for i in repo.list_package_items(package_id)]
         return {**pkg.model_dump(), "items": items}
 
-    @app.get("/api/packages/{package_id}/outcomes")
+    @app.get("/api/packages/{package_id}/outcomes", dependencies=[Depends(session_manager.require_session)])
     def list_outcomes(package_id: str) -> list[dict[str, Any]]:
         return [o.model_dump() for o in repo.list_outcomes(package_id)]
 
@@ -1226,7 +1231,7 @@ def create_app(
             raise HTTPException(status_code=422, detail=res.message)
         return res.model_dump()
 
-    @app.get("/api/projects/{project_id}/candidates")
+    @app.get("/api/projects/{project_id}/candidates", dependencies=[Depends(session_manager.require_session)])
     def list_project_candidates(
         project_id: str,
         stage_id: Annotated[str | None, Query()] = None,

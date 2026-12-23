@@ -11,7 +11,7 @@ import {
   Terminal,
   XCircle,
 } from "lucide-react";
-import { api } from "../api";
+import { api, SessionAuthError } from "../api";
 import { useI18n } from "../contexts/I18nContext";
 import type {
   DecisionRecord,
@@ -135,7 +135,10 @@ export function ExecutionView({
     try {
       const decisionsPromise =
         typeof api.listDecisions === "function"
-          ? Promise.resolve(api.listDecisions(projectId)).catch(() => [] as DecisionRecord[])
+          ? Promise.resolve(api.listDecisions(projectId)).catch((err) => {
+              if (err instanceof SessionAuthError) throw err;
+              return [] as DecisionRecord[];
+            })
           : Promise.resolve([] as DecisionRecord[]);
       const [envs, execs, decs] = await Promise.all([
         api.listEnvelopes(projectId),

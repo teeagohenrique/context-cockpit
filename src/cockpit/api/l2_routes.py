@@ -144,7 +144,7 @@ def create_l2_router(
         if repo.get_project(project_id) is None:
             raise HTTPException(status_code=404, detail="Projeto não encontrado.")
 
-    @router.get("/api/projects/{project_id}/memories")
+    @router.get("/api/projects/{project_id}/memories", dependencies=[Depends(session_manager.require_session)])
     def list_project_memories(
         project_id: str,
         memory_type: EngineeringMemoryType | None = None,
@@ -204,7 +204,7 @@ def create_l2_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return entry.model_dump()
 
-    @router.get("/api/memories/{memory_id}/events")
+    @router.get("/api/memories/{memory_id}/events", dependencies=[Depends(session_manager.require_session)])
     def list_memory_events(memory_id: str) -> list[dict[str, Any]]:
         if repo.get_engineering_memory(memory_id) is None:
             raise HTTPException(status_code=404, detail="Memória de engenharia não encontrada.")
@@ -306,7 +306,7 @@ def create_l2_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return entry.model_dump()
 
-    @router.get("/api/projects/{project_id}/plans")
+    @router.get("/api/projects/{project_id}/plans", dependencies=[Depends(session_manager.require_session)])
     def list_project_plans(project_id: str) -> list[dict[str, Any]]:
         _require_project(project_id)
         return [plan.model_dump() for plan in repo.list_goal_plans(project_id)]
@@ -384,7 +384,7 @@ def create_l2_router(
             "envelope": new_envelope.model_dump(),
         }
 
-    @router.get("/api/projects/{project_id}/envelopes")
+    @router.get("/api/projects/{project_id}/envelopes", dependencies=[Depends(session_manager.require_session)])
     def list_project_envelopes(
         project_id: str,
         mission_id: str | None = None,
@@ -395,7 +395,7 @@ def create_l2_router(
             for env in repo.list_mission_envelopes(project_id, mission_id=mission_id)
         ]
 
-    @router.get("/api/envelopes/{envelope_id}/transitions")
+    @router.get("/api/envelopes/{envelope_id}/transitions", dependencies=[Depends(session_manager.require_session)])
     def list_envelope_transitions(envelope_id: str) -> list[dict[str, Any]]:
         if repo.get_mission_envelope(envelope_id) is None:
             raise HTTPException(status_code=404, detail="MissionEnvelope não encontrado.")

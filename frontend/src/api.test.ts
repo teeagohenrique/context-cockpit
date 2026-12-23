@@ -85,4 +85,26 @@ describe("api client credentials and 401 session handling", () => {
     const init = fetchMock.mock.calls[0][1] as RequestInit;
     expect(init.credentials).toBe("include");
   });
+
+  it("sends credentials: include on GET listProjects and throws SessionAuthError on 401", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: "unauth" }), { status: 401 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(api.listProjects()).resolves.toEqual([]);
+    await expect(api.listProjects()).rejects.toThrow(SessionAuthError);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const call of fetchMock.mock.calls) {
+      const init = call[1] as RequestInit;
+      expect(init.credentials).toBe("include");
+    }
+  });
 });

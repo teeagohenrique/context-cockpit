@@ -89,7 +89,8 @@ def test_create_app_uses_playground_when_cockpit_env_is_playground(
     client = TestClient(create_app())
     res = client.get("/api/health")
     assert res.status_code == 200
-    assert Path(res.json()["db_path"]) == pg
+    assert "db_path" not in res.json()
+    assert pg.exists()
 
 
 # --- 5 a 7: Segurança do CLI (Política B) antes de instanciar Database ---

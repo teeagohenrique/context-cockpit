@@ -477,6 +477,9 @@ EXPECTED_ROUTE_CLASSIFICATION: dict[tuple[str, str], str] = {
 }
 
 
+PUBLIC_GET_ALLOWLIST: frozenset[str] = frozenset({"/api/health", "/"})
+
+
 def test_todas_rotas_mutaveis_exigem_require_session_real(tmp_path: Path) -> None:
     app = create_app(tmp_path / "guard.db", session_secret="guard-sec", bootstrap_code="guard-boot")
     expected_require = app.state.session_manager.require_session
@@ -499,6 +502,11 @@ def test_todas_rotas_mutaveis_exigem_require_session_real(tmp_path: Path) -> Non
             assert any(c == expected_require for c in calls), (
                 f"Rota mutável/executável sem require_session efetivo: {methods} {route.path}"
             )
+        if "GET" in methods and route.path not in PUBLIC_GET_ALLOWLIST:
+            calls = _collect_dependant_calls(route.dependant)
+            assert any(c == expected_require for c in calls), (
+                f"Rota GET protegida sem require_session efetivo: {route.path}"
+            )
 
     assert observed_classification == EXPECTED_ROUTE_CLASSIFICATION
 
@@ -508,9 +516,9 @@ def test_rotas_mutaveis_e_harness_rejeitam_sem_sessao_401(
 ) -> None:
     app = create_app(tmp_path / "neg.db", session_secret="neg-sec", bootstrap_code="neg-boot")
     with TestClient(app) as client:
-        # Leituras GET continuam acessíveis sem sessão
+        # Apenas allowlist pública (/api/health e /) acessível sem sessão
         assert client.get("/api/health").status_code == 200
-        assert client.get("/api/projects").status_code == 200
+        assert client.get("/api/projects").status_code == 401
 
         checks: list[tuple[str, str, dict[str, Any]]] = [
             ("POST", "/api/projects", {"name": "P", "north_star": "N"}),
@@ -621,3 +629,112 @@ def test_iter_effective_api_routes_fallback_e_rejeicao_estrutura_desconhecida() 
     bad_app = SimpleNamespace(routes=[SimpleNamespace(path="/mystery")])
     with pytest.raises(AssertionError, match="Estrutura de rota não reconhecida"):
         _iter_effective_api_routes(bad_app)
+
+
+def _materialize_get_url(path_template: str) -> str:
+    url = (
+        path_template.replace("{project_id}", "p1")
+        .replace("{stage_id}", "s1")
+        .replace("{skill_id}", "sk1")
+        .replace("{package_id}", "pk1")
+        .replace("{memory_id}", "m1")
+        .replace("{envelope_id}", "e1")
+        .replace("{execution_id}", "ex1")
+    )
+    if url == "/api/packages/diff":
+        return f"{url}?base=a&target=b"
+    if url.endswith("/evolution-snapshots/compare"):
+        return f"{url}?from_id=a&to_id=b"
+    return url
+
+
+def test_todas_rotas_get_protegidas_rejeitam_sem_sessao_e_token_invalido(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "get_guard.db", session_secret="get-sec", bootstrap_code="get-boot")
+    protected_gets = [
+        path
+        for (method, path) in EXPECTED_ROUTE_CLASSIFICATION
+        if method == "GET" and path not in PUBLIC_GET_ALLOWLIST
+    ]
+    assert len(protected_gets) == 27
+
+    with TestClient(app) as client:
+        for path in protected_gets:
+            url = _materialize_get_url(path)
+            resp_no_cookie = client.get(url)
+            assert resp_no_cookie.status_code == 401, (
+                f"GET {url} sem cookie retornou {resp_no_cookie.status_code}"
+            )
+
+        client.cookies.set("cockpit_session", "forged.invalidsig")
+        for path in protected_gets:
+            url = _materialize_get_url(path)
+            resp_bad_cookie = client.get(url)
+            assert resp_bad_cookie.status_code == 401, (
+                f"GET {url} com cookie inválido retornou {resp_bad_cookie.status_code}"
+            )
+
+
+def test_get_ciclo_de_vida_sessao_health_redigido_e_bloqueio_cross_origin(
+    tmp_path: Path,
+) -> None:
+    now = [200.0]
+    app = create_app(
+        tmp_path / "get_life.db",
+        session_secret="get-life-sec",
+        bootstrap_code="get-life-boot",
+        session_ttl_seconds=20.0,
+        clock=lambda: now[0],
+    )
+    with TestClient(app) as client:
+        # /api/health não vaza db_path nem caminhos absolutos de filesystem
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        health_json = health.json()
+        assert set(health_json.keys()) == {"status", "version"}
+        assert health_json["status"] == "ok"
+        assert "db_path" not in health_json
+        assert ":\\" not in str(health_json)
+        assert "/tmp" not in str(health_json)
+
+        # Origem externa e Sec-Fetch-Site cross-site bloqueados em GET /api/*
+        ext_get = client.get("/api/projects", headers={"Origin": "https://evil.example"})
+        assert ext_get.status_code == 403
+        assert ext_get.headers.get("access-control-allow-origin") is None
+        assert ext_get.headers.get("access-control-allow-credentials") is None
+
+        ext_health = client.get("/api/health", headers={"Origin": "https://evil.example"})
+        assert ext_health.status_code == 403
+        assert ext_health.headers.get("access-control-allow-origin") is None
+
+        cross_site_get = client.get("/api/projects", headers={"Sec-Fetch-Site": "cross-site"})
+        assert cross_site_get.status_code == 403
+
+        preflight = client.options(
+            "/api/projects",
+            headers={
+                "Origin": "https://evil.example",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert preflight.headers.get("access-control-allow-origin") != "https://evil.example"
+        assert preflight.headers.get("access-control-allow-credentials") != "true"
+
+        # Bootstrap -> GET autenticado 200 -> logout -> GET 401
+        assert client.get("/?bootstrap=get-life-boot", follow_redirects=False).status_code == 303
+        assert client.get("/api/projects").status_code == 200
+        assert client.post("/api/session/logout").status_code == 200
+        assert client.get("/api/projects").status_code == 401
+
+    # Expiração de sessão também bloqueia GET
+    app_exp = create_app(
+        tmp_path / "get_exp.db",
+        session_secret="get-exp-sec",
+        bootstrap_code="get-exp-boot",
+        session_ttl_seconds=10.0,
+        clock=lambda: now[0],
+    )
+    with TestClient(app_exp) as client_exp:
+        assert client_exp.get("/?bootstrap=get-exp-boot", follow_redirects=False).status_code == 303
+        assert client_exp.get("/api/projects").status_code == 200
+        now[0] += 11.0
+        assert client_exp.get("/api/projects").status_code == 401
