@@ -933,3 +933,149 @@ def test_parse_pytest_diagnostics_covers_rc_0_1_2_and_sanitization() -> None:
     assert d2["pytest_outcome"] == "collection_or_usage_error"
     assert "alice" not in d2["pytest_summary"]
     assert "sk-or-v1-abc123" not in d2["pytest_summary"]
+
+
+# --- Agregação multi-rodada fail-closed (cenários A..G) ---
+
+
+def _sf(
+    *,
+    inp: int | None = None,
+    out: int | None = None,
+    cost: float | None = None,
+    with_start: bool = True,
+) -> str:
+    lines: list[str] = []
+    if with_start:
+        lines.append(json.dumps({"type": "step_start", "part": {}}))
+    part: dict[str, Any] = {}
+    if inp is not None and out is not None:
+        part["tokens"] = {"input": inp, "output": out, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+    if cost is not None:
+        part["cost"] = cost
+    if part:
+        lines.append(json.dumps({"type": "step_finish", "part": part}))
+    return "\n".join(lines)
+
+
+def _run_seq(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    rounds: list[tuple[AgentProcessResult, bool]],
+) -> dict[str, Any]:
+    repo, runs_path = _setup_fake_repo(tmp_path)
+    _install_common_stubs(monkeypatch, tmp_path, repo)
+    it = iter(rounds)
+    verify_it = iter([ok for _, ok in rounds])
+
+    monkeypatch.setattr(runner, "_run_opencode_agent", lambda **kw: next(it)[0])
+    monkeypatch.setattr(
+        runner,
+        "_verify_workspace",
+        lambda **kw: (next(verify_it), "fail", 0, 0, {"pytest_outcome": "passed", "pytest_collected_count": 1, "pytest_summary": ""}),
+    )
+    execute_single_run(repo_root=repo, task_id="T1", arm="without_cockpit", runs_path=runs_path)
+    return json.loads(runs_path.read_text(encoding="utf-8"))["runs"][-1]
+
+
+def test_seq_a_valid_then_startup_error_before_provider_preserves_telemetry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rec = _run_seq(
+        monkeypatch,
+        tmp_path,
+        [
+            (AgentProcessResult("completed", 0, _sf(inp=100, out=20, cost=0.05), "", 1.0), False),
+            (AgentProcessResult("startup_error", None, "", "", 0.1, "spawn failed"), False),
+        ],
+    )
+    assert rec["run_status"] == "startup_error"
+    assert rec["tokens_source"] == "PROVIDER_REPORTED"
+    assert rec["cost_source"] == "PROVIDER_REPORTED"
+    assert rec["actual_tokens"] == 120
+    assert rec["cost_usd"] == 0.05
+
+
+def test_seq_b_valid_then_provider_used_without_tokens_invalidates_tokens_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rec = _run_seq(
+        monkeypatch,
+        tmp_path,
+        [
+            (AgentProcessResult("completed", 0, _sf(inp=100, out=20, cost=0.05), "", 1.0), False),
+            (AgentProcessResult("completed", 0, _sf(cost=0.02), "", 1.0), True),
+        ],
+    )
+    assert rec["tokens_source"] == "UNAVAILABLE"
+    assert rec["actual_tokens"] is None
+    assert rec["cost_source"] == "PROVIDER_REPORTED"
+    assert rec["cost_usd"] == 0.07
+
+
+def test_seq_c_valid_then_provider_used_without_cost_invalidates_cost_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rec = _run_seq(
+        monkeypatch,
+        tmp_path,
+        [
+            (AgentProcessResult("completed", 0, _sf(inp=100, out=20, cost=0.05), "", 1.0), False),
+            (AgentProcessResult("completed", 0, _sf(inp=50, out=10), "", 1.0), True),
+        ],
+    )
+    assert rec["tokens_source"] == "PROVIDER_REPORTED"
+    assert rec["actual_tokens"] == 180
+    assert rec["cost_source"] == "UNAVAILABLE"
+    assert rec["cost_usd"] is None
+
+
+def test_seq_d_two_valid_rounds_sum_both_and_g_explicit_zero_cost(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rec = _run_seq(
+        monkeypatch,
+        tmp_path,
+        [
+            (AgentProcessResult("completed", 0, _sf(inp=100, out=20, cost=0.0), "", 1.0), False),
+            (AgentProcessResult("completed", 0, _sf(inp=40, out=10, cost=0.0), "", 1.0), True),
+        ],
+    )
+    assert rec["task_succeeded"] is True
+    assert rec["tokens_source"] == "PROVIDER_REPORTED"
+    assert rec["cost_source"] == "PROVIDER_REPORTED"
+    assert rec["actual_tokens"] == 170
+    assert rec["cost_usd"] == 0.0
+
+
+def test_seq_e_no_valid_telemetry_keeps_both_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rec = _run_seq(
+        monkeypatch,
+        tmp_path,
+        [
+            (AgentProcessResult("process_error", 1, json.dumps({"type": "error"}), "err", 0.5, "exit_code=1"), False),
+        ],
+    )
+    assert rec["tokens_source"] == "UNAVAILABLE"
+    assert rec["cost_source"] == "UNAVAILABLE"
+    assert rec["actual_tokens"] is None
+    assert rec["cost_usd"] is None
+
+
+def test_seq_f_invalid_cost_round0_not_recovered_by_valid_cost_round1_and_g_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rec = _run_seq(
+        monkeypatch,
+        tmp_path,
+        [
+            (AgentProcessResult("completed", 0, _sf(inp=100, out=20), "", 1.0), False),
+            (AgentProcessResult("completed", 0, _sf(inp=50, out=10, cost=0.0), "", 1.0), True),
+        ],
+    )
+    assert rec["tokens_source"] == "PROVIDER_REPORTED"
+    assert rec["actual_tokens"] == 180
+    assert rec["cost_source"] == "UNAVAILABLE"
+    assert rec["cost_usd"] is None

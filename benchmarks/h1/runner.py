@@ -187,11 +187,12 @@ class ParsedNdjsonMetrics:
     total_tokens_with_cache: int | None
     cost_usd: float | None
     step_count: int
+    provider_used: bool = False
     unreported_fields: tuple[str, ...] = ()
     error_reason: str = ""
 
 
-def _unavailable_metrics(reason: str) -> ParsedNdjsonMetrics:
+def _unavailable_metrics(reason: str, *, provider_used: bool = False) -> ParsedNdjsonMetrics:
     return ParsedNdjsonMetrics(
         tokens_source="UNAVAILABLE",
         cost_source="UNAVAILABLE",
@@ -204,8 +205,14 @@ def _unavailable_metrics(reason: str) -> ParsedNdjsonMetrics:
         total_tokens_with_cache=None,
         cost_usd=None,
         step_count=0,
+        provider_used=provider_used,
         error_reason=reason,
     )
+
+
+_UTILIZATION_EVENT_TYPES = frozenset(
+    {"step_start", "step_finish", "text", "reasoning", "tool_use"}
+)
 
 
 def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
@@ -218,6 +225,7 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
     total_reasoning = 0
     total_cost = 0.0
 
+    provider_used = False
     any_cache_read_reported = False
     any_cache_write_reported = False
     any_reasoning_reported = False
@@ -235,15 +243,18 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
         try:
             event = json.loads(stripped)
         except json.JSONDecodeError:
-            return _unavailable_metrics("malformed_ndjson_line")
+            return _unavailable_metrics("malformed_ndjson_line", provider_used=provider_used)
         if not isinstance(event, dict):
-            return _unavailable_metrics("non_object_ndjson_event")
-        if event.get("type") != "step_finish":
+            return _unavailable_metrics("non_object_ndjson_event", provider_used=provider_used)
+        ev_type = event.get("type")
+        if ev_type in _UTILIZATION_EVENT_TYPES:
+            provider_used = True
+        if ev_type != "step_finish":
             continue
 
         part = event.get("part")
         if not isinstance(part, dict):
-            return _unavailable_metrics("step_finish_missing_part")
+            return _unavailable_metrics("step_finish_missing_part", provider_used=provider_used)
 
         if "cost" in part and part["cost"] is not None:
             if not _is_strict_non_neg_number(part["cost"]):
@@ -326,6 +337,7 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
             total_tokens_with_cache=None,
             cost_usd=round(total_cost, 8) if cost_source == "PROVIDER_REPORTED" else None,
             step_count=step_count,
+            provider_used=provider_used,
             error_reason=tokens_error_reason or "no_step_finish_events",
         )
 
@@ -342,6 +354,7 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
         total_tokens_with_cache=actual + total_cache_read,
         cost_usd=round(total_cost, 8) if cost_source == "PROVIDER_REPORTED" else None,
         step_count=step_count,
+        provider_used=provider_used,
         unreported_fields=tuple(sorted(unreported)),
     )
 
@@ -999,8 +1012,8 @@ def execute_single_run(
     total_agent_sec = 0.0
     tokens_source: Literal["PROVIDER_REPORTED", "UNAVAILABLE"] = "UNAVAILABLE"
     cost_source: Literal["PROVIDER_REPORTED", "UNAVAILABLE"] = "UNAVAILABLE"
-    any_valid_tokens = False
-    any_valid_cost = False
+    tokens_invalidated = False
+    cost_invalidated = False
     succeeded = False
     rework_rounds = 0
     run_status: RunStatusType = "completed"
@@ -1057,24 +1070,30 @@ def execute_single_run(
             total_agent_sec += proc.elapsed_sec
 
             parsed = parse_multistep_ndjson(proc.stdout)
-            if parsed.tokens_source == "PROVIDER_REPORTED" and parsed.actual_tokens is not None:
-                total_in += parsed.input_uncached or 0
-                total_cr += parsed.cache_read or 0
-                total_cw += parsed.cache_write or 0
-                total_out += parsed.output or 0
-                total_reas += parsed.reasoning or 0
-                total_steps += parsed.step_count
-                any_valid_tokens = True
-                tokens_source = "PROVIDER_REPORTED"
-            elif not any_valid_tokens:
-                tokens_source = "UNAVAILABLE"
+            if parsed.provider_used:
+                if not tokens_invalidated:
+                    if (
+                        parsed.tokens_source == "PROVIDER_REPORTED"
+                        and parsed.actual_tokens is not None
+                    ):
+                        total_in += parsed.input_uncached or 0
+                        total_cr += parsed.cache_read or 0
+                        total_cw += parsed.cache_write or 0
+                        total_out += parsed.output or 0
+                        total_reas += parsed.reasoning or 0
+                        total_steps += parsed.step_count
+                        tokens_source = "PROVIDER_REPORTED"
+                    else:
+                        tokens_invalidated = True
+                        tokens_source = "UNAVAILABLE"
 
-            if parsed.cost_source == "PROVIDER_REPORTED" and parsed.cost_usd is not None:
-                total_cost += parsed.cost_usd
-                any_valid_cost = True
-                cost_source = "PROVIDER_REPORTED"
-            elif not any_valid_cost:
-                cost_source = "UNAVAILABLE"
+                if not cost_invalidated:
+                    if parsed.cost_source == "PROVIDER_REPORTED" and parsed.cost_usd is not None:
+                        total_cost += parsed.cost_usd
+                        cost_source = "PROVIDER_REPORTED"
+                    else:
+                        cost_invalidated = True
+                        cost_source = "UNAVAILABLE"
 
             scope_ok, unauth, mod_targets, diff_sha256 = check_workspace_scope(
                 baseline=baseline,
