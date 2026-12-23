@@ -2799,6 +2799,10 @@ class CockpitRepository:
         scope_allowed = bool(row["scope_allowed"])
         result_state_hash = row["result_state_hash"]
         error_message = row["error_message"]
+        row_cols = set(row.keys())
+        primary_cleanup_status = (
+            row["primary_cleanup_status"] if "primary_cleanup_status" in row_cols else None
+        )
 
         governance_verdict: GovernanceVerdict | None
         if final_status == MissionEnvelopeStatus.DISPATCHED:
@@ -2821,6 +2825,7 @@ class CockpitRepository:
                     check_results=check_results,
                     result_state_hash=result_state_hash,
                     error_message=error_message,
+                    primary_cleanup_status=primary_cleanup_status,
                 )
         else:
             governance_verdict = None
@@ -2854,10 +2859,11 @@ class CockpitRepository:
             human_confirmation_evidence=row["human_confirmation_evidence"],
             proposal_attempt_id=(
                 row["proposal_attempt_id"]
-                if "proposal_attempt_id" in set(row.keys())
+                if "proposal_attempt_id" in row_cols
                 else None
             ),
-            trace_id=row["trace_id"] if "trace_id" in set(row.keys()) else None,
+            trace_id=row["trace_id"] if "trace_id" in row_cols else None,
+            primary_cleanup_status=primary_cleanup_status,
             self_modified_oracle=self_modified_oracle,
             governance_verdict=governance_verdict,
         )
@@ -2927,9 +2933,9 @@ class CockpitRepository:
                     final_status, error_message, started_at, finished_at,
                     declared_actor, authenticated_principal,
                     auth_mechanism, human_confirmation_evidence,
-                    proposal_attempt_id, trace_id
+                    proposal_attempt_id, trace_id, primary_cleanup_status
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.id,
@@ -2960,6 +2966,7 @@ class CockpitRepository:
                     record.human_confirmation_evidence,
                     record.proposal_attempt_id,
                     record.trace_id,
+                    record.primary_cleanup_status,
                 ),
             )
             row = conn.execute(
@@ -3015,7 +3022,8 @@ class CockpitRepository:
                     stdout = ?, stderr = ?, output_truncated = ?, timed_out = ?,
                     scope_allowed = ?, patch_discarded = ?, diff_text = ?,
                     violations_json = ?, check_results_json = ?, evidence_ids_json = ?,
-                    final_status = ?, error_message = ?, finished_at = ?
+                    final_status = ?, error_message = ?, finished_at = ?,
+                    primary_cleanup_status = ?
                 WHERE id = ?
                 """,
                 (
@@ -3035,6 +3043,7 @@ class CockpitRepository:
                     record.final_status.value,
                     record.error_message,
                     record.finished_at,
+                    record.primary_cleanup_status,
                     record.id,
                 ),
             )
@@ -3131,7 +3140,8 @@ class CockpitRepository:
                     stdout = ?, stderr = ?, output_truncated = ?, timed_out = ?,
                     scope_allowed = ?, patch_discarded = ?, diff_text = ?,
                     violations_json = ?, check_results_json = ?, evidence_ids_json = ?,
-                    final_status = ?, error_message = ?, finished_at = ?
+                    final_status = ?, error_message = ?, finished_at = ?,
+                    primary_cleanup_status = ?
                 WHERE id = ?
                 """,
                 (
@@ -3151,6 +3161,7 @@ class CockpitRepository:
                     record.final_status.value,
                     record.error_message,
                     record.finished_at,
+                    record.primary_cleanup_status,
                     record.id,
                 ),
             )

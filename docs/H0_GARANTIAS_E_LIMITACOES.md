@@ -38,7 +38,7 @@ Este documento consolida o estado técnico da fundação de engenharia **H0** do
 | **Snapshot pré-hasheado, divergência pós-check e execução Python com `-I -B` (sem `__pycache__`)** | `H0.2b` | `compute_workspace_state_hash`, `materialize_verification_snapshot`, `hash_verification_workspace`, `_default_isolated_check_runner` | `tests/test_h0_2b_isolated_verification.py::test_group1_snapshot_delivered_to_second_appcontainer_with_matching_hashes`; `tests/test_h0_2b_isolated_verification.py::test_group2_hash_divergence_and_post_check_mutations_fail_to_verify`; `tests/test_h0_2b_isolated_verification.py::test_group7_python_check_with_dash_b_does_not_create_pycache` |
 | **Bloqueio de symlinks, junctions, hardlinks e componentes reservados (`.git`, `_sb_localappdata` na raiz e em `sub/`)** | `H0.2b` | `_is_reserved_component`, `_collect_workspace_files`, `_write_regular_file_exclusive` em `../src/cockpit/services/workspace_isolation.py` | `tests/test_h0_2b_isolated_verification.py::test_group3_rejects_links_hardlinks_reserved_dirs_and_nonempty_dest`; `tests/test_h0_2b_isolated_verification.py::test_group3_windows_junction_rejected_in_verification_workspace`; `tests/test_h0_2b_isolated_verification.py::test_group10_check_timeout_multicheck_dedup_nested_reserved_and_primary_cleanup` |
 | **Detecção de alteração direta no oráculo (`self_modified_oracle`), deduplicação case-insensitive e short-circuit `ESCALATE`** | `H0.2b` | `detect_self_modified_oracle`, `TRUSTED_CHECK_PATHS`, `TRUSTED_CHECK_FILENAMES` | `tests/test_h0_2b_isolated_verification.py::test_group5_self_modified_oracle_short_circuits_checks_and_escalates`; `tests/test_h0_2b_isolated_verification.py::test_group10_check_timeout_multicheck_dedup_nested_reserved_and_primary_cleanup` |
-| **Persistência SQLite v21, bloqueio na integração e distinção no feedback operacional** | `H0.2b` | `WorkspaceIntegrationService._validate_execution_and_patch`, `OperationalFeedbackService.build_feedback_draft` | `tests/test_h0_2b_isolated_verification.py::test_group6_persistence_roundtrip_legacy_contradictory_and_integration_block`; `tests/test_h0_2b_isolated_verification.py::test_group8_operational_feedback_distinguishes_scope_and_oracle_violations` |
+| **Persistência SQLite v22 (`primary_cleanup_status`), bloqueio na integração e distinção no feedback operacional** | `H0.2b` / `Onda 1C` | `WorkspaceIntegrationService._validate_execution_and_patch`, `OperationalFeedbackService.build_feedback_draft`, `CockpitRepository._row_to_mission_execution` | `tests/test_h0_2b_isolated_verification.py::test_group6_persistence_roundtrip_legacy_contradictory_and_integration_block`; `tests/test_h0_2b_isolated_verification.py::test_group8_operational_feedback_distinguishes_scope_and_oracle_violations`; `tests/test_wave1c_primary_cleanup_persistence.py` |
 | **Classificação `GovernanceVerdict` fail-closed, contratos de comando e ciclo `PENDING -> VERIFIED/FAILED`** | `H0.2b` | `GovernanceVerdict`, `classify_interrupted_verdict`, `MissionExecutionRecord._validate_governance_verdict`, `MissionExecutorService.execute_envelope` | `tests/test_h0_2b_isolated_verification.py::test_group4_timeout_unconfirmed_cleanup_and_command_contracts`; `tests/test_h0_2b_isolated_verification.py::test_group9_verdict_precedence_for_pre_post_hook_failures_and_checks`; `tests/test_h0_2b_isolated_verification.py::test_group10_check_timeout_multicheck_dedup_nested_reserved_and_primary_cleanup`; `tests/test_h0_2b_isolated_verification.py::test_o6_regression_lifecycle_pending_in_hook_then_verified_in_runner` |
 
 ---
@@ -67,15 +67,9 @@ Este documento consolida o estado técnico da fundação de engenharia **H0** do
 ## E. Risco residual aceito nesta fase
 
 1. **`H0.0` — Bind/listen em loopback (`127.0.0.1:0`):** o isolamento de rede em AppContainer 0-capability bloqueia rede externa, mas não deve ser apresentado como ausência absoluta de qualquer comunicação local em loopback.
-2. **`H0.2b` — Persistência SQLite em `PRAGMA user_version = 21` sem coluna `primary_cleanup_status`:**
-   - O schema v21 ([database/schema.sql](../database/schema.sql)) e `CockpitRepository._row_to_mission_execution` ([store.py](../src/cockpit/repositories/store.py)) não possuem coluna dedicada para `primary_cleanup_status`.
-   - A migração `user_version = 22` foi conscientemente adiada antes do experimento H1 para evitar risco desnecessário ao banco e ao experimento.
-
-| Situação | Comportamento |
-|---|---|
-| Falha isolada de cleanup do AC1 | `VERIFY` reconstruído |
-| Falha de cleanup do AC1 + outra violação determinística | `VERIFY` em memória; pode reconstruir `DENY` após reload |
-| Migração v22 | Adiada conscientemente nesta fase |
+2. **Onda 1C (`AUD-005`) — Persistência de `primary_cleanup_status` em SQLite `v22` (`PRAGMA user_version = 22`):**
+   - A migração `022_primary_cleanup_status.sql` ([022_primary_cleanup_status.sql](../database/migrations/022_primary_cleanup_status.sql)) e [schema.sql](../database/schema.sql) adicionaram `primary_cleanup_status TEXT NULL CHECK (primary_cleanup_status IS NULL OR primary_cleanup_status IN ('verified', 'failed'))` em `mission_executions`.
+   - `CockpitRepository._row_to_mission_execution` ([store.py](../src/cockpit/repositories/store.py)) persiste e reconstrói `primary_cleanup_status` após restart: falhas de limpeza primária (`"failed"`) classificam `GovernanceVerdict.VERIFY` mesmo quando coexistem com violação determinística, `"verified"` preserva `DENY` quando aplicável, e registros legados com `NULL` mantêm compatibilidade retroativa.
 
 ---
 
