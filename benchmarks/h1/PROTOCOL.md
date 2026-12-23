@@ -1,9 +1,9 @@
-# Protocolo Pré-Registrado — Experimento Empírico A/B da H1 (`h1-v1.2`)
+# Protocolo Pré-Registrado — Experimento Empírico A/B da H1 (`h1-v1.3`)
 
 ## 1. Parâmetros Congelados
-- **`protocol_version`:** `h1-v1.2`
+- **`protocol_version`:** `h1-v1.3`
 - **`base_sha`:** `f7b71d94c670dc3b573e82058273bfbb2a4a41eb` (`main`)
-- **Modelo congelado:** `google/gemini-3.5-flash-lite` (executado via `opencode v2.3.0`)
+- **Modelo congelado:** `openrouter/anthropic/claude-sonnet-5.6` (executado via `opencode v2.3.0`)
 - **MCP:** explicitamente **desligado** em ambos os braços (`{"mcp": {}}` em `opencode.json` isolado por XDG)
 - **Ordem alternada das 5 tarefas (10 execuções):**
   - `T1` (Simples — 1 arquivo): `Sem Cockpit` → `Com Cockpit`
@@ -43,3 +43,6 @@ A avaliação exige **exatamente 10 execuções válidas** (5 pares completos `T
   - Na sonda diagnóstica multi-step (~15k tokens de contexto em `%TEMP%`), `groq/openai/gpt-oss-120b` falhou com `Request too large`.
   - Na mesma sonda de 4 passos, `google/gemini-3.5-flash-lite` concluiu em `18,27s` (`retry_count=0`, `test_passed=True`, `tokens_in=21155`, `cache_read=35895`, `cost=$0.007696`).
 - **`h1-v1.2` (higiene de infraestrutura no `runner.py`):** ignora artefatos efêmeros não rastreados (`.pytest_cache`, `.ruff_cache`, `__pycache__`, `*.pyc`, `data/cockpit.db*`) em `check_workspace_scope`, adiciona `PYTHONDONTWRITEBYTECODE=1`, limpeza `onexc` para read-only em `%TEMP%` e sanitização de caminhos Windows com barras escapadas/duplas.
+- **`h1-v1.3` (hardening do runner e troca para OpenRouter pago `openrouter/anthropic/claude-sonnet-5.6`):**
+  - Hardening do runner: passagem segura de prompt via `--file` + `--`, captura sanitizada de `stderr`/NDJSON com redaction de `sk-or-v1-*`, parada imediata em `process_error`/`timeout` sem inflar `rework_rounds` e allowlist estrita de provedor com suporte a `openrouter`.
+  - Troca de provedor/modelo após erro explícito retornado pela API do Google no dry-check de `T1` (`limit: 250000, model: gemini-3.5-flash-lite, description: Generate content input tokens per minute limit exceeded on Free Tier`; volume acumulado observado de `330.535` tokens em 12 passos), antes de qualquer dado pareado válido da H1 (`runs: []`).

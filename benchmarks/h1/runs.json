@@ -1,8 +1,8 @@
 {
   "experiment": "H1",
-  "protocol_version": "h1-v1.2",
+  "protocol_version": "h1-v1.3",
   "base_sha": "f7b71d94c670dc3b573e82058273bfbb2a4a41eb",
-  "model": "google/gemini-3.5-flash-lite",
+  "model": "openrouter/anthropic/claude-sonnet-5.6",
   "mcp_enabled": false,
   "formula": "actual_tokens = input_uncached + cache_write + output + reasoning",
   "max_rework_rounds": 2,
