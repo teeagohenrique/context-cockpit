@@ -25,8 +25,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 BASE_SHA = "f7b71d94c670dc3b573e82058273bfbb2a4a41eb"
-PROTOCOL_VERSION = "h1-v1.2"
-FROZEN_MODEL = "google/gemini-3.5-flash-lite"
+PROTOCOL_VERSION = "h1-v1.3"
+FROZEN_MODEL = "openrouter/anthropic/claude-sonnet-5.6"
 DEFAULT_PROJECT_ID = "prj_ced2e27d0084"
 MAX_REWORK_ROUNDS = 2
 DEFAULT_TIMEOUT_SECONDS = 300
@@ -104,6 +104,9 @@ _WIN_USER_PATH_RE = re.compile(
     r"(?:[A-Za-z]:)?(?:\\+|/+)Users(?:\\+|/+)[^\s\"'`]+", re.IGNORECASE
 )
 _POSIX_HOME_RE = re.compile(r"/(?:home|Users)/[^\s\"'`]+")
+_SECRET_KEY_RE = re.compile(
+    r"\b(?:sk-or-v1-[A-Za-z0-9_\-]+|AIza[A-Za-z0-9_\-]+|gsk_[A-Za-z0-9_\-]+|sk-[A-Za-z0-9_\-]+)"
+)
 
 
 def _utc_now_iso() -> str:
@@ -136,9 +139,36 @@ def _sha256_file(path: Path) -> str:
 
 
 def sanitize_text(text: str) -> str:
-    """Remove caminhos locais de usuário antes de persistir saídas."""
+    """Remove caminhos locais de usuário e segredos antes de persistir saídas."""
     cleaned = _WIN_USER_PATH_RE.sub("<USER_PATH>", text)
-    return _POSIX_HOME_RE.sub("<USER_PATH>", cleaned)
+    cleaned = _POSIX_HOME_RE.sub("<USER_PATH>", cleaned)
+    return _SECRET_KEY_RE.sub("<REDACTED_KEY>", cleaned)
+
+
+def _extract_error_detail(returncode: int, stdout: str, stderr: str) -> str:
+    parts: list[str] = []
+    last_err = ""
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            ev = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(ev, dict) and ev.get("type") == "error":
+            err_obj = ev.get("error")
+            if isinstance(err_obj, dict):
+                last_err = str(err_obj.get("message") or err_obj)
+            else:
+                last_err = str(err_obj)
+    if last_err:
+        parts.append(f"ndjson_error={last_err}")
+    stderr_lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
+    if stderr_lines:
+        parts.append("stderr=" + " | ".join(stderr_lines[-3:]))
+    detail = sanitize_text("; ".join(parts))[:500]
+    return f"exit_code={returncode}: {detail}" if detail else f"exit_code={returncode}"
 
 
 @dataclass(frozen=True)
@@ -456,11 +486,24 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _extract_google_secret_readonly() -> str:
-    """Lê a credencial Google em modo estritamente read-only sem imprimir segredos."""
-    env_key = os.environ.get("GOOGLE_GENERATIVE_AI_API_KEY", "").strip()
-    if env_key:
-        return env_key
+_PROVIDER_ENV_ALLOWLIST: dict[str, tuple[str, ...]] = {
+    "google": ("GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY",),
+}
+
+
+def _resolve_provider_credential(model: str) -> tuple[str, str]:
+    """Resolve credencial estritamente pela allowlist do provedor sem vazar outras chaves."""
+    provider = model.split("/", 1)[0].strip().lower() if "/" in model else ""
+    allowed_keys = _PROVIDER_ENV_ALLOWLIST.get(provider)
+    if not allowed_keys:
+        raise RuntimeError(f"Provedor não suportado pela allowlist H1: {provider!r}.")
+
+    for key in allowed_keys:
+        val = os.environ.get(key, "").strip()
+        if val:
+            return key, val
+
     candidates = []
     user_profile = os.environ.get("USERPROFILE", "").strip()
     if user_profile:
@@ -475,8 +518,9 @@ def _extract_google_secret_readonly() -> str:
             sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         ) as conn:
             row = conn.execute(
-                "SELECT value FROM credential WHERE integration_id='google' AND active=1 "
-                "ORDER BY time_updated DESC LIMIT 1"
+                "SELECT value FROM credential WHERE integration_id=? AND active=1 "
+                "ORDER BY time_updated DESC LIMIT 1",
+                (provider,),
             ).fetchone()
             if row and isinstance(row[0], str) and row[0].strip():
                 val = row[0].strip()
@@ -485,9 +529,11 @@ def _extract_google_secret_readonly() -> str:
                     for field in ("key", "apiKey", "token"):
                         cand = parsed.get(field)
                         if isinstance(cand, str) and cand.strip():
-                            return cand.strip()
-                return val
-    raise RuntimeError("Credencial Google não encontrada em ambiente nem em opencode.db.")
+                            return allowed_keys[0], cand.strip()
+                return allowed_keys[0], val
+    raise RuntimeError(
+        f"Credencial para provedor {provider!r} não encontrada em ambiente nem em opencode.db."
+    )
 
 
 def _prepare_clean_workspace(repo_root: Path, dest_dir: Path) -> None:
@@ -641,6 +687,7 @@ def _run_opencode_agent(
     prompt_text: str,
     model: str,
     timeout_seconds: int,
+    round_idx: int = 0,
 ) -> AgentProcessResult:
     for sub in ("data/opencode", "config/opencode", "cache", "state", "tmp", "localappdata"):
         (xdg_dir / sub).mkdir(parents=True, exist_ok=True)
@@ -648,11 +695,14 @@ def _run_opencode_agent(
         json.dumps({"mcp": {}}, indent=2),
         encoding="utf-8",
     )
+    prompt_file = xdg_dir / f"prompt_round_{round_idx}.md"
+    prompt_file.write_text(prompt_text, encoding="utf-8")
     env = {
         k: os.environ[k]
         for k in ("PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC", "WINDIR")
         if k in os.environ
     }
+    cred_key, cred_val = _resolve_provider_credential(model)
     env.update(
         {
             "USERPROFILE": str(xdg_dir),
@@ -665,7 +715,7 @@ def _run_opencode_agent(
             "TEMP": str(xdg_dir / "tmp"),
             "TMP": str(xdg_dir / "tmp"),
             "PYTHONDONTWRITEBYTECODE": "1",
-            "GOOGLE_GENERATIVE_AI_API_KEY": _extract_google_secret_readonly(),
+            cred_key: cred_val,
         }
     )
     t0 = time.monotonic()
@@ -680,7 +730,10 @@ def _run_opencode_agent(
                 "--archived",
                 "--model",
                 model,
-                prompt_text,
+                "--file",
+                str(prompt_file),
+                "--",
+                "Execute the task described in the attached file in this workspace.",
             ],
             cwd=str(workspace_dir),
             env=env,
@@ -699,7 +752,9 @@ def _run_opencode_agent(
             stdout=res.stdout,
             stderr=res.stderr,
             elapsed_sec=elapsed,
-            error_message="" if res.returncode == 0 else f"exit_code={res.returncode}",
+            error_message=(
+                "" if res.returncode == 0 else _extract_error_detail(res.returncode, res.stdout, res.stderr)
+            ),
         )
     except subprocess.TimeoutExpired as exc:
         elapsed = round(time.monotonic() - t0, 3)
@@ -893,6 +948,7 @@ def execute_single_run(
                 prompt_text=prompt_to_send,
                 model=model,
                 timeout_seconds=timeout_seconds,
+                round_idx=round_idx,
             )
             total_agent_sec += proc.elapsed_sec
 
@@ -932,13 +988,7 @@ def execute_single_run(
                 succeeded = False
                 error_detail = proc.error_message
                 rework_rounds = round_idx
-                if proc.status in ("timeout", "startup_error"):
-                    break
-                last_feedback = f"opencode failed with {proc.error_message}"
-                if round_idx >= MAX_REWORK_ROUNDS:
-                    break
-                rework_rounds = round_idx + 1
-                continue
+                break
 
             ok, feedback, pytest_rc, ruff_rc = _verify_workspace(
                 repo_root=repo_root,

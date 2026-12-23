@@ -341,7 +341,7 @@ def test_timeout_persists_record_and_cleans_temp(
 
     # _run_opencode_agent catches TimeoutExpired internally, so test _run_opencode_agent directly too:
     monkeypatch.setattr(runner.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd=["opencode"], timeout=5)))
-    monkeypatch.setattr(runner, "_extract_google_secret_readonly", lambda: "fake")
+    monkeypatch.setattr(runner, "_resolve_provider_credential", lambda m: ("OPENROUTER_API_KEY", "fake"))
     rec = execute_single_run(repo_root=repo, task_id="T1", arm="without_cockpit", timeout_seconds=5, runs_path=runs_path)
     assert rec["run_status"] == "timeout"
     assert rec["task_succeeded"] is False
@@ -543,3 +543,136 @@ def test_sanitize_text_redacts_escaped_and_forward_slash_win_user_paths() -> Non
     assert "alice" not in sanitized
     assert "Users" not in sanitized
     assert sanitized.count("<USER_PATH>") == 3
+
+
+def test_run_opencode_agent_passes_prompt_via_file_and_double_dash(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ws = tmp_path / "ws"
+    xdg = tmp_path / "xdg"
+    ws.mkdir()
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner, "_resolve_provider_credential", lambda m: ("OPENROUTER_API_KEY", "fake"))
+    long_prompt = "X" * 5000
+    res = runner._run_opencode_agent(
+        workspace_dir=ws,
+        xdg_dir=xdg,
+        prompt_text=long_prompt,
+        model="google/gemini-3.5-flash-lite",
+        timeout_seconds=30,
+        round_idx=1,
+    )
+    assert res.status == "completed"
+    cmd = captured["cmd"]
+    assert "--file" in cmd
+    assert "--" in cmd
+    file_arg = Path(cmd[cmd.index("--file") + 1])
+    assert file_arg.parent == xdg
+    assert file_arg.name == "prompt_round_1.md"
+    assert file_arg.read_text(encoding="utf-8") == long_prompt
+    assert long_prompt not in " ".join(cmd)
+
+
+def test_run_opencode_agent_captures_sanitized_stderr_and_ndjson_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ws = tmp_path / "ws"
+    xdg = tmp_path / "xdg"
+    ws.mkdir()
+    ndjson_err = json.dumps({"type": "error", "error": {"message": "API fail AIzaSyDummyKey123456"}})
+    stderr_txt = r"Error at C:\Users\alice\secret.txt with gsk_DummyToken999"
+
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout=ndjson_err, stderr=stderr_txt),
+    )
+    monkeypatch.setattr(runner, "_resolve_provider_credential", lambda m: ("OPENROUTER_API_KEY", "fake"))
+    res = runner._run_opencode_agent(
+        workspace_dir=ws,
+        xdg_dir=xdg,
+        prompt_text="hi",
+        model="google/gemini-3.5-flash-lite",
+        timeout_seconds=30,
+    )
+    assert res.status == "process_error"
+    assert "exit_code=1:" in res.error_message
+    assert "AIzaSyDummyKey123456" not in res.error_message
+    assert "gsk_DummyToken999" not in res.error_message
+    assert "alice" not in res.error_message
+    assert "<REDACTED_KEY>" in res.error_message
+    assert "<USER_PATH>" in res.error_message
+
+
+def test_execute_single_run_stops_immediately_on_process_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo, runs_path = _setup_fake_repo(tmp_path)
+    _install_common_stubs(monkeypatch, tmp_path, repo)
+    calls = 0
+
+    def fail_once(**kw: Any) -> AgentProcessResult:
+        nonlocal calls
+        calls += 1
+        return AgentProcessResult(
+            status="process_error",
+            returncode=1,
+            stdout="",
+            stderr="fatal error",
+            elapsed_sec=0.1,
+            error_message="exit_code=1: stderr=fatal error",
+        )
+
+    monkeypatch.setattr(runner, "_run_opencode_agent", fail_once)
+    rec = execute_single_run(repo_root=repo, task_id="T1", arm="without_cockpit", runs_path=runs_path)
+    assert calls == 1
+    assert rec["rework_rounds"] == 0
+    assert rec["run_status"] == "process_error"
+    assert rec["error_detail"] == "exit_code=1: stderr=fatal error"
+
+
+def test_openrouter_credential_isolated_without_leaking_other_keys(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ws = tmp_path / "ws"
+    xdg = tmp_path / "xdg"
+    ws.mkdir()
+    captured_env: dict[str, str] = {}
+
+    def fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        captured_env.update(kw["env"])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-dummy-test-value")
+    monkeypatch.setenv("GOOGLE_GENERATIVE_AI_API_KEY", "AIzaDummyGoogleLeakCheck")
+    monkeypatch.setenv("UNRELATED_SECRET_TOKEN", "should-not-leak")
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    res = runner._run_opencode_agent(
+        workspace_dir=ws,
+        xdg_dir=xdg,
+        prompt_text="hi",
+        model="openrouter/anthropic/claude-sonnet-5.6",
+        timeout_seconds=30,
+    )
+    assert res.status == "completed"
+    assert captured_env.get("OPENROUTER_API_KEY") == "sk-or-v1-dummy-test-value"
+    assert "GOOGLE_GENERATIVE_AI_API_KEY" not in captured_env
+    assert "UNRELATED_SECRET_TOKEN" not in captured_env
+
+
+def test_disallowed_provider_fails_closed() -> None:
+    with pytest.raises(RuntimeError, match="allowlist"):
+        runner._resolve_provider_credential("anthropic/claude-sonnet-5.6")
+
+
+def test_sanitize_text_redacts_openrouter_key() -> None:
+    sanitized = runner.sanitize_text("Authorization failed with sk-or-v1-abc123_XYZ")
+    assert "sk-or-v1-abc123_XYZ" not in sanitized
+    assert "<REDACTED_KEY>" in sanitized
