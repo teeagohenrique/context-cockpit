@@ -245,12 +245,16 @@ def test_parse_multistep_ndjson_fail_closed_on_malformed_negative_bool_or_invali
     bad_cost = json.dumps(
         {"type": "step_finish", "part": {"cost": -0.1, "tokens": {"input": 5, "output": 5}}}
     )
-    assert parse_multistep_ndjson(bad_cost).tokens_source == "UNAVAILABLE"
+    bad_cost_res = parse_multistep_ndjson(bad_cost)
+    assert bad_cost_res.cost_source == "UNAVAILABLE"
+    assert bad_cost_res.cost_usd is None
 
     bool_cost = json.dumps(
         {"type": "step_finish", "part": {"cost": True, "tokens": {"input": 5, "output": 5}}}
     )
-    assert parse_multistep_ndjson(bool_cost).tokens_source == "UNAVAILABLE"
+    bool_cost_res = parse_multistep_ndjson(bool_cost)
+    assert bool_cost_res.cost_source == "UNAVAILABLE"
+    assert bool_cost_res.cost_usd is None
 
 
 # --- C, D, E: Processo, Escopo, Timeout, Interrupção, SQLite copy e Limpeza ---
@@ -676,3 +680,256 @@ def test_sanitize_text_redacts_openrouter_key() -> None:
     sanitized = runner.sanitize_text("Authorization failed with sk-or-v1-abc123_XYZ")
     assert "sk-or-v1-abc123_XYZ" not in sanitized
     assert "<REDACTED_KEY>" in sanitized
+
+
+# --- H1 v1.4: Integração real, isolamento de imports, telemetria e diagnóstico pytest ---
+
+
+def test_compile_cockpit_context_real_integration_no_mock(tmp_path: Path) -> None:
+    real_repo_root = Path(__file__).resolve().parents[2]
+    sys_path_before = list(sys.path)
+    sys.path.insert(0, str(real_repo_root / "src"))
+    try:
+        from cockpit.domain.enums import ContextItemType, LifecycleState, VerificationState
+        from cockpit.domain.models import ContextItem, Decision, Project, Stage
+        from cockpit.repositories.database import Database
+        from cockpit.repositories.store import CockpitRepository
+
+        fake_repo = tmp_path / "fake_repo"
+        (fake_repo / "data").mkdir(parents=True)
+        src_db = fake_repo / "data" / "cockpit.db"
+        db = Database(src_db)
+        repo = CockpitRepository(db)
+        repo.create_project(Project(id="prj_test", name="Proj Real", north_star="Safety"))
+        repo.create_stage(
+            Stage(
+                id="stg_test",
+                project_id="prj_test",
+                title="Stage Real H1",
+                objective="Testar compilação real",
+                scope=["src/cockpit/"],
+            )
+        )
+        repo.create_decision(
+            Decision(
+                id="dec_test",
+                project_id="prj_test",
+                stage_id="stg_test",
+                statement="Manter fail-closed",
+                rationale="Segurança",
+                lifecycle_state=LifecycleState.APPROVED,
+                verification_state=VerificationState.VERIFIED,
+                mandatory=True,
+            )
+        )
+        repo.create_context_item(
+            ContextItem(
+                id="ctx_test",
+                project_id="prj_test",
+                stage_id="stg_test",
+                item_type=ContextItemType.HARD_FACT,
+                title="Fato Real",
+                payload={"rule": "deterministic"},
+                lifecycle_state=LifecycleState.APPROVED,
+                verification_state=VerificationState.VERIFIED,
+                mandatory=True,
+            )
+        )
+        del repo, db
+    finally:
+        for k in [m for m in list(sys.modules) if m == "cockpit" or m.startswith("cockpit.")]:
+            sys.modules.pop(k, None)
+        sys.path[:] = sys_path_before
+
+    db_copy = tmp_path / "copy" / "cockpit_copy.db"
+    db_copy.parent.mkdir()
+    md, elapsed, meta = runner._compile_cockpit_context(
+        repo_root=fake_repo,
+        workspace_dir=real_repo_root,
+        db_copy=db_copy,
+        project_id="prj_test",
+    )
+    assert sys.path == sys_path_before
+    assert elapsed >= 0.0
+    assert "Stage Real H1" in md
+    assert "Manter fail-closed" in md
+    assert meta["compile_status"] == "ok"
+    assert meta["selected_stage_id"] == "stg_test"
+    assert meta["selected_stage_title"] == "Stage Real H1"
+    db_copy.unlink()
+    assert not db_copy.exists()
+
+
+def _write_fake_cockpit_ws(ws_dir: Path, marker: str, *, fail_compile: bool = False) -> None:
+    pkg = ws_dir / "src" / "cockpit"
+    for sub in ("domain", "repositories", "services"):
+        (pkg / sub).mkdir(parents=True, exist_ok=True)
+        (pkg / sub / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "domain" / "enums.py").write_text(
+        "from enum import StrEnum\n"
+        "class RouteType(StrEnum):\n    FOCUS = 'focus'\n"
+        "class ServiceStatus(StrEnum):\n    OK = 'ok'\n    BLOCKED = 'blocked'\n",
+        encoding="utf-8",
+    )
+    (pkg / "repositories" / "database.py").write_text(
+        "class Database:\n    def __init__(self, p): self.p = p\n",
+        encoding="utf-8",
+    )
+    (pkg / "repositories" / "store.py").write_text(
+        "class _Stage:\n"
+        "    def __init__(self): self.id = 'stg_1'; self.title = 'T'\n"
+        "class CockpitRepository:\n"
+        "    def __init__(self, db): self.db = db\n"
+        "    def list_stages(self, pid): return [_Stage()]\n",
+        encoding="utf-8",
+    )
+    status_val = "ServiceStatus.BLOCKED" if fail_compile else "ServiceStatus.OK"
+    (pkg / "services" / "compiler.py").write_text(
+        "from cockpit.domain.enums import ServiceStatus\n"
+        "class _Res:\n"
+        f"    status = {status_val}\n"
+        f"    markdown_render = 'MD_{marker}'\n"
+        "    estimated_tokens = 10\n"
+        "    content_hash = 'sha256:x'\n"
+        "    blocking_reasons = ['blocked']\n"
+        "class ContextCompiler:\n"
+        "    def __init__(self, repo): pass\n"
+        "    def compile_route(self, stg, route, budget): return _Res()\n",
+        encoding="utf-8",
+    )
+
+
+def test_compile_cockpit_context_isolates_two_workspaces_and_restores_sys_path(
+    tmp_path: Path,
+) -> None:
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "data").mkdir(parents=True)
+    # Create valid minimal sqlite file for PRAGMA user_version
+    conn = sqlite3.connect(fake_repo / "data" / "cockpit.db")
+    conn.execute("PRAGMA user_version = 21")
+    conn.commit()
+    conn.close()
+
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    ws_err = tmp_path / "ws_err"
+    _write_fake_cockpit_ws(ws1, "WS1")
+    _write_fake_cockpit_ws(ws2, "WS2")
+    _write_fake_cockpit_ws(ws_err, "ERR", fail_compile=True)
+
+    orig_path = list(sys.path)
+    md1, _, _ = runner._compile_cockpit_context(
+        repo_root=fake_repo, workspace_dir=ws1, db_copy=tmp_path / "c1.db", project_id="p"
+    )
+    assert md1 == "MD_WS1"
+    assert sys.path == orig_path
+
+    md2, _, _ = runner._compile_cockpit_context(
+        repo_root=fake_repo, workspace_dir=ws2, db_copy=tmp_path / "c2.db", project_id="p"
+    )
+    assert md2 == "MD_WS2"
+    assert sys.path == orig_path
+
+    with pytest.raises(RuntimeError, match="Compilação rejeitada"):
+        runner._compile_cockpit_context(
+            repo_root=fake_repo, workspace_dir=ws_err, db_copy=tmp_path / "ce.db", project_id="p"
+        )
+    assert sys.path == orig_path
+
+
+def test_telemetry_independent_classification_and_explicit_zero_cost() -> None:
+    # Tokens válidos + custo ausente
+    tok_only = parse_multistep_ndjson(
+        json.dumps({"type": "step_finish", "part": {"tokens": {"input": 10, "output": 5}}})
+    )
+    assert tok_only.tokens_source == "PROVIDER_REPORTED"
+    assert tok_only.actual_tokens == 15
+    assert tok_only.cost_source == "UNAVAILABLE"
+    assert tok_only.cost_usd is None
+
+    # Custo válido + tokens ausentes
+    cost_only = parse_multistep_ndjson(
+        json.dumps({"type": "step_finish", "part": {"cost": 0.02}})
+    )
+    assert cost_only.tokens_source == "UNAVAILABLE"
+    assert cost_only.actual_tokens is None
+    assert cost_only.cost_source == "PROVIDER_REPORTED"
+    assert cost_only.cost_usd == 0.02
+
+    # Custo explicitamente zero + tokens válidos
+    zero_cost = parse_multistep_ndjson(
+        json.dumps(
+            {
+                "type": "step_finish",
+                "part": {"cost": 0.0, "tokens": {"input": 8, "output": 2}},
+            }
+        )
+    )
+    assert zero_cost.tokens_source == "PROVIDER_REPORTED"
+    assert zero_cost.cost_source == "PROVIDER_REPORTED"
+    assert zero_cost.cost_usd == 0.0
+
+
+def test_startup_error_marks_telemetry_unavailable_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo, runs_path = _setup_fake_repo(tmp_path)
+    temp_root = _install_common_stubs(monkeypatch, tmp_path, repo)
+
+    def boom(**kw: Any) -> tuple[str, float, dict[str, Any]]:
+        raise ImportError("cannot import ContextCompiler")
+
+    monkeypatch.setattr(runner, "_compile_cockpit_context", boom)
+    rec = execute_single_run(
+        repo_root=repo, task_id="T1", arm="with_cockpit", runs_path=runs_path
+    )
+    assert rec["run_status"] == "startup_error"
+    assert rec["tokens_source"] == "UNAVAILABLE"
+    assert rec["cost_source"] == "UNAVAILABLE"
+    assert rec["actual_tokens"] is None
+    assert rec["cost_usd"] is None
+    assert rec["step_count"] == 0
+    assert rec["cleanup_verified"] is True
+    assert list((temp_root / "h1-runs").iterdir()) == []
+
+
+def test_execution_exception_persists_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo, runs_path = _setup_fake_repo(tmp_path)
+    temp_root = _install_common_stubs(monkeypatch, tmp_path, repo)
+
+    def explode(**kw: Any) -> AgentProcessResult:
+        raise RuntimeError(r"Crash at C:\Users\alice\x with sk-or-v1-secret123")
+
+    monkeypatch.setattr(runner, "_run_opencode_agent", explode)
+    rec = execute_single_run(
+        repo_root=repo, task_id="T1", arm="without_cockpit", runs_path=runs_path
+    )
+    assert rec["run_status"] == "startup_error"
+    assert rec["tokens_source"] == "UNAVAILABLE"
+    assert rec["cost_source"] == "UNAVAILABLE"
+    assert "alice" not in rec["error_detail"]
+    assert "sk-or-v1-secret123" not in rec["error_detail"]
+    assert rec["cleanup_verified"] is True
+    assert list((temp_root / "h1-runs").iterdir()) == []
+
+
+def test_parse_pytest_diagnostics_covers_rc_0_1_2_and_sanitization() -> None:
+    d0 = runner._parse_pytest_diagnostics(0, "5 passed in 0.1s", "")
+    assert d0["pytest_outcome"] == "passed"
+    assert d0["pytest_collected_count"] == 5
+
+    d1 = runner._parse_pytest_diagnostics(1, "collected 3 items\n1 failed, 2 passed", "")
+    assert d1["pytest_outcome"] == "test_failed"
+    assert d1["pytest_collected_count"] == 3
+
+    d2 = runner._parse_pytest_diagnostics(
+        2,
+        r"ERROR collecting C:\Users\alice\test_oracle.py sk-or-v1-abc123",
+        "Interrupted: 1 error during collection",
+    )
+    assert d2["pytest_outcome"] == "collection_or_usage_error"
+    assert "alice" not in d2["pytest_summary"]
+    assert "sk-or-v1-abc123" not in d2["pytest_summary"]

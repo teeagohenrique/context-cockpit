@@ -1,7 +1,7 @@
-# Protocolo Pré-Registrado — Experimento Empírico A/B da H1 (`h1-v1.3`)
+# Protocolo Pré-Registrado — Experimento Empírico A/B da H1 (`h1-v1.4`)
 
 ## 1. Parâmetros Congelados
-- **`protocol_version`:** `h1-v1.3`
+- **`protocol_version`:** `h1-v1.4`
 - **`base_sha`:** `f7b71d94c670dc3b573e82058273bfbb2a4a41eb` (`main`)
 - **Modelo congelado:** `openrouter/anthropic/claude-sonnet-5.6` (executado via `opencode v2.3.0`)
 - **MCP:** explicitamente **desligado** em ambos os braços (`{"mcp": {}}` em `opencode.json` isolado por XDG)
@@ -46,3 +46,10 @@ A avaliação exige **exatamente 10 execuções válidas** (5 pares completos `T
 - **`h1-v1.3` (hardening do runner e troca para OpenRouter pago `openrouter/anthropic/claude-sonnet-5.6`):**
   - Hardening do runner: passagem segura de prompt via `--file` + `--`, captura sanitizada de `stderr`/NDJSON com redaction de `sk-or-v1-*`, parada imediata em `process_error`/`timeout` sem inflar `rework_rounds` e allowlist estrita de provedor com suporte a `openrouter`.
   - Troca de provedor/modelo após erro explícito retornado pela API do Google no dry-check de `T1` (`limit: 250000, model: gemini-3.5-flash-lite, description: Generate content input tokens per minute limit exceeded on Free Tier`; volume acumulado observado de `330.535` tokens em 12 passos), antes de qualquer dado pareado válido da H1 (`runs: []`).
+- **`h1-v1.4` (correção de `ContextCompiler`, isolamento de imports e telemetria fail-closed):**
+  - A coleta `h1-v1.3` foi interrompida com 2 registros (`run_ff5c9ca603b2`, `run_7e43189a6d82`), `0` pares válidos e veredito `INCONCLUSIVO`, preservada em `benchmarks/h1/archive/runs_h1_v1_3_aborted.json`.
+  - `_compile_cockpit_context()` corrigido para `ContextCompiler(repo).compile_route(stages[0].id, RouteType.FOCUS, 8000)` + `markdown_render` + validação de `ServiceStatus.OK`, com isolamento de `sys.path` e `sys.modules` (`cockpit.*`).
+  - Telemetria inicializada em `UNAVAILABLE` para `tokens_source` e `cost_source` (classificação independente; custo explícito `0.0` permanece `PROVIDER_REPORTED`).
+  - Estratégia de Stage determinística preservada (`list_stages(project_id)[0]`), registrando `selected_stage_id` e `selected_stage_title`; limitação metodológica: a primeira Stage histórica de `prj_ced2e27d0084` não garante relevância semântica idêntica para todas as tarefas `T1..T5`.
+  - Distinção explícita: `base_sha` (`f7b71d94c670dc3b573e82058273bfbb2a4a41eb`) permanece o baseline congelado do código de produto, distinto do `HEAD` de integração em `main`.
+  - `h1-v1.4` inicia amostra limpa (`runs: []`) sem reutilizar os registros arquivados de `h1-v1.3`.

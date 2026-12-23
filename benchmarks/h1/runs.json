@@ -1,6 +1,6 @@
 {
   "experiment": "H1",
-  "protocol_version": "h1-v1.3",
+  "protocol_version": "h1-v1.4",
   "base_sha": "f7b71d94c670dc3b573e82058273bfbb2a4a41eb",
   "model": "openrouter/anthropic/claude-sonnet-5.6",
   "mcp_enabled": false,
