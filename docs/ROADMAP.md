@@ -1024,9 +1024,9 @@ O registro técnico completo sobre otimização de contexto, destilação determ
 
 ### 21.1. Sequência congelada até o Experimento H1
 
-1. Consolidação documental da **H0** (este registro e [H0_GARANTIAS_E_LIMITACOES.md](H0_GARANTIAS_E_LIMITACOES.md)).
-2. Validação de compatibilidade com **Python 3.13** em CI/Linux.
-3. Demonstração vertical ponta a ponta do fluxo operacional integrado.
-4. Validação e congelamento dos pré-requisitos experimentais (telemetria real `actual_tokens` e baseline).
+1. **[Concluído]** Consolidação documental da **H0** (este registro e [H0_GARANTIAS_E_LIMITACOES.md](H0_GARANTIAS_E_LIMITACOES.md)).
+2. **[Concluído]** Validação de compatibilidade com **Python 3.13** em CI/Linux.
+3. **[Concluído]** Demonstração vertical ponta a ponta do fluxo operacional integrado (AppContainer #1 + AppContainer #2 `H0.2b` + integração `APPLIED`).
+4. **[Em andamento — próximo passo imediato]** Validação da telemetria real `PROVIDER_REPORTED` concluída (`opencode v2.3.0`, `tokens_in == input_uncached`); falta apenas o congelamento do protocolo/baseline e seleção das 5 tarefas pareadas em `benchmarks/h1/`.
 5. Experimento A/B da **H1**: cinco tarefas reais pareadas (uma simples e quatro multi-arquivo; dez execuções no total).
 6. Análise pós-H1 e eventual formalização da **ADR-021** (Inteligência de Realização).
