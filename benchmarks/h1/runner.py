@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import difflib
+import gc
 import hashlib
 import json
 import math
@@ -25,7 +26,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 BASE_SHA = "f7b71d94c670dc3b573e82058273bfbb2a4a41eb"
-PROTOCOL_VERSION = "h1-v1.3"
+PROTOCOL_VERSION = "h1-v1.4"
 FROZEN_MODEL = "openrouter/anthropic/claude-sonnet-5.6"
 DEFAULT_PROJECT_ID = "prj_ced2e27d0084"
 MAX_REWORK_ROUNDS = 2
@@ -186,11 +187,12 @@ class ParsedNdjsonMetrics:
     total_tokens_with_cache: int | None
     cost_usd: float | None
     step_count: int
+    provider_used: bool = False
     unreported_fields: tuple[str, ...] = ()
     error_reason: str = ""
 
 
-def _unavailable_metrics(reason: str) -> ParsedNdjsonMetrics:
+def _unavailable_metrics(reason: str, *, provider_used: bool = False) -> ParsedNdjsonMetrics:
     return ParsedNdjsonMetrics(
         tokens_source="UNAVAILABLE",
         cost_source="UNAVAILABLE",
@@ -203,12 +205,18 @@ def _unavailable_metrics(reason: str) -> ParsedNdjsonMetrics:
         total_tokens_with_cache=None,
         cost_usd=None,
         step_count=0,
+        provider_used=provider_used,
         error_reason=reason,
     )
 
 
+_UTILIZATION_EVENT_TYPES = frozenset(
+    {"step_start", "step_finish", "text", "reasoning", "tool_use"}
+)
+
+
 def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
-    """Soma todos os ``step_finish`` do NDJSON em modo estritamente fail-closed."""
+    """Soma todos os ``step_finish`` do NDJSON classificando tokens e custo de forma independente."""
     step_count = 0
     total_in = 0
     total_out = 0
@@ -217,11 +225,15 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
     total_reasoning = 0
     total_cost = 0.0
 
+    provider_used = False
     any_cache_read_reported = False
     any_cache_write_reported = False
     any_reasoning_reported = False
+    tokens_invalid = False
+    any_tokens_reported = False
     any_cost_reported = False
     cost_invalid = False
+    tokens_error_reason = ""
     unreported: set[str] = set()
 
     for line in raw_stdout.splitlines():
@@ -231,27 +243,46 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
         try:
             event = json.loads(stripped)
         except json.JSONDecodeError:
-            return _unavailable_metrics("malformed_ndjson_line")
+            return _unavailable_metrics("malformed_ndjson_line", provider_used=provider_used)
         if not isinstance(event, dict):
-            return _unavailable_metrics("non_object_ndjson_event")
-        if event.get("type") != "step_finish":
+            return _unavailable_metrics("non_object_ndjson_event", provider_used=provider_used)
+        ev_type = event.get("type")
+        if ev_type in _UTILIZATION_EVENT_TYPES:
+            provider_used = True
+        if ev_type != "step_finish":
             continue
 
         part = event.get("part")
         if not isinstance(part, dict):
-            return _unavailable_metrics("step_finish_missing_part")
+            return _unavailable_metrics("step_finish_missing_part", provider_used=provider_used)
+
+        if "cost" in part and part["cost"] is not None:
+            if not _is_strict_non_neg_number(part["cost"]):
+                cost_invalid = True
+            else:
+                total_cost += float(part["cost"])
+                any_cost_reported = True
+        else:
+            cost_invalid = True
+
         tokens = part.get("tokens")
         if not isinstance(tokens, dict):
-            return _unavailable_metrics("step_finish_missing_tokens")
+            tokens_invalid = True
+            tokens_error_reason = tokens_error_reason or "step_finish_missing_tokens"
+            continue
 
         inp = tokens.get("input")
         out = tokens.get("output")
         if not _is_strict_non_neg_int(inp) or not _is_strict_non_neg_int(out):
-            return _unavailable_metrics("invalid_input_or_output_tokens")
+            tokens_invalid = True
+            tokens_error_reason = tokens_error_reason or "invalid_input_or_output_tokens"
+            continue
 
         if "reasoning" in tokens and tokens["reasoning"] is not None:
             if not _is_strict_non_neg_int(tokens["reasoning"]):
-                return _unavailable_metrics("invalid_reasoning_tokens")
+                tokens_invalid = True
+                tokens_error_reason = tokens_error_reason or "invalid_reasoning_tokens"
+                continue
             total_reasoning += tokens["reasoning"]
             any_reasoning_reported = True
         else:
@@ -260,17 +291,23 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
         if "cache" in tokens and tokens["cache"] is not None:
             cache = tokens["cache"]
             if not isinstance(cache, dict):
-                return _unavailable_metrics("invalid_cache_object")
+                tokens_invalid = True
+                tokens_error_reason = tokens_error_reason or "invalid_cache_object"
+                continue
             if "read" in cache and cache["read"] is not None:
                 if not _is_strict_non_neg_int(cache["read"]):
-                    return _unavailable_metrics("invalid_cache_read_tokens")
+                    tokens_invalid = True
+                    tokens_error_reason = tokens_error_reason or "invalid_cache_read_tokens"
+                    continue
                 total_cache_read += cache["read"]
                 any_cache_read_reported = True
             else:
                 unreported.add("cache.read")
             if "write" in cache and cache["write"] is not None:
                 if not _is_strict_non_neg_int(cache["write"]):
-                    return _unavailable_metrics("invalid_cache_write_tokens")
+                    tokens_invalid = True
+                    tokens_error_reason = tokens_error_reason or "invalid_cache_write_tokens"
+                    continue
                 total_cache_write += cache["write"]
                 any_cache_write_reported = True
             else:
@@ -278,25 +315,33 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
         else:
             unreported.update({"cache.read", "cache.write"})
 
-        if "cost" in part and part["cost"] is not None:
-            if not _is_strict_non_neg_number(part["cost"]):
-                return _unavailable_metrics("invalid_cost")
-            total_cost += float(part["cost"])
-            any_cost_reported = True
-        else:
-            cost_invalid = True
-
         step_count += 1
+        any_tokens_reported = True
         total_in += inp
         total_out += out
 
-    if step_count == 0:
-        return _unavailable_metrics("no_step_finish_events")
-
-    actual = total_in + total_cache_write + total_out + total_reasoning
     cost_source: Literal["PROVIDER_REPORTED", "UNAVAILABLE"] = (
         "PROVIDER_REPORTED" if (any_cost_reported and not cost_invalid) else "UNAVAILABLE"
     )
+    tokens_ok = any_tokens_reported and not tokens_invalid and step_count > 0
+    if not tokens_ok:
+        return ParsedNdjsonMetrics(
+            tokens_source="UNAVAILABLE",
+            cost_source=cost_source,
+            input_uncached=None,
+            cache_read=None,
+            cache_write=None,
+            output=None,
+            reasoning=None,
+            actual_tokens=None,
+            total_tokens_with_cache=None,
+            cost_usd=round(total_cost, 8) if cost_source == "PROVIDER_REPORTED" else None,
+            step_count=step_count,
+            provider_used=provider_used,
+            error_reason=tokens_error_reason or "no_step_finish_events",
+        )
+
+    actual = total_in + total_cache_write + total_out + total_reasoning
     return ParsedNdjsonMetrics(
         tokens_source="PROVIDER_REPORTED",
         cost_source=cost_source,
@@ -309,6 +354,7 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
         total_tokens_with_cache=actual + total_cache_read,
         cost_usd=round(total_cost, 8) if cost_source == "PROVIDER_REPORTED" else None,
         step_count=step_count,
+        provider_used=provider_used,
         unreported_fields=tuple(sorted(unreported)),
     )
 
@@ -627,7 +673,7 @@ def _compile_cockpit_context(
     db_copy: Path,
     project_id: str,
 ) -> tuple[str, float, dict[str, Any]]:
-    """Copia ``data/cockpit.db`` para %TEMP% e compila um pacote real em modo descartável."""
+    """Copia ``data/cockpit.db`` para %TEMP% e compila um pacote real com isolamento de imports."""
     src_db = repo_root / "data" / "cockpit.db"
     if not src_db.is_file():
         raise FileNotFoundError("data/cockpit.db não encontrado para cópia descartável.")
@@ -641,31 +687,61 @@ def _compile_cockpit_context(
         user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
 
     t0 = time.monotonic()
-    sys.path.insert(0, str(workspace_dir / "src"))
-    from cockpit.domain.enums import RouteType  # noqa: PLC0415
-    from cockpit.repositories.database import Database  # noqa: PLC0415
-    from cockpit.repositories.store import CockpitRepository  # noqa: PLC0415
-    from cockpit.services.compiler import ContextCompilerService  # noqa: PLC0415
-
-    db = Database(db_copy)
-    repo = CockpitRepository(db)
-    stages = repo.list_stages(project_id)
-    if not stages:
-        raise RuntimeError(f"Nenhuma stage encontrada para {project_id}.")
-    compiler = ContextCompilerService(repo)
-    pkg = compiler.compile_package(
-        project_id=project_id,
-        stage_id=stages[0].id,
-        route=RouteType.FOCUS,
-        budget_limit=8000,
-    )
-    elapsed = time.monotonic() - t0
-    db_meta = {
-        "db_copy_sha256": db_sha,
-        "db_copy_bytes": db_bytes,
-        "db_copy_user_version": user_version,
+    ws_src = (workspace_dir / "src").resolve()
+    orig_sys_path = list(sys.path)
+    saved_cockpit = {
+        k: sys.modules.pop(k)
+        for k in list(sys.modules)
+        if k == "cockpit" or k.startswith("cockpit.")
     }
-    return pkg.markdown_bundle, round(elapsed, 3), db_meta
+    try:
+        sys.path.insert(0, str(ws_src))
+        import cockpit.services.compiler as compiler_mod  # noqa: PLC0415
+        from cockpit.domain.enums import RouteType, ServiceStatus  # noqa: PLC0415
+        from cockpit.repositories.database import Database  # noqa: PLC0415
+        from cockpit.repositories.store import CockpitRepository  # noqa: PLC0415
+        from cockpit.services.compiler import ContextCompiler  # noqa: PLC0415
+
+        mod_file = getattr(compiler_mod, "__file__", None)
+        if not mod_file or not Path(mod_file).resolve().is_relative_to(ws_src):
+            raise RuntimeError(f"Isolamento de import falhou: {mod_file!r} fora de {ws_src}.")
+
+        db = Database(db_copy)
+        repo = CockpitRepository(db)
+        stages = repo.list_stages(project_id)
+        if not stages:
+            raise RuntimeError(f"Nenhuma stage encontrada para {project_id}.")
+        selected_stage = stages[0]
+        pkg = ContextCompiler(repo).compile_route(
+            selected_stage.id,
+            RouteType.FOCUS,
+            8000,
+        )
+        if pkg.status != ServiceStatus.OK:
+            raise RuntimeError(
+                f"Compilação rejeitada: status={pkg.status.value}; blockers={pkg.blocking_reasons}"
+            )
+        if not isinstance(pkg.markdown_render, str) or not pkg.markdown_render.strip():
+            raise RuntimeError("Compilação retornou markdown_render vazio.")
+
+        elapsed = time.monotonic() - t0
+        db_meta = {
+            "db_copy_sha256": db_sha,
+            "db_copy_bytes": db_bytes,
+            "db_copy_user_version": user_version,
+            "selected_stage_id": selected_stage.id,
+            "selected_stage_title": selected_stage.title,
+            "compile_status": pkg.status.value,
+            "compile_estimated_tokens": pkg.estimated_tokens,
+            "compile_content_hash": pkg.content_hash,
+        }
+        return pkg.markdown_render, round(elapsed, 3), db_meta
+    finally:
+        for k in [m for m in list(sys.modules) if m == "cockpit" or m.startswith("cockpit.")]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved_cockpit)
+        sys.path[:] = orig_sys_path
+        gc.collect()
 
 
 @dataclass(frozen=True)
@@ -788,12 +864,45 @@ def _run_opencode_agent(
         )
 
 
+_PYTEST_COLLECTED_RE = re.compile(r"collected\s+(\d+)\s+item", re.IGNORECASE)
+_PYTEST_COUNTS_RE = re.compile(r"(\d+)\s+(?:passed|failed|error|skipped)", re.IGNORECASE)
+
+
+def _parse_pytest_diagnostics(returncode: int, stdout: str, stderr: str) -> dict[str, Any]:
+    if returncode == 0:
+        outcome = "passed"
+    elif returncode == 1:
+        outcome = "test_failed"
+    elif returncode == 2:
+        outcome = "collection_or_usage_error"
+    else:
+        outcome = "error"
+
+    combined = f"{stdout}\n{stderr}"
+    collected: int | None = None
+    m = _PYTEST_COLLECTED_RE.search(combined)
+    if m:
+        collected = int(m.group(1))
+    else:
+        matches = _PYTEST_COUNTS_RE.findall(combined)
+        if matches:
+            collected = sum(int(x) for x in matches)
+
+    tail_lines = [ln.strip() for ln in combined.splitlines() if ln.strip()][-6:]
+    summary = sanitize_text(" | ".join(tail_lines))[:400]
+    return {
+        "pytest_outcome": outcome,
+        "pytest_collected_count": collected,
+        "pytest_summary": summary,
+    }
+
+
 def _verify_workspace(
     *,
     repo_root: Path,
     workspace_dir: Path,
     task_id: str,
-) -> tuple[bool, str, int, int]:
+) -> tuple[bool, str, int, int, dict[str, Any]]:
     spec = TASK_SPECS[task_id]
     oracle = repo_root / "benchmarks" / "h1" / "tasks" / task_id / "test_oracle.py"
     env = dict(os.environ)
@@ -823,11 +932,12 @@ def _verify_workspace(
         text=True,
     )
     ok = p_res.returncode == 0 and r_res.returncode == 0
+    diag = _parse_pytest_diagnostics(p_res.returncode, p_res.stdout, p_res.stderr)
     feedback = sanitize_text(
         f"pytest_rc={p_res.returncode}\n{p_res.stdout[-1500:]}\n{p_res.stderr[-500:]}\n"
         f"ruff_rc={r_res.returncode}\n{r_res.stdout[-800:]}"
     )
-    return ok, feedback, p_res.returncode, r_res.returncode
+    return ok, feedback, p_res.returncode, r_res.returncode, diag
 
 
 def _cleanup_paths(*paths: Path) -> tuple[bool, str]:
@@ -900,8 +1010,10 @@ def execute_single_run(
     total_in = total_cr = total_cw = total_out = total_reas = total_steps = 0
     total_cost = 0.0
     total_agent_sec = 0.0
-    tokens_source: Literal["PROVIDER_REPORTED", "UNAVAILABLE"] = "PROVIDER_REPORTED"
-    cost_source: Literal["PROVIDER_REPORTED", "UNAVAILABLE"] = "PROVIDER_REPORTED"
+    tokens_source: Literal["PROVIDER_REPORTED", "UNAVAILABLE"] = "UNAVAILABLE"
+    cost_source: Literal["PROVIDER_REPORTED", "UNAVAILABLE"] = "UNAVAILABLE"
+    tokens_invalidated = False
+    cost_invalidated = False
     succeeded = False
     rework_rounds = 0
     run_status: RunStatusType = "completed"
@@ -911,6 +1023,11 @@ def execute_single_run(
     diff_sha256 = ""
     pytest_rc: int | None = None
     ruff_rc: int | None = None
+    pytest_diag: dict[str, Any] = {
+        "pytest_outcome": None,
+        "pytest_collected_count": None,
+        "pytest_summary": "",
+    }
     error_detail = ""
     cleanup_verified = True
     cleanup_error = ""
@@ -953,20 +1070,30 @@ def execute_single_run(
             total_agent_sec += proc.elapsed_sec
 
             parsed = parse_multistep_ndjson(proc.stdout)
-            if parsed.tokens_source != "PROVIDER_REPORTED" or parsed.actual_tokens is None:
-                tokens_source = "UNAVAILABLE"
-                cost_source = "UNAVAILABLE"
-            else:
-                total_in += parsed.input_uncached or 0
-                total_cr += parsed.cache_read or 0
-                total_cw += parsed.cache_write or 0
-                total_out += parsed.output or 0
-                total_reas += parsed.reasoning or 0
-                total_steps += parsed.step_count
-                if parsed.cost_source == "PROVIDER_REPORTED" and parsed.cost_usd is not None:
-                    total_cost += parsed.cost_usd
-                else:
-                    cost_source = "UNAVAILABLE"
+            if parsed.provider_used:
+                if not tokens_invalidated:
+                    if (
+                        parsed.tokens_source == "PROVIDER_REPORTED"
+                        and parsed.actual_tokens is not None
+                    ):
+                        total_in += parsed.input_uncached or 0
+                        total_cr += parsed.cache_read or 0
+                        total_cw += parsed.cache_write or 0
+                        total_out += parsed.output or 0
+                        total_reas += parsed.reasoning or 0
+                        total_steps += parsed.step_count
+                        tokens_source = "PROVIDER_REPORTED"
+                    else:
+                        tokens_invalidated = True
+                        tokens_source = "UNAVAILABLE"
+
+                if not cost_invalidated:
+                    if parsed.cost_source == "PROVIDER_REPORTED" and parsed.cost_usd is not None:
+                        total_cost += parsed.cost_usd
+                        cost_source = "PROVIDER_REPORTED"
+                    else:
+                        cost_invalidated = True
+                        cost_source = "UNAVAILABLE"
 
             scope_ok, unauth, mod_targets, diff_sha256 = check_workspace_scope(
                 baseline=baseline,
@@ -990,11 +1117,14 @@ def execute_single_run(
                 rework_rounds = round_idx
                 break
 
-            ok, feedback, pytest_rc, ruff_rc = _verify_workspace(
+            verify_res = _verify_workspace(
                 repo_root=repo_root,
                 workspace_dir=ws,
                 task_id=task_id,
             )
+            ok, feedback, pytest_rc, ruff_rc = verify_res[:4]
+            if len(verify_res) > 4:
+                pytest_diag = verify_res[4]
             if ok:
                 succeeded = True
                 run_status = "completed"
@@ -1047,7 +1177,7 @@ def execute_single_run(
             ),
             "cost_usd": (
                 round(total_cost, 8)
-                if tokens_source == "PROVIDER_REPORTED" and cost_source == "PROVIDER_REPORTED"
+                if cost_source == "PROVIDER_REPORTED"
                 else None
             ),
             "step_count": total_steps,
@@ -1060,6 +1190,7 @@ def execute_single_run(
             "diff_sha256": diff_sha256,
             "pytest_rc": pytest_rc,
             "ruff_rc": ruff_rc,
+            **pytest_diag,
             "error_detail": error_detail,
             "cleanup_verified": cleanup_verified,
             "cleanup_error": cleanup_error,
