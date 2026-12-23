@@ -24,7 +24,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 BASE_SHA = "f7b71d94c670dc3b573e82058273bfbb2a4a41eb"
-FROZEN_MODEL = "google/gemini-3.8-flash"
+PROTOCOL_VERSION = "h1-v1.1"
+FROZEN_MODEL = "google/gemini-3.5-flash-lite"
 DEFAULT_PROJECT_ID = "prj_ced2e27d0084"
 MAX_REWORK_ROUNDS = 2
 DEFAULT_TIMEOUT_SECONDS = 300
