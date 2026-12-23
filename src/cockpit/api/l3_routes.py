@@ -348,7 +348,7 @@ def create_l3_router(
             raise HTTPException(status_code=status, detail=str(exc)) from exc
         return env.model_dump()
 
-    @router.get("/api/projects/{project_id}/executions")
+    @router.get("/api/projects/{project_id}/executions", dependencies=[Depends(session_manager.require_session)])
     def list_project_executions(
         project_id: str,
         mission_id: str | None = None,
@@ -360,7 +360,7 @@ def create_l3_router(
             rows = [r for r in rows if r.mission_id == mission_id]
         return [r.model_dump() for r in rows]
 
-    @router.get("/api/executions/{execution_id}")
+    @router.get("/api/executions/{execution_id}", dependencies=[Depends(session_manager.require_session)])
     def get_execution(execution_id: str) -> dict[str, Any]:
         rec = repo.get_mission_execution(execution_id)
         if rec is None:
@@ -511,7 +511,7 @@ def create_l3_router(
 
         return rec.model_dump()
 
-    @router.get("/api/executions/{execution_id}/integration")
+    @router.get("/api/executions/{execution_id}/integration", dependencies=[Depends(session_manager.require_session)])
     def get_execution_integration(execution_id: str) -> dict[str, Any]:
         try:
             rec, events = integration_svc.get_integration_state(execution_id)
@@ -605,7 +605,7 @@ def create_l3_router(
             "events": [ev.model_dump() for ev in events],
         }
 
-    @router.get("/api/executions/{execution_id}/feedback-draft")
+    @router.get("/api/executions/{execution_id}/feedback-draft", dependencies=[Depends(session_manager.require_session)])
     def get_execution_feedback_draft(execution_id: str) -> dict[str, Any]:
         try:
             draft = feedback_svc.build_feedback_draft(execution_id)

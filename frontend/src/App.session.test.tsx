@@ -197,4 +197,22 @@ describe("App session UX (Grupo 4)", () => {
     expect(screen.getByRole("option", { name: "Etapa Criada" })).toBeInTheDocument();
     expect(screen.queryByPlaceholderText(/Nome da etapa/i)).not.toBeInTheDocument();
   });
+
+  it("exibe orientação de bootstrap quando GET inicial (listProjects) falha com 401", async () => {
+    vi.mocked(api.listProjects).mockRejectedValueOnce(new SessionAuthError());
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText(SESSION_EXPIRED_MESSAGE)).toBeInTheDocument();
+    });
+  });
+
+  it("exibe orientação de bootstrap quando GET de etapa (getStageGraph) falha com 401 após expiração", async () => {
+    vi.mocked(api.getStageGraph).mockRejectedValueOnce(new SessionAuthError());
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText(SESSION_EXPIRED_MESSAGE)).toBeInTheDocument();
+    });
+  });
 });
