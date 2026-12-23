@@ -1,8 +1,9 @@
-# Protocolo Pré-Registrado — Experimento Empírico A/B da H1
+# Protocolo Pré-Registrado — Experimento Empírico A/B da H1 (`h1-v1.1`)
 
 ## 1. Parâmetros Congelados
+- **`protocol_version`:** `h1-v1.1`
 - **`base_sha`:** `f7b71d94c670dc3b573e82058273bfbb2a4a41eb` (`main`)
-- **Modelo congelado:** `google/gemini-3.8-flash` (executado via `opencode v2.3.0`)
+- **Modelo congelado:** `google/gemini-3.5-flash-lite` (executado via `opencode v2.3.0`)
 - **MCP:** explicitamente **desligado** em ambos os braços (`{"mcp": {}}` em `opencode.json` isolado por XDG)
 - **Ordem alternada das 5 tarefas (10 execuções):**
   - `T1` (Simples — 1 arquivo): `Sem Cockpit` → `Com Cockpit`
@@ -35,3 +36,9 @@ A avaliação exige **exatamente 10 execuções válidas** (5 pares completos `T
    - piora na taxa de `task_succeeded` com Cockpit.
 3. **`INCONCLUSIVO`:**
    - qualquer resultado intermediário (ex.: redução de `10%` a `19,9%` na mediana de `actual_tokens` sem redução `>= 30%` em `rework_rounds`, ou trade-off com melhora em uma métrica e piora na outra), ou amostra incompleta / telemetria indisponível / violação de escopo.
+
+## 4. Emendas e Changelog
+- **`h1-v1.1` (substituição do modelo congelado para `google/gemini-3.5-flash-lite`):**
+  - `h1-v1` (`google/gemini-3.8-flash`) abortou tecnicamente na Rodada 1 (`T1`, `without_cockpit`) por `timeout_after_300s` após 3 passos (~100s/passo), sem executar `with_cockpit` (zero contaminação A/B).
+  - Na sonda diagnóstica multi-step (~15k tokens de contexto em `%TEMP%`), `groq/openai/gpt-oss-120b` falhou com `Request too large`.
+  - Na mesma sonda de 4 passos, `google/gemini-3.5-flash-lite` concluiu em `18,27s` (`retry_count=0`, `test_passed=True`, `tokens_in=21155`, `cache_read=35895`, `cost=$0.007696`).
