@@ -670,10 +670,20 @@ def test_proxy_response_header_allowlist_and_crlf_protection() -> None:
         "content-type",
         "application/json",
     )
+    assert sanitize_response_header("Content-Type", "text/event-stream; charset=utf-8") == (
+        "content-type",
+        "text/event-stream; charset=utf-8",
+    )
+    assert sanitize_response_header("Cache-Control", "no-cache, no-store, evil=1") == (
+        "cache-control",
+        "no-cache, no-store",
+    )
+    assert sanitize_response_header("Retry-After", "42") == ("retry-after", "42")
     assert sanitize_response_header("X-Evil-Header", "val") is None
     assert sanitize_response_header("Set-Cookie", "a=b") is None
     assert sanitize_response_header("Content-Type", "text/plain\r\nX-Injected: 1") is None
     assert sanitize_response_header("Content-Type", "text/plain\x00") is None
+    assert sanitize_response_header("Content-Type", "application/octet-stream") is None
 
     # TLS inseguro rejeitado em produção
     bad_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -861,3 +871,46 @@ def test_proxy_shutdown_cancels_active_upstream_requests_and_isolates_concurrent
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_opencode_adapter_propagates_proxy_close_failure_to_cleanup_verified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(LocalCredentialEgressProxy, "close", lambda self, timeout=5.0: False)
+
+    def _runner(_inv: OpenCodeInvocation) -> OpenCodeRawProcessResult:
+        return OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=json.dumps(
+                {
+                    "proposal_kind": "draft_plan",
+                    "proposed_plan": {"steps": ["ok"]},
+                    "proposed_patch_summary": "ok",
+                    "proposed_files": [],
+                }
+            ).encode("utf-8"),
+            stderr_bytes=b"",
+            output_truncated=False,
+        )
+
+    adapter = OpenCodeAdapter(
+        egress_verifier=lambda _req, _cfg: None,
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1", "OPENAI_API_KEY": "sk-real-key-01234567890123456789"},
+        runner=_runner,
+    )
+    res = adapter.generate_proposal(
+        AgentProposalRequest(
+            project_id="p1",
+            mission_id="m1",
+            envelope_id="e1",
+            compiled_context="ctx",
+            objective="obj",
+            model="openai/gpt-4o-mini",
+            provider="openai",
+            endpoint="https://api.openai.com/v1",
+            egress_mode="cloud_allowlisted",
+        )
+    )
+    assert res.cleanup_verified is False
+    assert "proxy_thread_not_terminated" in res.cleanup_error

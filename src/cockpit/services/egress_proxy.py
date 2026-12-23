@@ -43,34 +43,21 @@ _HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
     }
 )
 
-_ALLOWED_RESPONSE_HEADERS: frozenset[str] = frozenset(
-    {
-        "content-type",
-        "cache-control",
-        "pragma",
-        "expires",
-        "etag",
-        "last-modified",
-        "retry-after",
-        "x-request-id",
-        "request-id",
-        "openai-version",
-        "openai-organization",
-        "openai-processing-ms",
-        "anthropic-ratelimit-requests-limit",
-        "anthropic-ratelimit-requests-remaining",
-        "anthropic-ratelimit-requests-reset",
-        "anthropic-ratelimit-tokens-limit",
-        "anthropic-ratelimit-tokens-remaining",
-        "anthropic-ratelimit-tokens-reset",
-        "x-ratelimit-limit-requests",
-        "x-ratelimit-remaining-requests",
-        "x-ratelimit-reset-requests",
-        "x-ratelimit-limit-tokens",
-        "x-ratelimit-remaining-tokens",
-        "x-ratelimit-reset-tokens",
-    }
-)
+_SAFE_CONTENT_TYPES: dict[str, str] = {
+    "application/json": "application/json",
+    "text/event-stream": "text/event-stream",
+    "text/plain": "text/plain",
+}
+
+_SAFE_CACHE_CONTROL_TOKENS: dict[str, str] = {
+    "no-cache": "no-cache",
+    "no-store": "no-store",
+    "no-transform": "no-transform",
+    "private": "private",
+    "public": "public",
+    "must-revalidate": "must-revalidate",
+    "max-age=0": "max-age=0",
+}
 
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
 _DIGITS_RE = re.compile(r"^[0-9]+$")
@@ -143,23 +130,45 @@ _PROVIDER_CONTRACTS: dict[str, ProviderRouteContract] = {
 
 
 def sanitize_response_header(name: str, value: str) -> tuple[str, str] | None:
-    """Valida e filtra header de resposta upstream contra allowlist e HTTP Response Splitting."""
+    """Reconstrói apenas headers estritamente necessários a partir de constantes controladas."""
     if not isinstance(name, str) or not isinstance(value, str):
-        return None
-    lower_name = name.strip().lower()
-    if lower_name in _HOP_BY_HOP_HEADERS or lower_name == "set-cookie":
-        return None
-    if lower_name not in _ALLOWED_RESPONSE_HEADERS:
-        return None
-    if not _HEADER_NAME_RE.fullmatch(lower_name):
         return None
     if any(ord(ch) < 0x20 and ch != "\t" or ord(ch) == 0x7F for ch in value):
         return None
     if "\r" in value or "\n" in value or "\x00" in value:
         return None
-    clean_name = "".join(ch for ch in lower_name)
-    clean_value = "".join(ch for ch in value)
-    return clean_name, clean_value
+
+    lower_name = name.strip().lower()
+    if lower_name in _HOP_BY_HOP_HEADERS or lower_name == "set-cookie":
+        return None
+
+    if lower_name == "content-type":
+        parts = [p.strip().lower() for p in value.split(";") if p.strip()]
+        if not parts:
+            return None
+        base_ct = _SAFE_CONTENT_TYPES.get(parts[0])
+        if base_ct is None:
+            return None
+        has_utf8 = any(p == "charset=utf-8" for p in parts[1:])
+        return ("content-type", f"{base_ct}; charset=utf-8" if has_utf8 else base_ct)
+
+    if lower_name == "cache-control":
+        tokens = [
+            _SAFE_CACHE_CONTROL_TOKENS[tok]
+            for raw_tok in value.split(",")
+            if (tok := raw_tok.strip().lower()) in _SAFE_CACHE_CONTROL_TOKENS
+        ]
+        if not tokens:
+            return None
+        return ("cache-control", ", ".join(tokens))
+
+    if lower_name == "pragma" and value.strip().lower() == "no-cache":
+        return ("pragma", "no-cache")
+
+    if lower_name == "retry-after" and _DIGITS_RE.fullmatch(value.strip()):
+        return ("retry-after", str(int(value.strip())))
+
+    return None
 
 
 def normalize_model_for_provider(provider: str, model: str) -> str:
