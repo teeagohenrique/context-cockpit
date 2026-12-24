@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
 import subprocess
+import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -113,6 +113,30 @@ def sanitize_non_mcp_env(base_env: Mapping[str, str] | None = None) -> dict[str,
         for k, v in source.items()
         if k not in {"COCKPIT_MCP_TOKEN", "COCKPIT_MCP_REQUIRE_EXECUTION_BOUND"}
     }
+
+
+def launch_execution_mcp_server(
+    mcp_env: Mapping[str, str],
+    *,
+    cwd: Path | None = None,
+) -> subprocess.Popen[bytes]:
+    """Inicia o servidor MCP stdio de produção com ambiente dedicado sem mutar ``os.environ``."""
+    child_env = sanitize_non_mcp_env()
+    child_env.update({str(k): str(v) for k, v in mcp_env.items()})
+    src_dir = str(Path(__file__).resolve().parents[2])
+    existing_pp = child_env.get("PYTHONPATH", "").strip()
+    if not existing_pp:
+        child_env["PYTHONPATH"] = src_dir
+    elif src_dir not in existing_pp.split(os.pathsep):
+        child_env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}"
+    return subprocess.Popen(
+        [sys.executable, "-m", "cockpit.mcp.server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=child_env,
+        cwd=str(cwd) if cwd is not None else None,
+    )
 
 
 def build_clamped_appcontainer_config(
@@ -351,6 +375,7 @@ class MissionExecutorService:
         auth_audit: dict[str, str | None] | None = None,
         proposal_attempt_id: str | None = None,
         trace_id: str | None = None,
+        enable_mcp: bool = False,
         mcp_session_runner: Callable[[dict[str, str]], Any] | None = None,
     ) -> MissionExecutionRecord:
         """Executa missão autorizada em workspace isolado + AppContainer, falhando fechado."""
@@ -484,6 +509,90 @@ class MissionExecutorService:
         mcp_token_id: str | None = None
         mcp_token_secret: str | None = None
         mcp_process: Any = None
+        mcp_cleanup_done = False
+        mcp_cleanup_failed = False
+        mcp_cleanup_errors: list[str] = []
+
+        def _cleanup_mcp_session() -> tuple[bool, str]:
+            nonlocal mcp_cleanup_done, mcp_cleanup_failed
+            if mcp_cleanup_done:
+                return mcp_cleanup_failed, "; ".join(mcp_cleanup_errors)
+            mcp_cleanup_done = True
+            extra_sec = (mcp_token_secret,) if mcp_token_secret else ()
+
+            if mcp_process is not None:
+                stdin_pipe = getattr(mcp_process, "stdin", None)
+                if stdin_pipe is not None and not getattr(stdin_pipe, "closed", False):
+                    try:
+                        stdin_pipe.close()
+                    except Exception as exc:  # noqa: BLE001
+                        mcp_cleanup_failed = True
+                        mcp_cleanup_errors.append(
+                            redact_secrets(
+                                f"Falha ao fechar stdin do servidor MCP: {type(exc).__name__}: {exc}",
+                                extra_secrets=extra_sec,
+                            )
+                        )
+                try:
+                    if hasattr(mcp_process, "poll") and hasattr(mcp_process, "terminate"):
+                        if mcp_process.poll() is None:
+                            mcp_process.terminate()
+                            if hasattr(mcp_process, "wait"):
+                                try:
+                                    mcp_process.wait(timeout=5)
+                                except subprocess.TimeoutExpired:
+                                    if hasattr(mcp_process, "kill"):
+                                        mcp_process.kill()
+                                    mcp_process.wait(timeout=5)
+                        elif hasattr(mcp_process, "wait"):
+                            mcp_process.wait(timeout=5)
+                except Exception as exc:  # noqa: BLE001
+                    mcp_cleanup_failed = True
+                    mcp_cleanup_errors.append(
+                        redact_secrets(
+                            f"Falha ao encerrar servidor MCP: {type(exc).__name__}: {exc}",
+                            extra_secrets=extra_sec,
+                        )
+                    )
+                finally:
+                    for pipe_name in ("stdout", "stderr"):
+                        pipe = getattr(mcp_process, pipe_name, None)
+                        if pipe is not None and not getattr(pipe, "closed", False):
+                            try:
+                                pipe.close()
+                            except Exception as exc:  # noqa: BLE001
+                                mcp_cleanup_failed = True
+                                mcp_cleanup_errors.append(
+                                    redact_secrets(
+                                        f"Falha ao fechar {pipe_name} do servidor MCP: "
+                                        f"{type(exc).__name__}: {exc}",
+                                        extra_secrets=extra_sec,
+                                    )
+                                )
+                    if hasattr(mcp_process, "poll") and mcp_process.poll() is None:
+                        mcp_cleanup_failed = True
+                        mcp_cleanup_errors.append(
+                            "Servidor MCP permaneceu ativo após tentativa de encerramento."
+                        )
+
+            if mcp_token_id is not None:
+                try:
+                    cred_store.revoke_credential(
+                        token_id=mcp_token_id,
+                        revoked_by=actor,
+                        rationale=f"Encerramento da execução {record.id}.",
+                        idempotent=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    mcp_cleanup_failed = True
+                    mcp_cleanup_errors.append(
+                        redact_secrets(
+                            f"Falha ao revogar credencial MCP: {type(exc).__name__}: {exc}",
+                            extra_secrets=extra_sec,
+                        )
+                    )
+
+            return mcp_cleanup_failed, "; ".join(mcp_cleanup_errors)
 
         def _pre_hook(process_cwd: Path) -> None:
             manifest = materialize_isolated_workspace(
@@ -593,6 +702,8 @@ class MissionExecutorService:
             }
             if mcp_session_runner is not None:
                 mcp_process = mcp_session_runner(dict(mcp_dedicated_env))
+            elif enable_mcp:
+                mcp_process = launch_execution_mcp_server(dict(mcp_dedicated_env), cwd=repo_root)
             runner_res = self.harness_runner(
                 clamped_cfg,
                 list(python_args),
@@ -605,6 +716,8 @@ class MissionExecutorService:
             safe_stdout = redact_secrets(primary_res.stdout, extra_secrets=extra_secrets)
             safe_stderr = redact_secrets(primary_res.stderr, extra_secrets=extra_secrets)
 
+            mcp_failed, mcp_cleanup_reason = _cleanup_mcp_session()
+
             inspection = inspection_holder[0] if inspection_holder else None
             scope_res = scope_holder[0] if scope_holder else None
             oracle_paths_sorted = sorted(set(oracle_holder))
@@ -616,6 +729,7 @@ class MissionExecutorService:
                 primary_res.termination_state == TerminationState.TERMINATION_CONFIRMED
                 and primary_res.evidence.cleanup == PhaseStatus.VERIFIED
                 and not primary_res.cleanup_errors
+                and not mcp_failed
                 and not primary_res.timed_out
                 and primary_res.exit_code == 0
                 and inspection is not None
@@ -745,12 +859,20 @@ class MissionExecutorService:
                     checks_holder,
                     post_check_error,
                     oracle_paths_sorted,
-                )
+                ),
+                extra_secrets=extra_secrets,
             )
+            if mcp_failed and mcp_cleanup_reason:
+                failure_reason = (
+                    f"{failure_reason} | Cleanup MCP falhou: {mcp_cleanup_reason}"
+                    if failure_reason
+                    else f"Cleanup MCP falhou: {mcp_cleanup_reason}"
+                )
             result_hash = inspection.result_state_hash if inspection else ""
             primary_cleanup_ok = (
                 primary_res.evidence.cleanup == PhaseStatus.VERIFIED
                 and not primary_res.cleanup_errors
+                and not mcp_failed
             )
             primary_cleanup_status = "verified" if primary_cleanup_ok else "failed"
             if self_modified_oracle:
@@ -809,10 +931,13 @@ class MissionExecutorService:
         except Exception as exc:  # noqa: BLE001
             now = utc_now_iso()
             extra_secrets = (mcp_token_secret,) if mcp_token_secret else ()
+            mcp_failed, mcp_cleanup_reason = _cleanup_mcp_session()
             safe_err = redact_secrets(
                 f"Falha inesperada na execução: {exc}",
                 extra_secrets=extra_secrets,
             )
+            if mcp_failed and mcp_cleanup_reason:
+                safe_err = f"{safe_err} | Cleanup MCP falhou: {mcp_cleanup_reason}"
             record = record.model_copy(
                 update={
                     "termination_state": TerminationState.TERMINATION_UNCONFIRMED.value,
@@ -822,6 +947,7 @@ class MissionExecutorService:
                     "final_status": MissionEnvelopeStatus.INTERRUPTED,
                     "error_message": safe_err,
                     "finished_at": now,
+                    "primary_cleanup_status": "failed" if mcp_failed else None,
                     "self_modified_oracle": False,
                     "governance_verdict": GovernanceVerdict.VERIFY,
                 }
@@ -842,51 +968,22 @@ class MissionExecutorService:
             finalized = True
             return record
         finally:
-            if mcp_process is not None:
-                stdin_pipe = getattr(mcp_process, "stdin", None)
-                if stdin_pipe is not None:
-                    with contextlib.suppress(Exception):
-                        stdin_pipe.close()
-                try:
-                    if hasattr(mcp_process, "poll") and hasattr(mcp_process, "terminate"):
-                        if mcp_process.poll() is None:
-                            mcp_process.terminate()
-                            if hasattr(mcp_process, "wait"):
-                                try:
-                                    mcp_process.wait(timeout=5)
-                                except subprocess.TimeoutExpired:
-                                    if hasattr(mcp_process, "kill"):
-                                        mcp_process.kill()
-                                    mcp_process.wait(timeout=5)
-                        elif hasattr(mcp_process, "wait"):
-                            mcp_process.wait(timeout=5)
-                except Exception:  # noqa: BLE001
-                    pass
-                finally:
-                    for pipe_name in ("stdout", "stderr"):
-                        pipe = getattr(mcp_process, pipe_name, None)
-                        if pipe is not None:
-                            with contextlib.suppress(Exception):
-                                pipe.close()
-            if mcp_token_id is not None:
-                with contextlib.suppress(Exception):
-                    cred_store.revoke_credential(
-                        token_id=mcp_token_id,
-                        revoked_by=actor,
-                        rationale=f"Encerramento da execução {record.id}.",
-                        idempotent=True,
-                    )
+            mcp_failed, mcp_cleanup_reason = _cleanup_mcp_session()
             if not finalized:
                 current_env = self.repo.get_mission_envelope(dispatched_env.id)
                 if current_env is not None and current_env.status == MissionEnvelopeStatus.DISPATCHED:
                     now = utc_now_iso()
+                    fallback_err = "Execução interrompida antes da finalização."
+                    if mcp_failed and mcp_cleanup_reason:
+                        fallback_err = f"{fallback_err} | Cleanup MCP falhou: {mcp_cleanup_reason}"
                     fallback_rec = record.model_copy(
                         update={
                             "patch_discarded": True,
                             "diff_text": "",
                             "final_status": MissionEnvelopeStatus.INTERRUPTED,
-                            "error_message": "Execução interrompida antes da finalização.",
+                            "error_message": fallback_err,
                             "finished_at": now,
+                            "primary_cleanup_status": "failed" if mcp_failed else None,
                             "self_modified_oracle": False,
                             "governance_verdict": GovernanceVerdict.VERIFY,
                         }
@@ -897,7 +994,7 @@ class MissionExecutorService:
                         to_status=MissionEnvelopeStatus.INTERRUPTED,
                         actor=actor,
                         decision_ref=dispatched_env.authorization_ref,
-                        reason="Execução interrompida antes da finalização.",
+                        reason=fallback_err,
                         recorded_at=now,
                     )
                     self.repo.finalize_mission_execution_atomic(

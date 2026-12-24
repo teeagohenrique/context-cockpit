@@ -57,8 +57,10 @@ from cockpit.harness.win_appcontainer import (
 )
 from cockpit.repositories.database import DEFAULT_MIGRATIONS_DIR, DEFAULT_SCHEMA_PATH, Database
 from cockpit.repositories.store import CockpitRepository
+from cockpit.services import mission_executor as mission_executor_mod
 from cockpit.services.mission_envelope import MissionEnvelopeService
 from cockpit.services.mission_executor import MissionExecutorService, sanitize_non_mcp_env
+from cockpit.services.opencode_adapter import _build_minimal_env
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -1126,7 +1128,12 @@ def _mcp_stdio_rpc_call(
     proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
     proc.stdin.flush()
     init_line = proc.stdout.readline().decode("utf-8")
-    assert init_line, "Servidor MCP encerrou stdout antes da resposta initialize"
+    if not init_line:
+        rc = proc.poll()
+        err_txt = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        raise AssertionError(
+            f"Servidor MCP encerrou stdout antes da resposta initialize (rc={rc}): {err_txt}"
+        )
     init_resp = json.loads(init_line)
     assert "result" in init_resp, init_resp
 
@@ -1306,9 +1313,12 @@ def test_wave2a_post_claim_issue_credential_failure_finalizes_interrupted(
 
 @pytest.mark.parametrize("scenario", ["normal", "exception", "timeout"])
 def test_wave2a_persistent_real_mcp_server_lifecycle_and_env_isolation(
-    tmp_path: Path, scenario: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
-    """Servidor MCP real vivo durante a missão, isolado do env não-MCP e encerrado no finally."""
+    """Prova lifecycle real do launcher MCP de produção e isolamento de env não-MCP (Onda 2A).
+
+    Não executa agente LLM/OpenCode real (escopo da Onda 5).
+    """
     seeded = _seed_single_authorized_envelope(tmp_path, mission_id=f"msn_{scenario}")
     repo: CockpitRepository = seeded["repo"]
     project = seeded["project"]
@@ -1317,22 +1327,18 @@ def test_wave2a_persistent_real_mcp_server_lifecycle_and_env_isolation(
 
     live_procs: list[subprocess.Popen[bytes]] = []
     captured_tokens: list[str] = []
+    rpc_verified: list[bool] = []
+    real_launcher = mission_executor_mod.launch_execution_mcp_server
 
-    def _spawn_live_mcp_server(mcp_env: dict[str, str]) -> subprocess.Popen[bytes]:
+    def _spy_prod_launcher(
+        mcp_env: dict[str, str], *, cwd: Path | None = None
+    ) -> subprocess.Popen[bytes]:
         captured_tokens.append(mcp_env["COCKPIT_MCP_TOKEN"])
-        child_env = sanitize_non_mcp_env()
-        child_env.update(mcp_env)
-        child_env["PYTHONPATH"] = str(ROOT / "src")
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "cockpit.mcp.server"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=child_env,
-            cwd=str(ROOT),
-        )
+        proc = real_launcher(mcp_env, cwd=cwd)
         live_procs.append(proc)
         return proc
+
+    monkeypatch.setattr(mission_executor_mod, "launch_execution_mcp_server", _spy_prod_launcher)
 
     def _harness_runner(
         config: AppContainerConfig,
@@ -1348,12 +1354,13 @@ def test_wave2a_persistent_real_mcp_server_lifecycle_and_env_isolation(
         rpc_payload = _mcp_stdio_rpc_call(proc, project.id, env.id, f"req_live_{scenario}")
         assert rpc_payload["allowed"] is True, rpc_payload
         assert rpc_payload["data"]["package"]["id"] == pkg.id
+        rpc_verified.append(True)
 
-        # Subprocesso não-MCP real com ambiente sanitizado (sem mutar os.environ)
+        # Subprocesso não-MCP real usando o builder de produção (_build_minimal_env + sanitize_non_mcp_env)
         assert "COCKPIT_MCP_TOKEN" not in os.environ
-        dirty_sample = dict(os.environ)
-        dirty_sample["COCKPIT_MCP_TOKEN"] = "token_vazado_simulado"
-        non_mcp_env = sanitize_non_mcp_env(dirty_sample)
+        dirty_host_env = dict(os.environ)
+        dirty_host_env["COCKPIT_MCP_TOKEN"] = "token_vazado_simulado"
+        non_mcp_env = _build_minimal_env(dirty_host_env, tmp_path / f"xdg_{scenario}")
         assert "COCKPIT_MCP_TOKEN" not in non_mcp_env
         sub = subprocess.run(
             [
@@ -1426,11 +1433,13 @@ def test_wave2a_persistent_real_mcp_server_lifecycle_and_env_isolation(
             job_memory_limit_bytes=256 * 1024 * 1024,
         ),
         python_args=["-c", "pass"],
-        mcp_session_runner=_spawn_live_mcp_server,
+        enable_mcp=True,
     )
 
+    assert rpc_verified == [True], f"RPC stdio ao vivo falhou: {rec.error_message}"
     if scenario == "normal":
         assert rec.final_status == MissionEnvelopeStatus.COMPLETED, rec.error_message
+        assert rec.primary_cleanup_status == "verified"
     else:
         assert rec.final_status == MissionEnvelopeStatus.INTERRUPTED
 
@@ -1444,6 +1453,107 @@ def test_wave2a_persistent_real_mcp_server_lifecycle_and_env_isolation(
         project_id=project.id,
         envelope_id=env.id,
         request_id=f"req_after_{scenario}",
+    )
+    assert after.allowed is False and after.reason_code == "authentication_failed"
+
+
+def test_wave2a_mcp_shutdown_failure_sets_primary_cleanup_failed_and_revokes_token(
+    tmp_path: Path,
+) -> None:
+    """Falha no encerramento do processo MCP não é silenciada: persiste primary_cleanup_status='failed' e revoga token."""
+    seeded = _seed_single_authorized_envelope(tmp_path, mission_id="msn_cleanup_fail")
+    repo: CockpitRepository = seeded["repo"]
+    project = seeded["project"]
+    env = seeded["env"]
+    captured_tokens: list[str] = []
+
+    class _StubbornProc:
+        stdin = None
+        stdout = None
+        stderr = None
+
+        def poll(self) -> int | None:
+            return None
+
+        def terminate(self) -> None:
+            raise OSError("falha simulada no terminate")
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise AssertionError("wait não deveria ser chamado após terminate falhar")
+
+    def _spawn_stubborn(mcp_env: dict[str, str]) -> _StubbornProc:
+        captured_tokens.append(mcp_env["COCKPIT_MCP_TOKEN"])
+        return _StubbornProc()
+
+    def _harness_ok(
+        config: AppContainerConfig,
+        python_args: Sequence[str],
+        *,
+        working_subdir: str | None = None,
+        pre_execution_hook: Callable[[Path], None] | None = None,
+        post_execution_hook: Callable[[Path, AppContainerResult], None] | None = None,
+    ) -> AppContainerResult:
+        work_dir = tmp_path / "sb_cleanup_fail"
+        if work_dir.exists():
+            shutil.rmtree(work_dir)
+        cwd = work_dir / (working_subdir or "cwd")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if pre_execution_hook:
+            pre_execution_hook(cwd)
+        (cwd / "src" / "app.py").write_text("print('v2')\n", encoding="utf-8")
+        res = AppContainerResult(
+            exit_code=0,
+            stdout="OK\n",
+            stderr="",
+            output_truncated=False,
+            timed_out=False,
+            termination_state=TerminationState.TERMINATION_CONFIRMED,
+            evidence=ExecutionEvidence(
+                creation=PhaseStatus.VERIFIED,
+                identity=PhaseStatus.VERIFIED,
+                environment=PhaseStatus.VERIFIED,
+                filesystem=PhaseStatus.VERIFIED,
+                network=PhaseStatus.NOT_APPLICABLE,
+                termination=TerminationState.TERMINATION_CONFIRMED,
+                cleanup=PhaseStatus.VERIFIED,
+            ),
+            cleanup_errors=(),
+            profile_name="test",
+            work_root=work_dir,
+            cwd=cwd,
+        )
+        if post_execution_hook:
+            post_execution_hook(cwd, res)
+        return res
+
+    svc = MissionExecutorService(repo, harness_runner=_harness_ok)
+    rec = svc.execute_envelope(
+        env.id,
+        repo_root=seeded["repo_root"],
+        appcontainer_config=AppContainerConfig(
+            python_exe=tmp_path / "python.exe",
+            sandbox_root=tmp_path / "sb_root_cleanup_fail",
+            timeout_seconds=15.0,
+            active_process_limit=4,
+            job_memory_limit_bytes=256 * 1024 * 1024,
+        ),
+        python_args=["-c", "pass"],
+        mcp_session_runner=_spawn_stubborn,
+    )
+
+    assert rec.final_status == MissionEnvelopeStatus.INTERRUPTED
+    assert rec.primary_cleanup_status == "failed"
+    assert "Cleanup MCP falhou" in rec.error_message
+    persisted = repo.get_mission_execution(rec.id)
+    assert persisted is not None
+    assert persisted.primary_cleanup_status == "failed"
+
+    ga = create_governed_access_layer(seeded["db_path"], require_execution_bound=True)
+    after = ga.get_compiled_context(
+        raw_token=captured_tokens[-1],
+        project_id=project.id,
+        envelope_id=env.id,
+        request_id="req_after_cleanup_fail",
     )
     assert after.allowed is False and after.reason_code == "authentication_failed"
 
