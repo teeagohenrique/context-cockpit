@@ -54,7 +54,7 @@ from cockpit.services.workspace_isolation import (
     WorkspaceManifest,
     _run_git_cmd,
     _validate_base_ref,
-    detect_self_modified_oracle,
+    analyze_oracle_closure,
     enforce_envelope_scope,
     hash_verification_workspace,
     inspect_workspace_changes,
@@ -629,9 +629,16 @@ class MissionExecutorService:
                 *inspection.modified_files,
                 *inspection.deleted_files,
             ]
-            oracle_paths = detect_self_modified_oracle(changed_paths)
-            if oracle_paths:
-                oracle_holder.extend(oracle_paths)
+            oracle_analysis = analyze_oracle_closure(
+                changed_paths,
+                workspace_root=process_cwd,
+                allowed_paths=dispatched_env.allowed_write_paths,
+            )
+            if oracle_analysis.compromised_paths:
+                oracle_holder.extend(oracle_analysis.compromised_paths)
+                return
+            if oracle_analysis.fail_closed_errors:
+                post_check_error.extend(oracle_analysis.fail_closed_errors)
                 return
 
             for cmd in check_commands:
@@ -725,11 +732,19 @@ class MissionExecutorService:
             checks_ok = all(c.passed for c in checks_holder)
             all_checks_ran = len(checks_holder) == len(check_commands)
 
+            capabilities_ok = (
+                effective_egress_policy.mode != EgressMode.LOCAL_ONLY
+                or (
+                    primary_res.capability_count in (None, 0)
+                    and primary_res.token_capability_count in (None, 0)
+                )
+            )
             succeeded = (
                 primary_res.termination_state == TerminationState.TERMINATION_CONFIRMED
                 and primary_res.evidence.cleanup == PhaseStatus.VERIFIED
                 and not primary_res.cleanup_errors
                 and not mcp_failed
+                and capabilities_ok
                 and not primary_res.timed_out
                 and primary_res.exit_code == 0
                 and inspection is not None

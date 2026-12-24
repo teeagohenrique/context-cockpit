@@ -820,6 +820,20 @@ def _setup_portable_runner_stubs(
         def FreeSid(self, _sid) -> None:
             return None
 
+        def OpenProcessToken(self, _hp, _access, h_token_ptr) -> int:
+            ctypes.cast(h_token_ptr, ctypes.POINTER(wa_mod.wintypes.HANDLE)).contents.value = 4001
+            return 1
+
+        def GetTokenInformation(self, _ht, _cls, buf, buf_len, ret_len_ptr) -> int:
+            needed = ctypes.sizeof(wa_mod._TOKEN_GROUPS)
+            ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
+            if buf is None or buf_len < needed:
+                return 0
+            tg = wa_mod._TOKEN_GROUPS()
+            tg.GroupCount = 0
+            ctypes.memmove(buf, ctypes.byref(tg), needed)
+            return 1
+
     class _FakeUserenv:
         def CreateAppContainerProfile(self, *_args) -> int:
             ctypes.cast(_args[-1], ctypes.POINTER(ctypes.c_void_p)).contents.value = 999

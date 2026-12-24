@@ -82,6 +82,10 @@ WAIT_OBJECT_0 = 0x00000000
 WAIT_TIMEOUT = 0x00000102
 _TERMINATE_WAIT_MS = 3000
 
+TOKEN_QUERY = 0x0008
+TokenCapabilities = 30
+ERROR_INSUFFICIENT_BUFFER = 122
+
 
 class TerminationState(StrEnum):
     """Contrato 3 termination proof states."""
@@ -115,6 +119,8 @@ class ExecutionEvidence:
     network: PhaseStatus = PhaseStatus.NOT_APPLICABLE
     termination: TerminationState = TerminationState.TERMINATION_UNCONFIRMED
     cleanup: PhaseStatus = PhaseStatus.PENDING
+    capability_count: int | None = None
+    token_capability_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -173,6 +179,16 @@ class AppContainerResult:
         return self.termination_state == TerminationState.TERMINATION_CONFIRMED
 
     @property
+    def capability_count(self) -> int | None:
+        """Return configured ``SECURITY_CAPABILITIES.CapabilityCount`` from ``ExecutionEvidence``."""
+        return self.evidence.capability_count
+
+    @property
+    def token_capability_count(self) -> int | None:
+        """Return inspected ``TOKEN_GROUPS.GroupCount`` from ``ExecutionEvidence``."""
+        return self.evidence.token_capability_count
+
+    @property
     def succeeded(self) -> bool:
         """Return True only when all phases and termination are confirmed and exit_code == 0."""
         return (
@@ -184,6 +200,8 @@ class AppContainerResult:
             and self.evidence.environment == PhaseStatus.VERIFIED
             and self.evidence.filesystem == PhaseStatus.VERIFIED
             and self.evidence.cleanup == PhaseStatus.VERIFIED
+            and self.evidence.capability_count in (None, 0)
+            and self.evidence.token_capability_count in (None, 0)
             and not self.cleanup_errors
         )
 
@@ -247,6 +265,20 @@ class _SECURITY_CAPABILITIES(ctypes.Structure):
         ("Capabilities", ctypes.c_void_p),
         ("CapabilityCount", wintypes.DWORD),
         ("Reserved", wintypes.DWORD),
+    ]
+
+
+class _SID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("Sid", ctypes.c_void_p),
+        ("Attributes", wintypes.DWORD),
+    ]
+
+
+class _TOKEN_GROUPS(ctypes.Structure):
+    _fields_ = [
+        ("GroupCount", wintypes.DWORD),
+        ("Groups", _SID_AND_ATTRIBUTES * 1),
     ]
 
 
@@ -528,6 +560,59 @@ def _rmtree_with_retry(
                 sleep_fn(delay)
 
 
+def _inspect_process_token_capability_count(
+    advapi32: ctypes.WinDLL,
+    kernel32: ctypes.WinDLL,
+    h_process: int,
+) -> int:
+    """Open the suspended child's token and return ``TOKEN_GROUPS.GroupCount``."""
+    h_token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(h_process, TOKEN_QUERY, ctypes.byref(h_token)):
+        raise AppContainerExecutionError(
+            f"OpenProcessToken failed: winerr={ctypes.get_last_error()}"
+        )
+    token_handle = int(h_token.value or 0)
+    if not token_handle:
+        raise AppContainerExecutionError("OpenProcessToken returned null handle")
+    try:
+        ret_len = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(
+            token_handle,
+            TokenCapabilities,
+            None,
+            0,
+            ctypes.byref(ret_len),
+        )
+        last_err = ctypes.get_last_error()
+        if ret_len.value < ctypes.sizeof(wintypes.DWORD):
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenCapabilities) size probe failed: "
+                f"winerr={last_err}, ret_len={ret_len.value}"
+            )
+        buf = ctypes.create_string_buffer(ret_len.value)
+        actual_len = wintypes.DWORD(0)
+        if not advapi32.GetTokenInformation(
+            token_handle,
+            TokenCapabilities,
+            buf,
+            ret_len.value,
+            ctypes.byref(actual_len),
+        ):
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenCapabilities) failed: winerr={ctypes.get_last_error()}"
+            )
+        if actual_len.value < ctypes.sizeof(wintypes.DWORD):
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenCapabilities) returned truncated buffer: "
+                f"{actual_len.value}"
+            )
+        if len(buf) >= ctypes.sizeof(_TOKEN_GROUPS):
+            return int(_TOKEN_GROUPS.from_buffer(buf).GroupCount)
+        return int(wintypes.DWORD.from_buffer(buf).value)
+    finally:
+        _close_handle_safe(kernel32, token_handle)
+
+
 def _poll_job_drained(
     kernel32: ctypes.WinDLL,
     h_job: int,
@@ -632,6 +717,8 @@ def run_python_in_appcontainer(
     fs_status = PhaseStatus.PENDING
     cleanup_status = PhaseStatus.PENDING
 
+    configured_cap_count: int | None = None
+    token_cap_count: int | None = None
     try:
         # 2. Create 0-capability AppContainer profile.
         hr = userenv.CreateAppContainerProfile(
@@ -825,6 +912,35 @@ def run_python_in_appcontainer(
             )
         creation_status = PhaseStatus.VERIFIED
 
+        # 7b. Verify configured and real kernel token capabilities while suspended.
+        configured_cap_count = int(sec_caps.CapabilityCount)
+        if configured_cap_count != 0 or sec_caps.Capabilities is not None:
+            if not kernel32.TerminateJobObject(h_job, 1):
+                kernel32.TerminateProcess(h_process, 1)
+            kernel32.WaitForSingleObject(h_process, _TERMINATE_WAIT_MS)
+            identity_status = PhaseStatus.FAILED
+            raise AppContainerExecutionError(
+                f"LOCAL_ONLY requires 0 capabilities; configured={configured_cap_count}"
+            )
+        try:
+            token_cap_count = _inspect_process_token_capability_count(
+                advapi32, kernel32, h_process
+            )
+        except Exception:
+            if not kernel32.TerminateJobObject(h_job, 1):
+                kernel32.TerminateProcess(h_process, 1)
+            kernel32.WaitForSingleObject(h_process, _TERMINATE_WAIT_MS)
+            identity_status = PhaseStatus.FAILED
+            raise
+        if token_cap_count != 0:
+            if not kernel32.TerminateJobObject(h_job, 1):
+                kernel32.TerminateProcess(h_process, 1)
+            kernel32.WaitForSingleObject(h_process, _TERMINATE_WAIT_MS)
+            identity_status = PhaseStatus.FAILED
+            raise AppContainerExecutionError(
+                f"LOCAL_ONLY AppContainer token has non-zero capabilities: {token_cap_count}"
+            )
+
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
         out_state: dict[str, int | bool] = {"total": 0, "truncated": False}
@@ -933,6 +1049,8 @@ def run_python_in_appcontainer(
                     network=PhaseStatus.NOT_APPLICABLE,
                     termination=termination_state,
                     cleanup=PhaseStatus.PENDING,
+                    capability_count=configured_cap_count,
+                    token_capability_count=token_cap_count,
                 ),
                 cleanup_errors=(),
                 profile_name=profile_name,
@@ -1020,6 +1138,8 @@ def run_python_in_appcontainer(
             network=PhaseStatus.NOT_APPLICABLE,
             termination=termination_state,
             cleanup=cleanup_status,
+            capability_count=configured_cap_count,
+            token_capability_count=token_cap_count,
         ),
         cleanup_errors=tuple(cleanup_errors),
         profile_name=profile_name,
