@@ -390,8 +390,24 @@ def test_l3_list_get_and_reconcile_executions(tmp_path: Path) -> None:
         assert det_res.status_code == 200
         assert det_res.json()["final_status"] == MissionEnvelopeStatus.DISPATCHED.value
 
-        # Reconcile -> INTERRUPTED
-        rec_res = client.post(f"/api/projects/{ids['project_id']}/executions/reconcile")
+        # Sem body (default min_age_seconds=60): protege execução recém-criada em DISPATCHED
+        rec_default = client.post(f"/api/projects/{ids['project_id']}/executions/reconcile")
+        assert rec_default.status_code == 200
+        assert rec_default.json() == []
+
+        # Com exclude_execution_ids e min_age_seconds=0: exclui execução explicitamente
+        rec_excluded = client.post(
+            f"/api/projects/{ids['project_id']}/executions/reconcile",
+            json={"min_age_seconds": 0, "exclude_execution_ids": [abandoned.id]},
+        )
+        assert rec_excluded.status_code == 200
+        assert rec_excluded.json() == []
+
+        # Reconcile explícito com min_age_seconds=0 -> INTERRUPTED
+        rec_res = client.post(
+            f"/api/projects/{ids['project_id']}/executions/reconcile",
+            json={"min_age_seconds": 0},
+        )
         assert rec_res.status_code == 200
         assert len(rec_res.json()) == 1
         assert rec_res.json()[0]["final_status"] == MissionEnvelopeStatus.INTERRUPTED.value

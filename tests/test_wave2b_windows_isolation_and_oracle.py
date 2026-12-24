@@ -1082,3 +1082,34 @@ def test_real_windows_appcontainer_zero_capabilities_before_resume() -> None:
     assert res.evidence.token_capability_count == 0
     assert res.evidence.token_is_app_container is True
     assert "ac_zero_caps_ok" in res.stdout
+
+
+def test_oracle_closure_handles_utf8_bom_in_root_and_transitive_modules(tmp_path: Path) -> None:
+    _write_file(
+        tmp_path,
+        "tests/test_bom_root.py",
+        "\ufeffimport src.helper_bom\n\ndef test_ok():\n    assert True\n",
+    )
+    _write_file(
+        tmp_path,
+        "src/helper_bom.py",
+        "\ufeffdef helper():\n    return 42\n",
+    )
+    _write_file(tmp_path, "src/app.py", "def main():\n    return 1\n")
+
+    ok_res = analyze_oracle_closure(
+        ["src/app.py"],
+        workspace_root=tmp_path,
+        allowed_paths=["src/app.py"],
+    )
+    assert ok_res.fail_closed_errors == ()
+    assert ok_res.blocked is False
+
+    bad_res = analyze_oracle_closure(
+        ["src/helper_bom.py"],
+        workspace_root=tmp_path,
+        allowed_paths=["src/app.py"],
+    )
+    assert bad_res.fail_closed_errors == ()
+    assert bad_res.blocked is True
+    assert bad_res.compromised_paths == ("src/helper_bom.py",)

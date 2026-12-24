@@ -673,7 +673,7 @@ def analyze_oracle_closure(
                         safe_path = _ensure_safe_workspace_subpath(
                             workspace_root, mod_rel, resolved_root=resolved_root
                         )
-                        source_text = safe_path.read_text(encoding="utf-8")
+                        source_text = safe_path.read_text(encoding="utf-8-sig")
                         static_imports, plugin_refs, mod_limits = (
                             _extract_static_imports_and_limitations(source_text, mod_rel)
                         )
