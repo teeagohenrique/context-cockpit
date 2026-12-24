@@ -1237,3 +1237,203 @@ def test_m6_m7_reject_different_python_paths_sharing_basename(tmp_path: Path) ->
             python_args=["-c", "pass"],
         )
     assert called is False
+
+
+def test_reconcile_hardening_active_guard_invalid_timestamp_and_concurrency_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from cockpit.access.credentials import CredentialStore
+    from cockpit.access.models import AccessPurpose, GrantScope
+    from cockpit.domain.models import MissionExecutionRecord
+
+    # 1. Execução ativa em outra instância MissionExecutorService(repo) sobre o mesmo DB é protegida
+    _db1, repo1, repo_root1, project_id1, env_id1 = _seed_authorized_envelope(tmp_path / "active_cross")
+    entered = threading.Event()
+    release = threading.Event()
+    exec_errors: list[BaseException] = []
+
+    def _blocking_runner(cfg, python_args, *, working_subdir="repo", pre_execution_hook=None, post_execution_hook=None):
+        entered.set()
+        release.wait(timeout=5.0)
+        return _fake_harness_runner(tmp_path / "active_cross")(
+            cfg,
+            python_args,
+            working_subdir=working_subdir,
+            pre_execution_hook=pre_execution_hook,
+            post_execution_hook=post_execution_hook,
+        )
+
+    svc_worker = MissionExecutorService(repo1, harness_runner=_blocking_runner)
+    svc_reconciler = MissionExecutorService(repo1)
+
+    t = threading.Thread(
+        target=lambda: _run_capture(
+            exec_errors,
+            lambda: svc_worker.execute_envelope(
+                env_id1,
+                repo_root=repo_root1,
+                appcontainer_config=_base_config(tmp_path / "active_cross"),
+                python_args=["-c", "pass"],
+            ),
+        )
+    )
+    t.start()
+    assert entered.wait(timeout=5.0)
+    try:
+        # Mesmo com min_age_seconds=0, a outra instância enxerga a execução ativa e não a interrompe
+        assert svc_reconciler.reconcile_abandoned_executions(project_id=project_id1, min_age_seconds=0) == []
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+    assert exec_errors == []
+    assert repo1.get_mission_envelope(env_id1).status == MissionEnvelopeStatus.COMPLETED  # type: ignore[union-attr]
+
+    # 2. started_at inválido com min_age_seconds=60 é pulado de forma fail-safe
+    _db2, repo2, _rr2, project_id2, env_id2 = _seed_authorized_envelope(tmp_path / "bad_ts")
+    env2 = repo2.get_mission_envelope(env_id2)
+    assert env2 is not None
+    bad_rec = repo2.create_mission_execution(
+        MissionExecutionRecord(
+            project_id=project_id2,
+            mission_id=env2.mission_id,
+            envelope_id=env_id2,
+            base_commit_sha="deadbeef",
+            final_status=MissionEnvelopeStatus.DISPATCHED,
+            started_at="not-an-iso-timestamp",
+        )
+    )
+    svc2 = MissionExecutorService(repo2)
+    assert svc2.reconcile_abandoned_executions(project_id=project_id2, min_age_seconds=60) == []
+    still_dispatched = repo2.get_mission_execution(bad_rec.id)
+    assert still_dispatched is not None and still_dispatched.final_status == MissionEnvelopeStatus.DISPATCHED
+
+    # 3. Concorrência no ramo sem envelope DISPATCHED + ordem (DB antes de revogar credenciais)
+    db3, repo3, _rr3, project_id3, env_id3 = _seed_authorized_envelope(tmp_path / "concurrent_else")
+    env3 = repo3.get_mission_envelope(env_id3)
+    assert env3 is not None
+    # Envelope já em COMPLETED (ramo else de reconcile)
+    svc3 = MissionExecutorService(repo3)
+    svc3.envelope_svc.transition_status(
+        env_id3,
+        MissionEnvelopeStatus.DISPATCHED,
+        actor="executor",
+        decision_ref="auth",
+        reason="dispatch",
+    )
+    svc3.envelope_svc.transition_status(
+        env_id3,
+        MissionEnvelopeStatus.COMPLETED,
+        actor="executor",
+        decision_ref="auth",
+        reason="completed",
+    )
+    rec_race = repo3.create_mission_execution(
+        MissionExecutionRecord(
+            project_id=project_id3,
+            mission_id=env3.mission_id,
+            envelope_id=env_id3,
+            base_commit_sha="deadbeef",
+            final_status=MissionEnvelopeStatus.DISPATCHED,
+            started_at="2020-01-01T00:00:00+00:00",
+        )
+    )
+    rec_second = repo3.create_mission_execution(
+        MissionExecutionRecord(
+            project_id=project_id3,
+            mission_id=env3.mission_id,
+            envelope_id=env_id3,
+            base_commit_sha="deadbeef",
+            final_status=MissionEnvelopeStatus.DISPATCHED,
+            started_at="2020-01-02T00:00:00+00:00",
+        )
+    )
+
+    cred_store = CredentialStore(db3)
+    for eid in (rec_race.id, rec_second.id):
+        cred_store.issue_credential(
+            raw_token=CredentialStore.generate_opaque_token(),
+            client_id_institutional=f"mcp_exec:{eid}",
+            allowed_purposes=[p.value for p in AccessPurpose],
+            allowed_projects=[project_id3],
+            allowed_tools=["get_project_brief"],
+            expires_at="2099-01-01T00:00:00+00:00",
+            grant_scope=GrantScope.EXECUTION_BOUND,
+            mission_id=env3.mission_id,
+            envelope_id=env_id3,
+            execution_id=eid,
+        )
+
+    revoked_calls: list[str] = []
+    orig_revoke = CredentialStore.revoke_execution_bound_credentials
+    orig_mark = repo3.mark_mission_execution_interrupted_if_dispatched
+
+    def _spy_revoke(self_cs, execution_id, *, revoked_by, rationale):
+        revoked_calls.append(execution_id)
+        return orig_revoke(self_cs, execution_id, revoked_by=revoked_by, rationale=rationale)
+
+    def _race_mark(rec_arg):
+        if rec_arg.id == rec_race.id:
+            # Simula outra thread finalizando rec_race para COMPLETED imediatamente antes do UPDATE
+            with db3.immediate_transaction() as conn:
+                conn.execute(
+                    "UPDATE mission_executions SET final_status = ? WHERE id = ?",
+                    (MissionEnvelopeStatus.COMPLETED.value, rec_race.id),
+                )
+        return orig_mark(rec_arg)
+
+    monkeypatch.setattr(CredentialStore, "revoke_execution_bound_credentials", _spy_revoke)
+    monkeypatch.setattr(repo3, "mark_mission_execution_interrupted_if_dispatched", _race_mark)
+
+    reconciled3 = svc3.reconcile_abandoned_executions(project_id=project_id3)
+    # rec_race sofreu ConcurrentModificationError, não foi sobrescrito e NÃO teve credenciais revogadas;
+    # o lote continuou e reconciliou rec_second normalmente.
+    assert [r.id for r in reconciled3] == [rec_second.id]
+    assert revoked_calls == [rec_second.id]
+    race_final = repo3.get_mission_execution(rec_race.id)
+    assert race_final is not None and race_final.final_status == MissionEnvelopeStatus.COMPLETED
+
+
+def _run_capture(errors: list[BaseException], fn) -> None:
+    try:
+        fn()
+    except BaseException as exc:  # noqa: BLE001
+        errors.append(exc)
+
+
+def test_execute_envelope_cleanup_exception_still_runs_fallback_and_discards_active(
+    tmp_path: Path,
+) -> None:
+    from cockpit.services.mission_executor import _ACTIVE_EXECUTIONS, _db_identity_key
+
+    db, repo, repo_root, project_id, env_id = _seed_authorized_envelope(tmp_path / "cleanup_exc")
+
+    class _ExplodingPollProcess:
+        def poll(self):
+            raise RuntimeError("poll exploded during cleanup")
+
+    def _runner_that_aborts(cfg, python_args, *, working_subdir="repo", pre_execution_hook=None, post_execution_hook=None):
+        raise KeyboardInterrupt("simulated abort before finalize")
+
+    svc = MissionExecutorService(repo, harness_runner=_runner_that_aborts)
+    with pytest.raises(RuntimeError, match="poll exploded during cleanup"):
+        svc.execute_envelope(
+            env_id,
+            repo_root=repo_root,
+            appcontainer_config=_base_config(tmp_path / "cleanup_exc"),
+            python_args=["-c", "pass"],
+            mcp_session_runner=lambda _env: _ExplodingPollProcess(),
+        )
+
+    env_after = repo.get_mission_envelope(env_id)
+    assert env_after is not None and env_after.status == MissionEnvelopeStatus.INTERRUPTED
+    execs = repo.list_mission_executions(project_id)
+    assert len(execs) == 1
+    assert execs[0].final_status == MissionEnvelopeStatus.INTERRUPTED
+    assert execs[0].primary_cleanup_status == "failed"
+    assert "poll exploded during cleanup" in execs[0].error_message
+
+    db_key = _db_identity_key(db)
+    assert (db_key, execs[0].id) not in _ACTIVE_EXECUTIONS

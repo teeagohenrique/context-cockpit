@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -68,6 +70,20 @@ MAX_JOB_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
 MIN_ACTIVE_PROCESS_LIMIT = 4
 MAX_ACTIVE_PROCESS_LIMIT = 16
 MAX_OUTPUT_BYTES = 1024 * 1024
+
+logger = logging.getLogger(__name__)
+# Registro em memória restrito ao processo atual (cobre múltiplas threads e instâncias de
+# MissionExecutorService no mesmo processo sobre o mesmo SQLite). Não protege execuções em
+# outros processos; deployments multiprocess exigem lease/heartbeat persistido.
+_ACTIVE_EXECUTIONS_LOCK = threading.Lock()
+_ACTIVE_EXECUTIONS: set[tuple[str, str]] = set()
+
+
+def _db_identity_key(db: Any) -> str:
+    raw = str(getattr(db, "db_path", ""))
+    if raw == ":memory:":
+        return f"mem:{id(db)}"
+    return str(Path(raw).resolve()).casefold()
 
 
 class MissionExecutionError(RuntimeError):
@@ -484,6 +500,10 @@ class MissionExecutorService:
             trace_id=effective_trace_id,
         )
 
+        db_key = _db_identity_key(self.repo.db)
+        with _ACTIVE_EXECUTIONS_LOCK:
+            _ACTIVE_EXECUTIONS.add((db_key, initial_record.id))
+
         # Claim atômico AUTHORIZED -> DISPATCHED + criação do registro em uma única transação.
         try:
             dispatched_env, record = self.repo.claim_mission_execution_atomic(
@@ -493,9 +513,15 @@ class MissionExecutorService:
                 record=initial_record,
             )
         except ConcurrentModificationError as exc:
+            with _ACTIVE_EXECUTIONS_LOCK:
+                _ACTIVE_EXECUTIONS.discard((db_key, initial_record.id))
             raise ExecutionPreconditionError(
                 f"MissionEnvelope {envelope.id} já foi reivindicado concorrentemente."
             ) from exc
+        except BaseException:
+            with _ACTIVE_EXECUTIONS_LOCK:
+                _ACTIVE_EXECUTIONS.discard((db_key, initial_record.id))
+            raise
 
         manifest_holder: list[WorkspaceManifest] = []
         inspection_holder: list[WorkspaceDiffResult] = []
@@ -984,39 +1010,58 @@ class MissionExecutorService:
             finalized = True
             return record
         finally:
-            mcp_failed, mcp_cleanup_reason = _cleanup_mcp_session()
-            if not finalized:
-                current_env = self.repo.get_mission_envelope(dispatched_env.id)
-                if current_env is not None and current_env.status == MissionEnvelopeStatus.DISPATCHED:
-                    now = utc_now_iso()
-                    fallback_err = "Execução interrompida antes da finalização."
-                    if mcp_failed and mcp_cleanup_reason:
-                        fallback_err = f"{fallback_err} | Cleanup MCP falhou: {mcp_cleanup_reason}"
-                    fallback_rec = record.model_copy(
-                        update={
-                            "patch_discarded": True,
-                            "diff_text": "",
-                            "final_status": MissionEnvelopeStatus.INTERRUPTED,
-                            "error_message": fallback_err,
-                            "finished_at": now,
-                            "primary_cleanup_status": "failed" if mcp_failed else None,
-                            "self_modified_oracle": False,
-                            "governance_verdict": GovernanceVerdict.VERIFY,
-                        }
-                    )
-                    fallback_tr = MissionEnvelopeTransition(
-                        envelope_id=dispatched_env.id,
-                        from_status=MissionEnvelopeStatus.DISPATCHED,
-                        to_status=MissionEnvelopeStatus.INTERRUPTED,
-                        actor=actor,
-                        decision_ref=dispatched_env.authorization_ref,
-                        reason=fallback_err,
-                        recorded_at=now,
-                    )
-                    self.repo.finalize_mission_execution_atomic(
-                        fallback_rec,
-                        transition=fallback_tr,
-                    )
+            try:
+                cleanup_exc: BaseException | None = None
+                mcp_failed = False
+                mcp_cleanup_reason = ""
+                try:
+                    mcp_failed, mcp_cleanup_reason = _cleanup_mcp_session()
+                except BaseException as exc:  # noqa: BLE001
+                    cleanup_exc = exc
+                    mcp_failed = True
+                    mcp_cleanup_reason = f"{type(exc).__name__}: {exc}"
+                if not finalized:
+                    current_env = self.repo.get_mission_envelope(dispatched_env.id)
+                    if (
+                        current_env is not None
+                        and current_env.status == MissionEnvelopeStatus.DISPATCHED
+                    ):
+                        now = utc_now_iso()
+                        fallback_err = "Execução interrompida antes da finalização."
+                        if mcp_failed and mcp_cleanup_reason:
+                            fallback_err = (
+                                f"{fallback_err} | Cleanup MCP falhou: {mcp_cleanup_reason}"
+                            )
+                        fallback_rec = record.model_copy(
+                            update={
+                                "patch_discarded": True,
+                                "diff_text": "",
+                                "final_status": MissionEnvelopeStatus.INTERRUPTED,
+                                "error_message": fallback_err,
+                                "finished_at": now,
+                                "primary_cleanup_status": "failed" if mcp_failed else None,
+                                "self_modified_oracle": False,
+                                "governance_verdict": GovernanceVerdict.VERIFY,
+                            }
+                        )
+                        fallback_tr = MissionEnvelopeTransition(
+                            envelope_id=dispatched_env.id,
+                            from_status=MissionEnvelopeStatus.DISPATCHED,
+                            to_status=MissionEnvelopeStatus.INTERRUPTED,
+                            actor=actor,
+                            decision_ref=dispatched_env.authorization_ref,
+                            reason=fallback_err,
+                            recorded_at=now,
+                        )
+                        self.repo.finalize_mission_execution_atomic(
+                            fallback_rec,
+                            transition=fallback_tr,
+                        )
+                if cleanup_exc is not None:
+                    raise cleanup_exc
+            finally:
+                with _ACTIVE_EXECUTIONS_LOCK:
+                    _ACTIVE_EXECUTIONS.discard((db_key, record.id))
 
     def reconcile_abandoned_executions(
         self,
@@ -1026,9 +1071,19 @@ class MissionExecutorService:
         exclude_execution_ids: Iterable[str] | None = None,
         min_age_seconds: float | None = None,
     ) -> list[MissionExecutionRecord]:
-        """Reconcilia execuções presas em ``DISPATCHED`` após queda abrupta do controlador."""
+        """Reconcilia execuções presas em ``DISPATCHED`` após queda abrupta do controlador.
+
+        A proteção automática contra interrupção de execuções ativas via registro em memória
+        cobre apenas concorrência in-process (múltiplas threads e instâncias de
+        ``MissionExecutorService`` no mesmo processo sobre o mesmo SQLite). Execuções em
+        outros processos não são visíveis por esse registro; deployments multiprocess sobre
+        o mesmo banco exigem mecanismo persistido (como lease/heartbeat).
+        """
         abandoned = self.repo.list_abandoned_executions(project_id)
-        excluded = set(exclude_execution_ids or ())
+        db_key = _db_identity_key(self.repo.db)
+        with _ACTIVE_EXECUTIONS_LOCK:
+            active_ids = {eid for dk, eid in _ACTIVE_EXECUTIONS if dk == db_key}
+        excluded = set(exclude_execution_ids or ()) | active_ids
         now_dt = datetime.now(UTC)
         now = now_dt.isoformat()
         cred_store = CredentialStore(self.repo.db)
@@ -1044,12 +1099,14 @@ class MissionExecutorService:
                     if (now_dt - started_dt).total_seconds() < min_age_seconds:
                         continue
                 except ValueError:
-                    pass
-            cred_store.revoke_execution_bound_credentials(
-                rec.id,
-                revoked_by=actor,
-                rationale="Reconciliação de execução abandonada em DISPATCHED.",
-            )
+                    if min_age_seconds > 0:
+                        logger.warning(
+                            "Execução %s ignorada na reconciliação: started_at inválido (%r) com min_age_seconds=%s.",
+                            rec.id,
+                            rec.started_at,
+                            min_age_seconds,
+                        )
+                        continue
             updated = rec.model_copy(
                 update={
                     "termination_state": TerminationState.TERMINATION_UNCONFIRMED.value,
@@ -1064,19 +1121,31 @@ class MissionExecutorService:
                 }
             )
             env = self.repo.get_mission_envelope(rec.envelope_id)
-            if env is not None and env.status == MissionEnvelopeStatus.DISPATCHED:
-                tr = MissionEnvelopeTransition(
-                    envelope_id=env.id,
-                    from_status=MissionEnvelopeStatus.DISPATCHED,
-                    to_status=MissionEnvelopeStatus.INTERRUPTED,
-                    actor=actor,
-                    decision_ref=env.authorization_ref,
-                    reason="Reconciliação de execução abandonada em DISPATCHED.",
-                    recorded_at=now,
+            try:
+                if env is not None and env.status == MissionEnvelopeStatus.DISPATCHED:
+                    tr = MissionEnvelopeTransition(
+                        envelope_id=env.id,
+                        from_status=MissionEnvelopeStatus.DISPATCHED,
+                        to_status=MissionEnvelopeStatus.INTERRUPTED,
+                        actor=actor,
+                        decision_ref=env.authorization_ref,
+                        reason="Reconciliação de execução abandonada em DISPATCHED.",
+                        recorded_at=now,
+                    )
+                    self.repo.finalize_mission_execution_atomic(updated, transition=tr)
+                else:
+                    self.repo.mark_mission_execution_interrupted_if_dispatched(updated)
+            except ConcurrentModificationError:
+                logger.info(
+                    "Execução %s já transicionada concorrentemente durante reconciliação; pulando.",
+                    rec.id,
                 )
-                self.repo.finalize_mission_execution_atomic(updated, transition=tr)
-            else:
-                self.repo.update_mission_execution(updated)
+                continue
+            cred_store.revoke_execution_bound_credentials(
+                rec.id,
+                revoked_by=actor,
+                rationale="Reconciliação de execução abandonada em DISPATCHED.",
+            )
             reconciled.append(updated)
         return reconciled
 

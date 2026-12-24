@@ -9,9 +9,9 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cockpit.api.session_auth import LocalSessionManager
@@ -174,6 +174,21 @@ class ReconcileIntegrationRequest(BaseModel):
         if value is not None and "\x00" in value:
             raise ValueError("repo_root não pode conter byte NUL.")
         return value
+
+
+class ReconcileProjectExecutionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    min_age_seconds: int = Field(default=60, ge=0)
+    exclude_execution_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("exclude_execution_ids")
+    @classmethod
+    def _reject_blank_or_nul_ids(cls, values: list[str]) -> list[str]:
+        for value in values:
+            if "\x00" in value or not value.strip():
+                raise ValueError("exclude_execution_ids não pode conter vazio nem byte NUL.")
+        return values
 
 
 class RecordFeedbackRequest(BaseModel):
@@ -374,10 +389,16 @@ def create_l3_router(
     def reconcile_project_executions(
         project_id: str,
         request: Request,
+        body: Annotated[ReconcileProjectExecutionsRequest | None, Body()] = None,
     ) -> list[dict[str, Any]]:
         _require_project(project_id)
+        params = body or ReconcileProjectExecutionsRequest()
         exec_svc = _get_executor(request)
-        reconciled = exec_svc.reconcile_abandoned_executions(project_id=project_id)
+        reconciled = exec_svc.reconcile_abandoned_executions(
+            project_id=project_id,
+            min_age_seconds=params.min_age_seconds,
+            exclude_execution_ids=params.exclude_execution_ids,
+        )
         return [r.model_dump() for r in reconciled]
 
     @router.post(

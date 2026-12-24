@@ -2988,7 +2988,7 @@ class CockpitRepository:
         if not expected_envelope_hash.strip():
             raise ValueError("expected_envelope_hash é obrigatório para claim atômico.")
         now = transition.recorded_at
-        with self.db.transaction() as conn:
+        with self.db.immediate_transaction() as conn:
             cur = conn.execute(
                 """
                 UPDATE mission_envelopes
@@ -3094,7 +3094,7 @@ class CockpitRepository:
     ) -> MissionExecutionRecord:
         """Persiste ``Evidence`` (opcional), ``mission_executions`` e ``DISPATCHED -> COMPLETED|INTERRUPTED`` atomicamente."""
         now = transition.recorded_at
-        with self.db.transaction() as conn:
+        with self.db.immediate_transaction() as conn:
             if evidence is not None:
                 conn.execute(
                     """
@@ -3133,7 +3133,7 @@ class CockpitRepository:
                     violations_json = ?, check_results_json = ?, evidence_ids_json = ?,
                     final_status = ?, error_message = ?, finished_at = ?,
                     primary_cleanup_status = ?
-                WHERE id = ?
+                WHERE id = ? AND final_status = ?
                 """,
                 (
                     record.result_state_hash,
@@ -3154,11 +3154,12 @@ class CockpitRepository:
                     record.finished_at,
                     record.primary_cleanup_status,
                     record.id,
+                    MissionEnvelopeStatus.DISPATCHED.value,
                 ),
             )
             if cur_exec.rowcount == 0:
                 raise ConcurrentModificationError(
-                    f"MissionExecutionRecord {record.id} nÃ£o encontrado."
+                    f"MissionExecutionRecord {record.id} não encontrado ou não está mais em dispatched."
                 )
 
             cur_env = conn.execute(
@@ -3198,6 +3199,56 @@ class CockpitRepository:
                     transition.recorded_at,
                 ),
             )
+        return record
+
+    def mark_mission_execution_interrupted_if_dispatched(
+        self,
+        record: MissionExecutionRecord,
+    ) -> MissionExecutionRecord:
+        """Transiciona execução de ``dispatched`` para ``interrupted`` sob ``BEGIN IMMEDIATE``."""
+        if record.final_status != MissionEnvelopeStatus.INTERRUPTED:
+            raise ValueError(
+                "mark_mission_execution_interrupted_if_dispatched aceita exclusivamente "
+                f"registros com final_status == INTERRUPTED (recebido: {record.final_status.value!r})."
+            )
+        with self.db.immediate_transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE mission_executions
+                SET result_state_hash = ?, termination_state = ?, exit_code = ?,
+                    stdout = ?, stderr = ?, output_truncated = ?, timed_out = ?,
+                    scope_allowed = ?, patch_discarded = ?, diff_text = ?,
+                    violations_json = ?, check_results_json = ?, evidence_ids_json = ?,
+                    final_status = ?, error_message = ?, finished_at = ?,
+                    primary_cleanup_status = ?
+                WHERE id = ? AND final_status = ?
+                """,
+                (
+                    record.result_state_hash,
+                    record.termination_state,
+                    record.exit_code,
+                    record.stdout,
+                    record.stderr,
+                    int(record.output_truncated),
+                    int(record.timed_out),
+                    int(record.scope_allowed),
+                    int(record.patch_discarded),
+                    record.diff_text,
+                    json.dumps(record.violations),
+                    json.dumps(record.check_results),
+                    json.dumps(record.evidence_ids),
+                    record.final_status.value,
+                    record.error_message,
+                    record.finished_at,
+                    record.primary_cleanup_status,
+                    record.id,
+                    MissionEnvelopeStatus.DISPATCHED.value,
+                ),
+            )
+            if cur.rowcount == 0:
+                raise ConcurrentModificationError(
+                    f"MissionExecutionRecord {record.id} não encontrado ou não está mais em dispatched."
+                )
         return record
 
     def create_mission_execution(self, record: MissionExecutionRecord) -> MissionExecutionRecord:
