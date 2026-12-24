@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import os
-from collections.abc import Callable, Sequence
+import subprocess
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -102,6 +103,16 @@ class CheckCommandResult:
 
 HarnessRunner = Callable[..., AppContainerResult]
 CheckRunner = Callable[[Path, CommandSpec, AppContainerConfig], CheckCommandResult]
+
+
+def sanitize_non_mcp_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Retorna cópia do ambiente sem credenciais MCP para subprocessos não-MCP."""
+    source = os.environ if base_env is None else base_env
+    return {
+        k: v
+        for k, v in source.items()
+        if k not in {"COCKPIT_MCP_TOKEN", "COCKPIT_MCP_REQUIRE_EXECUTION_BOUND"}
+    }
 
 
 def build_clamped_appcontainer_config(
@@ -470,33 +481,9 @@ class MissionExecutorService:
         finalized = False
 
         cred_store = CredentialStore(self.repo.db)
-        mcp_raw_token = CredentialStore.generate_opaque_token()
-        mcp_expires_at = (
-            datetime.now(UTC) + timedelta(seconds=max(60, int(clamped_cfg.timeout_seconds) + 60))
-        ).isoformat()
-        _, mcp_cred = cred_store.issue_credential(
-            raw_token=mcp_raw_token,
-            client_id_institutional=f"mcp_exec:{record.id}",
-            allowed_purposes=[p.value for p in AccessPurpose],
-            allowed_projects=[dispatched_env.project_id],
-            allowed_tools=[
-                "get_project_brief",
-                "get_envelope_state",
-                "get_governed_knowledge",
-                "get_compiled_context",
-            ],
-            expires_at=mcp_expires_at,
-            grant_scope=GrantScope.EXECUTION_BOUND,
-            mission_id=dispatched_env.mission_id,
-            envelope_id=dispatched_env.id,
-            execution_id=record.id,
-        )
-        mcp_dedicated_env = {
-            "COCKPIT_DB_PATH": str(self.repo.db.db_path),
-            "COCKPIT_MCP_TOKEN": mcp_raw_token,
-            "COCKPIT_MCP_REQUIRE_EXECUTION_BOUND": "1",
-        }
-        mcp_process_holder: list[Any] = []
+        mcp_token_id: str | None = None
+        mcp_token_secret: str | None = None
+        mcp_process: Any = None
 
         def _pre_hook(process_cwd: Path) -> None:
             manifest = materialize_isolated_workspace(
@@ -576,10 +563,36 @@ class MissionExecutorService:
                     )
 
         try:
+            mcp_token_secret = CredentialStore.generate_opaque_token()
+            mcp_expires_at = (
+                datetime.now(UTC)
+                + timedelta(seconds=max(60, int(clamped_cfg.timeout_seconds) + 60))
+            ).isoformat()
+            _, mcp_cred = cred_store.issue_credential(
+                raw_token=mcp_token_secret,
+                client_id_institutional=f"mcp_exec:{record.id}",
+                allowed_purposes=[p.value for p in AccessPurpose],
+                allowed_projects=[dispatched_env.project_id],
+                allowed_tools=[
+                    "get_project_brief",
+                    "get_envelope_state",
+                    "get_governed_knowledge",
+                    "get_compiled_context",
+                ],
+                expires_at=mcp_expires_at,
+                grant_scope=GrantScope.EXECUTION_BOUND,
+                mission_id=dispatched_env.mission_id,
+                envelope_id=dispatched_env.id,
+                execution_id=record.id,
+            )
+            mcp_token_id = mcp_cred.token_id
+            mcp_dedicated_env = {
+                "COCKPIT_DB_PATH": str(self.repo.db.db_path),
+                "COCKPIT_MCP_TOKEN": mcp_token_secret,
+                "COCKPIT_MCP_REQUIRE_EXECUTION_BOUND": "1",
+            }
             if mcp_session_runner is not None:
-                mcp_handle = mcp_session_runner(dict(mcp_dedicated_env))
-                if mcp_handle is not None:
-                    mcp_process_holder.append(mcp_handle)
+                mcp_process = mcp_session_runner(dict(mcp_dedicated_env))
             runner_res = self.harness_runner(
                 clamped_cfg,
                 list(python_args),
@@ -588,8 +601,9 @@ class MissionExecutorService:
                 post_execution_hook=_post_hook,
             )
             primary_res = runner_res
-            safe_stdout = redact_secrets(primary_res.stdout, extra_secrets=(mcp_raw_token,))
-            safe_stderr = redact_secrets(primary_res.stderr, extra_secrets=(mcp_raw_token,))
+            extra_secrets = (mcp_token_secret,) if mcp_token_secret else ()
+            safe_stdout = redact_secrets(primary_res.stdout, extra_secrets=extra_secrets)
+            safe_stderr = redact_secrets(primary_res.stderr, extra_secrets=extra_secrets)
 
             inspection = inspection_holder[0] if inspection_holder else None
             scope_res = scope_holder[0] if scope_holder else None
@@ -794,9 +808,10 @@ class MissionExecutorService:
             return record
         except Exception as exc:  # noqa: BLE001
             now = utc_now_iso()
+            extra_secrets = (mcp_token_secret,) if mcp_token_secret else ()
             safe_err = redact_secrets(
                 f"Falha inesperada na execução: {exc}",
-                extra_secrets=(mcp_raw_token,),
+                extra_secrets=extra_secrets,
             )
             record = record.model_copy(
                 update={
@@ -827,21 +842,40 @@ class MissionExecutorService:
             finalized = True
             return record
         finally:
-            for mcp_proc in mcp_process_holder:
+            if mcp_process is not None:
+                stdin_pipe = getattr(mcp_process, "stdin", None)
+                if stdin_pipe is not None:
+                    with contextlib.suppress(Exception):
+                        stdin_pipe.close()
                 try:
-                    if hasattr(mcp_proc, "terminate") and hasattr(mcp_proc, "poll"):
-                        if mcp_proc.poll() is None:
-                            mcp_proc.terminate()
-                        mcp_proc.wait(timeout=5)
+                    if hasattr(mcp_process, "poll") and hasattr(mcp_process, "terminate"):
+                        if mcp_process.poll() is None:
+                            mcp_process.terminate()
+                            if hasattr(mcp_process, "wait"):
+                                try:
+                                    mcp_process.wait(timeout=5)
+                                except subprocess.TimeoutExpired:
+                                    if hasattr(mcp_process, "kill"):
+                                        mcp_process.kill()
+                                    mcp_process.wait(timeout=5)
+                        elif hasattr(mcp_process, "wait"):
+                            mcp_process.wait(timeout=5)
                 except Exception:  # noqa: BLE001
                     pass
-            with contextlib.suppress(Exception):
-                cred_store.revoke_credential(
-                    token_id=mcp_cred.token_id,
-                    revoked_by=actor,
-                    rationale=f"Encerramento da execução {record.id}.",
-                    idempotent=True,
-                )
+                finally:
+                    for pipe_name in ("stdout", "stderr"):
+                        pipe = getattr(mcp_process, pipe_name, None)
+                        if pipe is not None:
+                            with contextlib.suppress(Exception):
+                                pipe.close()
+            if mcp_token_id is not None:
+                with contextlib.suppress(Exception):
+                    cred_store.revoke_credential(
+                        token_id=mcp_token_id,
+                        revoked_by=actor,
+                        rationale=f"Encerramento da execução {record.id}.",
+                        idempotent=True,
+                    )
             if not finalized:
                 current_env = self.repo.get_mission_envelope(dispatched_env.id)
                 if current_env is not None and current_env.status == MissionEnvelopeStatus.DISPATCHED:
@@ -876,13 +910,28 @@ class MissionExecutorService:
         *,
         project_id: str | None = None,
         actor: str = "reconciler",
+        exclude_execution_ids: Iterable[str] | None = None,
+        min_age_seconds: float | None = None,
     ) -> list[MissionExecutionRecord]:
         """Reconcilia execuções presas em ``DISPATCHED`` após queda abrupta do controlador."""
         abandoned = self.repo.list_abandoned_executions(project_id)
+        excluded = set(exclude_execution_ids or ())
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
         cred_store = CredentialStore(self.repo.db)
         reconciled: list[MissionExecutionRecord] = []
-        now = utc_now_iso()
         for rec in abandoned:
+            if rec.id in excluded:
+                continue
+            if min_age_seconds is not None:
+                try:
+                    started_dt = datetime.fromisoformat(rec.started_at)
+                    if started_dt.tzinfo is None:
+                        started_dt = started_dt.replace(tzinfo=UTC)
+                    if (now_dt - started_dt).total_seconds() < min_age_seconds:
+                        continue
+                except ValueError:
+                    pass
             cred_store.revoke_execution_bound_credentials(
                 rec.id,
                 revoked_by=actor,

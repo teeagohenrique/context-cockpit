@@ -58,7 +58,7 @@ from cockpit.harness.win_appcontainer import (
 from cockpit.repositories.database import DEFAULT_MIGRATIONS_DIR, DEFAULT_SCHEMA_PATH, Database
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.mission_envelope import MissionEnvelopeService
-from cockpit.services.mission_executor import MissionExecutorService
+from cockpit.services.mission_executor import MissionExecutorService, sanitize_non_mcp_env
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -1104,3 +1104,435 @@ def test_mission_executor_stdio_e2e_lifecycle_and_reconcile(tmp_path: Path) -> N
         ).allowed
         is True
     )
+
+
+def _mcp_stdio_rpc_call(
+    proc: subprocess.Popen[bytes],
+    project_id: str,
+    envelope_id: str,
+    request_id: str,
+) -> dict[str, Any]:
+    assert proc.stdin is not None and proc.stdout is not None
+    init_req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "wave2a-test", "version": "1.0"},
+        },
+    }
+    proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
+    proc.stdin.flush()
+    init_line = proc.stdout.readline().decode("utf-8")
+    assert init_line, "Servidor MCP encerrou stdout antes da resposta initialize"
+    init_resp = json.loads(init_line)
+    assert "result" in init_resp, init_resp
+
+    notif = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    proc.stdin.write((json.dumps(notif) + "\n").encode("utf-8"))
+    proc.stdin.flush()
+
+    call_req = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "get_compiled_context",
+            "arguments": {
+                "project_id": project_id,
+                "envelope_id": envelope_id,
+                "request_id": request_id,
+            },
+        },
+    }
+    proc.stdin.write((json.dumps(call_req) + "\n").encode("utf-8"))
+    proc.stdin.flush()
+    call_line = proc.stdout.readline().decode("utf-8")
+    assert call_line, "Servidor MCP encerrou stdout antes da resposta tools/call"
+    call_resp = json.loads(call_line)
+    assert "result" in call_resp, call_resp
+    text = "".join(c["text"] for c in call_resp["result"]["content"] if c["type"] == "text")
+    return json.loads(text)
+
+
+def _seed_single_authorized_envelope(
+    tmp_path: Path, *, mission_id: str = "msn_lifecyc"
+) -> dict[str, Any]:
+    db_path = tmp_path / "wave2a_lifecycle.db"
+    db = Database(db_path)
+    repo = CockpitRepository(db)
+
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=repo_root, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "t@t.local"], cwd=repo_root, check=True, capture_output=True
+    )
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo_root, check=True, capture_output=True)
+    (repo_root / "src").mkdir(exist_ok=True)
+    (repo_root / "src" / "app.py").write_text("print('v1')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_root, check=True, capture_output=True)
+
+    project = repo.create_project(Project(name="Lifecycle", north_star="MCP Lifecycle"))
+    stage = repo.create_stage(
+        Stage(project_id=project.id, title="S", objective="O", status=StageStatus.ACTIVE)
+    )
+    dec = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="D",
+            rationale="R",
+            author="lead",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    snap: dict[str, Any] = {
+        "project": {"id": project.id, "name": project.name, "north_star": project.north_star},
+        "stage": {
+            "id": stage.id,
+            "title": stage.title,
+            "objective": stage.objective,
+            "done_criteria": [],
+        },
+        "selection": {"route": "focus"},
+        "constraints": [],
+        "acceptance_criteria": [],
+        "hard_facts": [],
+        "narrative_summary": [],
+        "decisions": [],
+        "skills": [],
+        "budget": {
+            "limit": 2000,
+            "estimated_tokens": 20,
+            "estimator": "approx",
+            "precision": "exact",
+        },
+    }
+    snap_hash = _hash_snapshot_core(snap)
+    snap["content_hash"] = snap_hash
+    pkg = repo.save_package(
+        Package(
+            stage_id=stage.id,
+            version=1,
+            route=RouteType.FOCUS,
+            compiler_version="1.0",
+            budget_limit=2000,
+            fixed_tokens=10,
+            required_tokens=10,
+            estimated_tokens=20,
+            estimator="approx",
+            precision="exact",
+            status=PackageStatus.APPROVED,
+            snapshot=snap,
+            markdown_render="# LC\n",
+            content_hash=snap_hash,
+            approved_by="lead",
+            approved_at=utc_now_iso(),
+            approval_rationale="OK",
+        ),
+        [],
+    )
+    env_svc = MissionEnvelopeService(repo)
+    env = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="g1",
+        mission_id=mission_id,
+        base_ref="HEAD",
+        objective="Testar lifecycle MCP",
+        package_id=pkg.id,
+        context_hash=pkg.content_hash,
+        decision_ids=[dec.id],
+        allowed_read_paths=["src"],
+        allowed_write_paths=["src"],
+        forbidden_paths=[],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        acceptance_criteria=["pytest pass"],
+        execution_policy_id="local_only",
+    )
+    env = env_svc.validate_envelope(env.id, actor="val")
+    env = env_svc.authorize_envelope(env.id, authorized_by="lead", authorization_ref=dec.id)
+    return {
+        "db_path": db_path,
+        "db": db,
+        "repo": repo,
+        "repo_root": repo_root,
+        "project": project,
+        "pkg": pkg,
+        "env": env,
+    }
+
+
+def test_wave2a_post_claim_issue_credential_failure_finalizes_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Falha em issue_credential pós-claim finaliza mission_executions como interrupted."""
+    seeded = _seed_single_authorized_envelope(tmp_path)
+    repo: CockpitRepository = seeded["repo"]
+    env = seeded["env"]
+
+    def _boom_issue(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("falha simulada na emissão da credencial")
+
+    monkeypatch.setattr(CredentialStore, "issue_credential", _boom_issue)
+
+    svc = MissionExecutorService(repo)
+    rec = svc.execute_envelope(
+        env.id,
+        repo_root=seeded["repo_root"],
+        appcontainer_config=AppContainerConfig(
+            python_exe=tmp_path / "python.exe",
+            sandbox_root=tmp_path / "sb_fail_issue",
+            timeout_seconds=15.0,
+            active_process_limit=4,
+            job_memory_limit_bytes=256 * 1024 * 1024,
+        ),
+        python_args=["-c", "pass"],
+    )
+    assert rec.final_status == MissionEnvelopeStatus.INTERRUPTED
+    assert rec.finished_at is not None
+
+    persisted_exec = repo.get_mission_execution(rec.id)
+    persisted_env = repo.get_mission_envelope(env.id)
+    assert persisted_exec is not None
+    assert persisted_exec.final_status == MissionEnvelopeStatus.INTERRUPTED
+    assert persisted_exec.finished_at is not None
+    assert persisted_env is not None and persisted_env.status == MissionEnvelopeStatus.INTERRUPTED
+    assert svc.reconcile_abandoned_executions(project_id=seeded["project"].id) == []
+
+
+@pytest.mark.parametrize("scenario", ["normal", "exception", "timeout"])
+def test_wave2a_persistent_real_mcp_server_lifecycle_and_env_isolation(
+    tmp_path: Path, scenario: str
+) -> None:
+    """Servidor MCP real vivo durante a missão, isolado do env não-MCP e encerrado no finally."""
+    seeded = _seed_single_authorized_envelope(tmp_path, mission_id=f"msn_{scenario}")
+    repo: CockpitRepository = seeded["repo"]
+    project = seeded["project"]
+    pkg = seeded["pkg"]
+    env = seeded["env"]
+
+    live_procs: list[subprocess.Popen[bytes]] = []
+    captured_tokens: list[str] = []
+
+    def _spawn_live_mcp_server(mcp_env: dict[str, str]) -> subprocess.Popen[bytes]:
+        captured_tokens.append(mcp_env["COCKPIT_MCP_TOKEN"])
+        child_env = sanitize_non_mcp_env()
+        child_env.update(mcp_env)
+        child_env["PYTHONPATH"] = str(ROOT / "src")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "cockpit.mcp.server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=child_env,
+            cwd=str(ROOT),
+        )
+        live_procs.append(proc)
+        return proc
+
+    def _harness_runner(
+        config: AppContainerConfig,
+        python_args: Sequence[str],
+        *,
+        working_subdir: str | None = None,
+        pre_execution_hook: Callable[[Path], None] | None = None,
+        post_execution_hook: Callable[[Path, AppContainerResult], None] | None = None,
+    ) -> AppContainerResult:
+        proc = live_procs[-1]
+        assert proc.poll() is None, "Servidor MCP morreu antes do harness_runner"
+
+        rpc_payload = _mcp_stdio_rpc_call(proc, project.id, env.id, f"req_live_{scenario}")
+        assert rpc_payload["allowed"] is True, rpc_payload
+        assert rpc_payload["data"]["package"]["id"] == pkg.id
+
+        # Subprocesso não-MCP real com ambiente sanitizado (sem mutar os.environ)
+        assert "COCKPIT_MCP_TOKEN" not in os.environ
+        dirty_sample = dict(os.environ)
+        dirty_sample["COCKPIT_MCP_TOKEN"] = "token_vazado_simulado"
+        non_mcp_env = sanitize_non_mcp_env(dirty_sample)
+        assert "COCKPIT_MCP_TOKEN" not in non_mcp_env
+        sub = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os; print('HAS' if 'COCKPIT_MCP_TOKEN' in os.environ else 'ABSENT')",
+            ],
+            env=non_mcp_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert sub.stdout.strip() == "ABSENT"
+
+        if scenario == "exception":
+            raise RuntimeError(f"boom_live {captured_tokens[-1]}")
+
+        work_dir = tmp_path / f"sb_{scenario}"
+        if work_dir.exists():
+            shutil.rmtree(work_dir)
+        cwd = work_dir / (working_subdir or "cwd")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if pre_execution_hook:
+            pre_execution_hook(cwd)
+        if scenario == "normal":
+            (cwd / "src" / "app.py").write_text("print('v2')\n", encoding="utf-8")
+
+        res = AppContainerResult(
+            exit_code=0 if scenario == "normal" else None,
+            stdout="OK\n" if scenario == "normal" else "",
+            stderr="",
+            output_truncated=False,
+            timed_out=(scenario == "timeout"),
+            termination_state=(
+                TerminationState.TERMINATION_CONFIRMED
+                if scenario == "normal"
+                else TerminationState.TIMED_OUT
+            ),
+            evidence=ExecutionEvidence(
+                creation=PhaseStatus.VERIFIED,
+                identity=PhaseStatus.VERIFIED,
+                environment=PhaseStatus.VERIFIED,
+                filesystem=PhaseStatus.VERIFIED,
+                network=PhaseStatus.NOT_APPLICABLE,
+                termination=(
+                    TerminationState.TERMINATION_CONFIRMED
+                    if scenario == "normal"
+                    else TerminationState.TIMED_OUT
+                ),
+                cleanup=PhaseStatus.VERIFIED,
+            ),
+            cleanup_errors=(),
+            profile_name="test",
+            work_root=work_dir,
+            cwd=cwd,
+        )
+        if post_execution_hook:
+            post_execution_hook(cwd, res)
+        return res
+
+    svc = MissionExecutorService(repo, harness_runner=_harness_runner)
+    rec = svc.execute_envelope(
+        env.id,
+        repo_root=seeded["repo_root"],
+        appcontainer_config=AppContainerConfig(
+            python_exe=tmp_path / "python.exe",
+            sandbox_root=tmp_path / f"sb_root_{scenario}",
+            timeout_seconds=15.0,
+            active_process_limit=4,
+            job_memory_limit_bytes=256 * 1024 * 1024,
+        ),
+        python_args=["-c", "pass"],
+        mcp_session_runner=_spawn_live_mcp_server,
+    )
+
+    if scenario == "normal":
+        assert rec.final_status == MissionEnvelopeStatus.COMPLETED, rec.error_message
+    else:
+        assert rec.final_status == MissionEnvelopeStatus.INTERRUPTED
+
+    proc = live_procs[-1]
+    assert proc.poll() is not None, "finally do MissionExecutor deve encerrar e aguardar o servidor"
+    assert "COCKPIT_MCP_TOKEN" not in os.environ
+
+    ga = create_governed_access_layer(seeded["db_path"], require_execution_bound=True)
+    after = ga.get_compiled_context(
+        raw_token=captured_tokens[-1],
+        project_id=project.id,
+        envelope_id=env.id,
+        request_id=f"req_after_{scenario}",
+    )
+    assert after.allowed is False and after.reason_code == "authentication_failed"
+
+
+def test_wave2a_concurrent_reconciliation_same_db_same_project(tmp_path: Path) -> None:
+    """Reconciliação no mesmo DB e mesmo projeto revoga apenas órfã e preserva ativa."""
+    seeded = _seed_two_missions_dispatched(tmp_path / "same_db")
+    db: Database = seeded["db"]
+    db_path: Path = seeded["db_path"]
+    repo: CockpitRepository = seeded["repo"]
+    project: Project = seeded["project"]
+    exec_orphan: MissionExecutionRecord = seeded["exec_a"]
+    exec_active: MissionExecutionRecord = seeded["exec_b"]
+
+    old_started_at = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE mission_executions SET started_at = ? WHERE id = ?;",
+            (old_started_at, exec_orphan.id),
+        )
+
+    cs = CredentialStore(db)
+    future = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
+    tok_orphan, _ = cs.issue_credential(
+        raw_token=CredentialStore.generate_opaque_token(),
+        client_id_institutional="orphan",
+        allowed_purposes=[AccessPurpose.PROJECT_BRIEF_READ.value],
+        allowed_projects=[project.id],
+        allowed_tools=["get_project_brief"],
+        expires_at=future,
+        grant_scope=GrantScope.EXECUTION_BOUND,
+        mission_id="msn_a",
+        envelope_id=seeded["env_a"].id,
+        execution_id=exec_orphan.id,
+    )
+    tok_active, _ = cs.issue_credential(
+        raw_token=CredentialStore.generate_opaque_token(),
+        client_id_institutional="active",
+        allowed_purposes=[AccessPurpose.PROJECT_BRIEF_READ.value],
+        allowed_projects=[project.id],
+        allowed_tools=["get_project_brief"],
+        expires_at=future,
+        grant_scope=GrantScope.EXECUTION_BOUND,
+        mission_id="msn_b",
+        envelope_id=seeded["env_b"].id,
+        execution_id=exec_active.id,
+    )
+
+    reconciled = MissionExecutorService(repo).reconcile_abandoned_executions(
+        project_id=project.id,
+        min_age_seconds=60,
+    )
+    assert [r.id for r in reconciled] == [exec_orphan.id]
+
+    refreshed_orphan = repo.get_mission_execution(exec_orphan.id)
+    refreshed_active = repo.get_mission_execution(exec_active.id)
+    assert refreshed_orphan is not None
+    assert refreshed_orphan.final_status == MissionEnvelopeStatus.INTERRUPTED
+    assert refreshed_orphan.finished_at is not None
+    assert refreshed_active is not None
+    assert refreshed_active.final_status == MissionEnvelopeStatus.DISPATCHED
+    assert refreshed_active.finished_at is None
+
+    async def _stdio_brief(token: str, req_id: str) -> dict[str, Any]:
+        child_env = sanitize_non_mcp_env()
+        child_env.update(
+            {
+                "COCKPIT_DB_PATH": str(db_path),
+                "COCKPIT_MCP_TOKEN": token,
+                "COCKPIT_MCP_REQUIRE_EXECUTION_BOUND": "1",
+                "PYTHONPATH": str(ROOT / "src"),
+            }
+        )
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "cockpit.mcp.server"],
+            env=child_env,
+            cwd=str(ROOT),
+        )
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as ses:
+            await ses.initialize()
+            res = await ses.call_tool(
+                "get_project_brief",
+                {"project_id": project.id, "request_id": req_id},
+            )
+            return json.loads("".join(c.text for c in res.content if c.type == "text"))
+
+    orphan_resp = asyncio.run(_stdio_brief(tok_orphan, "req_orphan_after"))
+    active_resp = asyncio.run(_stdio_brief(tok_active, "req_active_after"))
+    assert orphan_resp["allowed"] is False
+    assert orphan_resp["reason_code"] == "authentication_failed"
+    assert active_resp["allowed"] is True
