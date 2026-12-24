@@ -985,7 +985,7 @@ def test_mission_executor_stdio_e2e_lifecycle_and_reconcile(tmp_path: Path) -> N
         env1.id,
         repo_root=repo_root,
         appcontainer_config=AppContainerConfig(
-            python_exe=Path(sys.executable),
+            python_exe=tmp_path / "python.exe",
             sandbox_root=tmp_path / "sb",
             timeout_seconds=15.0,
             active_process_limit=4,
@@ -1041,7 +1041,7 @@ def test_mission_executor_stdio_e2e_lifecycle_and_reconcile(tmp_path: Path) -> N
         env2.id,
         repo_root=repo_root,
         appcontainer_config=AppContainerConfig(
-            python_exe=Path(sys.executable),
+            python_exe=tmp_path / "python.exe",
             sandbox_root=tmp_path / "sb2",
             timeout_seconds=15.0,
             active_process_limit=4,
