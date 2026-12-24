@@ -45,6 +45,9 @@ class AuditStore:
         delivery_result: AuditDeliveryResult | None = None,
         event_id: str | None = None,
         timestamp: str | None = None,
+        mission_id: str | None = None,
+        envelope_id: str | None = None,
+        execution_id: str | None = None,
     ) -> McpAuditEvent:
         """Persiste um evento de auditoria append-only.
 
@@ -69,9 +72,10 @@ class AuditStore:
                     event_id, event_type, timestamp, token_id,
                     client_id_institutional, project_id, tool, request_id,
                     purpose, decision, reason_code, policy,
-                    delivery_result, created_at
+                    delivery_result, created_at,
+                    mission_id, envelope_id, execution_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     eid,
@@ -88,6 +92,9 @@ class AuditStore:
                     policy,
                     delivery_result.value if delivery_result else None,
                     now,
+                    mission_id,
+                    envelope_id,
+                    execution_id,
                 ),
             )
 
@@ -106,6 +113,9 @@ class AuditStore:
             policy=policy,
             delivery_result=delivery_result,
             created_at=now,
+            mission_id=mission_id,
+            envelope_id=envelope_id,
+            execution_id=execution_id,
         )
 
     def list_events(
@@ -148,7 +158,8 @@ class AuditStore:
                 SELECT event_id, event_type, timestamp, token_id,
                        client_id_institutional, project_id, tool, request_id,
                        purpose, decision, reason_code, policy,
-                       delivery_result, created_at
+                       delivery_result, created_at,
+                       mission_id, envelope_id, execution_id
                 FROM mcp_audit_events
                 {where}
                 ORDER BY seq ASC{limit_sql}
@@ -165,7 +176,8 @@ class AuditStore:
                 SELECT event_id, event_type, timestamp, token_id,
                        client_id_institutional, project_id, tool, request_id,
                        purpose, decision, reason_code, policy,
-                       delivery_result, created_at
+                       delivery_result, created_at,
+                       mission_id, envelope_id, execution_id
                 FROM mcp_audit_events
                 WHERE event_id = ?
                 """,
@@ -196,4 +208,7 @@ class AuditStore:
                 else None
             ),
             created_at=row["created_at"],
+            mission_id=row["mission_id"],
+            envelope_id=row["envelope_id"],
+            execution_id=row["execution_id"],
         )

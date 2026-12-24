@@ -49,12 +49,12 @@ def test_fresh_database_initializes_at_v21(tmp_path: Path) -> None:
     db = Database(db_file)
     with db.transaction() as conn:
         version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
-    assert version == 22
+    assert version == 23
 
-    # Reabrir deve ser idempotente (permanece v22).
+    # Reabrir deve ser idempotente (permanece v23).
     db_reopened = Database(db_file)
     with db_reopened.transaction() as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 22
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 23
 
 
 def test_migration_v20_to_v21_applies_governed_access_tables(tmp_path: Path) -> None:
@@ -74,7 +74,7 @@ def test_migration_v20_to_v21_applies_governed_access_tables(tmp_path: Path) -> 
 
     db = Database(db_file)
     with db.transaction() as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 22
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 23
         tables = {
             row[0]
             for row in conn.execute(

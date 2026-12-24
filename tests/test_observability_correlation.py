@@ -305,7 +305,7 @@ def test_migration_19_to_20_and_fresh_schema_and_legacy_classification(tmp_path:
         r[1] for r in conn.execute("PRAGMA table_info(mission_executions);").fetchall()
     }
     conn.close()
-    assert version_fresh == 22
+    assert version_fresh == 23
     assert {"proposal_attempts", "run_skill_usages"} <= tables_fresh
     assert {"proposal_attempt_id", "trace_id"} <= cols_exec
 
@@ -336,7 +336,7 @@ def test_migration_19_to_20_and_fresh_schema_and_legacy_classification(tmp_path:
 
     db = Database(up_path, migrations_dir=DEFAULT_MIGRATIONS_DIR)
     with db.connect() as c20:
-        assert c20.execute("PRAGMA user_version;").fetchone()[0] == 22
+        assert c20.execute("PRAGMA user_version;").fetchone()[0] == 23
         row = c20.execute(
             "SELECT id, proposal_attempt_id, trace_id FROM mission_executions WHERE id = 'exec_leg';"
         ).fetchone()

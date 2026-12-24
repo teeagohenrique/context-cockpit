@@ -33,6 +33,7 @@ from cockpit.access.models import (
     AuthorizationDecision,
     CredentialState,
     DisclosureDecision,
+    GrantScope,
 )
 from cockpit.domain.models import LifecycleState, PackageStatus
 from cockpit.domain.security import detect_secrets, redact_secrets
@@ -229,6 +230,7 @@ class GovernedAccessLayer:
         audit_store: AuditStore | None = None,
         envelope_service: MissionEnvelopeService | None = None,
         egress_policy: EgressPolicy | None = None,
+        require_execution_bound: bool = False,
     ) -> None:
         self.repo = repo
         self.db = db
@@ -236,6 +238,7 @@ class GovernedAccessLayer:
         self.audit = audit_store or AuditStore(db)
         self.envelopes = envelope_service or MissionEnvelopeService(repo)
         self.egress_policy = egress_policy or DEFAULT_EGRESS_POLICY
+        self.require_execution_bound = require_execution_bound
 
     # ------------------------------------------------------------------
     # Scrubbing explícito de credenciais (Ajuste B — D4)
@@ -481,6 +484,9 @@ class GovernedAccessLayer:
             reason_code: str | None = None,
             policy: str | None = None,
             delivery_result: AuditDeliveryResult | None = None,
+            mission_id: str | None = None,
+            envelope_id: str | None = None,
+            execution_id: str | None = None,
         ) -> None:
             """Persiste um evento de auditoria com falha fail-closed.
 
@@ -525,6 +531,9 @@ class GovernedAccessLayer:
                     reason_code=_campos_sanitizados["reason_code"],
                     policy=_campos_sanitizados["policy"],
                     delivery_result=delivery_result,
+                    mission_id=mission_id,
+                    envelope_id=envelope_id,
+                    execution_id=execution_id,
                 )
             except Exception as exc:  # falha de persistência = falha de auditoria
                 raise AuditPersistenceError(
@@ -600,6 +609,9 @@ class GovernedAccessLayer:
             client_id_institutional=auth_ctx.client_id_institutional,
             purpose=auth_ctx.purpose,
             policy=self.egress_policy.mode.value,
+            mission_id=auth_ctx.mission_id,
+            envelope_id=auth_ctx.envelope_id,
+            execution_id=auth_ctx.execution_id,
         )
 
         # 3. Autorização (anti-oráculo: não consulta existência antes do escopo)
@@ -618,6 +630,9 @@ class GovernedAccessLayer:
                 purpose=auth_ctx.purpose,
                 reason_code=auth_decision.reason_code,
                 policy=auth_decision.policy,
+                mission_id=auth_ctx.mission_id,
+                envelope_id=auth_ctx.envelope_id,
+                execution_id=auth_ctx.execution_id,
             )
             return DisclosureDecision(
                 allowed=False,
@@ -632,6 +647,9 @@ class GovernedAccessLayer:
             client_id_institutional=auth_ctx.client_id_institutional,
             purpose=auth_ctx.purpose,
             policy=auth_decision.policy,
+            mission_id=auth_ctx.mission_id,
+            envelope_id=auth_ctx.envelope_id,
+            execution_id=auth_ctx.execution_id,
         )
 
         if pre_read_validator is not None:
@@ -645,6 +663,9 @@ class GovernedAccessLayer:
                     purpose=purpose,
                     reason_code=validation_error,
                     policy=auth_decision.policy,
+                    mission_id=auth_ctx.mission_id,
+                    envelope_id=auth_ctx.envelope_id,
+                    execution_id=auth_ctx.execution_id,
                 )
                 return DisclosureDecision(
                     allowed=False,
@@ -828,6 +849,9 @@ class GovernedAccessLayer:
             purpose=purpose,
             reason_code=disclosure.reason_code,
             policy=disclosure.policy,
+            mission_id=auth_ctx.mission_id,
+            envelope_id=auth_ctx.envelope_id,
+            execution_id=auth_ctx.execution_id,
         )
 
         # 7. Gate confirmado: só retorna payload se allowed=True.
@@ -847,6 +871,7 @@ class GovernedAccessLayer:
         project_id: str,
         tool: str,
         purpose: str,
+        require_execution_bound: bool | None = None,
     ) -> AuthorizationDecision:
         """Verifica credencial ativa, projeto autorizado, ferramenta autorizada
         e finalidade permitida. Revalida a cada chamada contra o registro
@@ -955,6 +980,78 @@ class GovernedAccessLayer:
                 tool=tool,
                 purpose=purpose,
             )
+
+        enforce_exec_bound = (
+            self.require_execution_bound
+            if require_execution_bound is None
+            else require_execution_bound
+        )
+        if enforce_exec_bound and credential.grant_scope != GrantScope.EXECUTION_BOUND:
+            return AuthorizationDecision(
+                allowed=False,
+                reason_code=INTERNAL_SCOPE_DENIED,
+                policy=self.egress_policy.mode.value,
+                project_id=project_id,
+                tool=tool,
+                purpose=purpose,
+            )
+
+        if credential.grant_scope == GrantScope.EXECUTION_BOUND:
+            if (
+                len(credential.allowed_projects) != 1
+                or not project_id.strip()
+                or credential.allowed_projects[0] != project_id
+                or not credential.mission_id
+                or not credential.envelope_id
+                or not credential.execution_id
+                or auth_ctx.grant_scope != GrantScope.EXECUTION_BOUND
+                or auth_ctx.mission_id != credential.mission_id
+                or auth_ctx.envelope_id != credential.envelope_id
+                or auth_ctx.execution_id != credential.execution_id
+            ):
+                return AuthorizationDecision(
+                    allowed=False,
+                    reason_code=INTERNAL_SCOPE_DENIED,
+                    policy=self.egress_policy.mode.value,
+                    project_id=project_id,
+                    tool=tool,
+                    purpose=purpose,
+                )
+
+            bound_env = self.repo.get_mission_envelope(credential.envelope_id)
+            if (
+                bound_env is None
+                or bound_env.mission_id != credential.mission_id
+                or bound_env.project_id != project_id
+                or bound_env.status
+                not in {MissionEnvelopeStatus.AUTHORIZED, MissionEnvelopeStatus.DISPATCHED}
+            ):
+                return AuthorizationDecision(
+                    allowed=False,
+                    reason_code=INTERNAL_SCOPE_DENIED,
+                    policy=self.egress_policy.mode.value,
+                    project_id=project_id,
+                    tool=tool,
+                    purpose=purpose,
+                )
+
+            bound_exec = self.repo.get_mission_execution(credential.execution_id)
+            if (
+                bound_exec is None
+                or bound_exec.mission_id != credential.mission_id
+                or bound_exec.envelope_id != credential.envelope_id
+                or bound_exec.project_id != project_id
+                or bound_exec.final_status != MissionEnvelopeStatus.DISPATCHED
+                or bound_exec.finished_at is not None
+            ):
+                return AuthorizationDecision(
+                    allowed=False,
+                    reason_code=INTERNAL_SCOPE_DENIED,
+                    policy=self.egress_policy.mode.value,
+                    project_id=project_id,
+                    tool=tool,
+                    purpose=purpose,
+                )
 
         return AuthorizationDecision(
             allowed=True,
@@ -1082,6 +1179,12 @@ class GovernedAccessLayer:
             return None, {"path": None, "resource_not_found": True}
 
         envelopes = self.repo.list_mission_envelopes(project_id)
+        if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+            envelopes = [
+                e
+                for e in envelopes
+                if e.mission_id == auth_ctx.mission_id and e.id == auth_ctx.envelope_id
+            ]
         payload = {
             "project_id": project.id,
             "name": project.name,
@@ -1106,10 +1209,23 @@ class GovernedAccessLayer:
           DISPATCHED não autorizando nova execução.
         """
         requested_envelope_id = envelope_id
+        if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+            if (
+                requested_envelope_id is not None
+                and requested_envelope_id.strip() != auth_ctx.envelope_id
+            ):
+                return None, {"path": None, "denial_reason_code": INTERNAL_SCOPE_DENIED}
+            requested_envelope_id = auth_ctx.envelope_id
 
         # Lista a cadeia completa da missão (se soubermos o mission_id)
         # ou todos os envelopes do projeto.
         envelopes = self.repo.list_mission_envelopes(project_id)
+        if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+            envelopes = [
+                e
+                for e in envelopes
+                if e.mission_id == auth_ctx.mission_id and e.id == auth_ctx.envelope_id
+            ]
 
         if not envelopes:
             # Projeto autorizado, mas sem envelopes.
@@ -1243,12 +1359,41 @@ class GovernedAccessLayer:
             return None, {"path": None, "resource_not_found": True}
 
         if kind == "decisions":
-            rows = self.repo.list_governed_decisions(project_id, limit=limit)
+            if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+                bound_env = (
+                    self.repo.get_mission_envelope(auth_ctx.envelope_id)
+                    if auth_ctx.envelope_id
+                    else None
+                )
+                rows = (
+                    self.repo.list_governed_decisions_for_envelope(
+                        project_id,
+                        decision_ids=bound_env.decision_ids,
+                        package_id=bound_env.package_id,
+                        limit=limit,
+                    )
+                    if bound_env is not None and bound_env.project_id == project_id
+                    else []
+                )
+            else:
+                rows = self.repo.list_governed_decisions(project_id, limit=limit)
             truncated = len(rows) > limit
             visible = rows[:limit]
             items = [self._serialize_governed_decision(d) for d in visible]
         elif kind == "memories":
-            rows = self.repo.list_governed_memories(project_id, limit=limit)
+            if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+                rows = (
+                    self.repo.list_governed_memories_for_envelope(
+                        project_id,
+                        mission_id=auth_ctx.mission_id or "",
+                        envelope_id=auth_ctx.envelope_id or "",
+                        limit=limit,
+                    )
+                    if auth_ctx.mission_id and auth_ctx.envelope_id
+                    else []
+                )
+            else:
+                rows = self.repo.list_governed_memories(project_id, limit=limit)
             truncated = len(rows) > limit
             visible = rows[:limit]
             for mem in visible:
@@ -1260,7 +1405,24 @@ class GovernedAccessLayer:
                     return None, {"path": None, "integrity_invalid": True}
             items = [self._serialize_governed_memory(m) for m in visible]
         else:
-            rows = self.repo.list_governed_evidence(project_id, limit=limit)
+            if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+                bound_env = (
+                    self.repo.get_mission_envelope(auth_ctx.envelope_id)
+                    if auth_ctx.envelope_id
+                    else None
+                )
+                pkg_id = (
+                    bound_env.package_id
+                    if bound_env is not None and bound_env.project_id == project_id
+                    else None
+                )
+                rows = self.repo.list_governed_evidence_for_package(
+                    project_id,
+                    package_id=pkg_id,
+                    limit=limit,
+                )
+            else:
+                rows = self.repo.list_governed_evidence(project_id, limit=limit)
             truncated = len(rows) > limit
             visible = rows[:limit]
             items = [self._serialize_governed_evidence(e) for e in visible]
@@ -1549,6 +1711,13 @@ class GovernedAccessLayer:
         """Resolve Package aprovado e íntegro, re-renderiza Markdown e monta manifesto."""
         _ = auth_ctx
         envelope_meta: dict[str, Any] | None = None
+        if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+            if envelope_id is None:
+                if package_id is not None:
+                    return None, {"denial_reason_code": INTERNAL_SCOPE_DENIED}
+                envelope_id = auth_ctx.envelope_id
+            elif envelope_id.strip() != auth_ctx.envelope_id:
+                return None, {"denial_reason_code": INTERNAL_SCOPE_DENIED}
 
         if envelope_id is not None:
             envelope = self.repo.get_mission_envelope(envelope_id.strip())
@@ -1556,7 +1725,12 @@ class GovernedAccessLayer:
                 return None, {"envelope_not_found": True}
             if not envelope.verify_integrity():
                 return None, {"integrity_invalid": True}
-            if envelope.status != MissionEnvelopeStatus.AUTHORIZED:
+            allowed_env_statuses = (
+                {MissionEnvelopeStatus.AUTHORIZED, MissionEnvelopeStatus.DISPATCHED}
+                if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND
+                else {MissionEnvelopeStatus.AUTHORIZED}
+            )
+            if envelope.status not in allowed_env_statuses:
                 return None, {"denial_reason_code": INTERNAL_ENVELOPE_NOT_AUTHORIZED}
             resolved_package_id = (envelope.package_id or "").strip()
             if not resolved_package_id:
@@ -1869,6 +2043,9 @@ class GovernedAccessLayer:
         delivery_result: AuditDeliveryResult,
         reason_code: str | None = None,
         policy: str | None = None,
+        mission_id: str | None = None,
+        envelope_id: str | None = None,
+        execution_id: str | None = None,
     ) -> None:
         """Registra um evento de entrega (DELIVERY_ATTEMPTED,
         TRANSPORT_WRITE_COMPLETED, TRANSPORT_WRITE_FAILED).
@@ -1900,6 +2077,9 @@ class GovernedAccessLayer:
                 reason_code=reason_code,
                 policy=policy or self.egress_policy.mode.value,
                 delivery_result=delivery_result,
+                mission_id=mission_id,
+                envelope_id=envelope_id,
+                execution_id=execution_id,
             )
         except Exception as exc:  # falha de persistência = falha de auditoria
             raise AuditPersistenceError(

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from cockpit.access.credentials import CredentialStore
+from cockpit.access.models import AccessPurpose, GrantScope
 from cockpit.domain.enums import (
     EvidenceSourceType,
     GovernanceVerdict,
@@ -336,6 +340,7 @@ class MissionExecutorService:
         auth_audit: dict[str, str | None] | None = None,
         proposal_attempt_id: str | None = None,
         trace_id: str | None = None,
+        mcp_session_runner: Callable[[dict[str, str]], Any] | None = None,
     ) -> MissionExecutionRecord:
         """Executa missão autorizada em workspace isolado + AppContainer, falhando fechado."""
         if not actor.strip():
@@ -464,6 +469,35 @@ class MissionExecutorService:
         post_check_error: list[str] = []
         finalized = False
 
+        cred_store = CredentialStore(self.repo.db)
+        mcp_raw_token = CredentialStore.generate_opaque_token()
+        mcp_expires_at = (
+            datetime.now(UTC) + timedelta(seconds=max(60, int(clamped_cfg.timeout_seconds) + 60))
+        ).isoformat()
+        _, mcp_cred = cred_store.issue_credential(
+            raw_token=mcp_raw_token,
+            client_id_institutional=f"mcp_exec:{record.id}",
+            allowed_purposes=[p.value for p in AccessPurpose],
+            allowed_projects=[dispatched_env.project_id],
+            allowed_tools=[
+                "get_project_brief",
+                "get_envelope_state",
+                "get_governed_knowledge",
+                "get_compiled_context",
+            ],
+            expires_at=mcp_expires_at,
+            grant_scope=GrantScope.EXECUTION_BOUND,
+            mission_id=dispatched_env.mission_id,
+            envelope_id=dispatched_env.id,
+            execution_id=record.id,
+        )
+        mcp_dedicated_env = {
+            "COCKPIT_DB_PATH": str(self.repo.db.db_path),
+            "COCKPIT_MCP_TOKEN": mcp_raw_token,
+            "COCKPIT_MCP_REQUIRE_EXECUTION_BOUND": "1",
+        }
+        mcp_process_holder: list[Any] = []
+
         def _pre_hook(process_cwd: Path) -> None:
             manifest = materialize_isolated_workspace(
                 repo_root,
@@ -542,6 +576,10 @@ class MissionExecutorService:
                     )
 
         try:
+            if mcp_session_runner is not None:
+                mcp_handle = mcp_session_runner(dict(mcp_dedicated_env))
+                if mcp_handle is not None:
+                    mcp_process_holder.append(mcp_handle)
             runner_res = self.harness_runner(
                 clamped_cfg,
                 list(python_args),
@@ -550,8 +588,8 @@ class MissionExecutorService:
                 post_execution_hook=_post_hook,
             )
             primary_res = runner_res
-            safe_stdout = redact_secrets(primary_res.stdout)
-            safe_stderr = redact_secrets(primary_res.stderr)
+            safe_stdout = redact_secrets(primary_res.stdout, extra_secrets=(mcp_raw_token,))
+            safe_stderr = redact_secrets(primary_res.stderr, extra_secrets=(mcp_raw_token,))
 
             inspection = inspection_holder[0] if inspection_holder else None
             scope_res = scope_holder[0] if scope_holder else None
@@ -756,7 +794,10 @@ class MissionExecutorService:
             return record
         except Exception as exc:  # noqa: BLE001
             now = utc_now_iso()
-            safe_err = redact_secrets(f"Falha inesperada na execução: {exc}")
+            safe_err = redact_secrets(
+                f"Falha inesperada na execução: {exc}",
+                extra_secrets=(mcp_raw_token,),
+            )
             record = record.model_copy(
                 update={
                     "termination_state": TerminationState.TERMINATION_UNCONFIRMED.value,
@@ -786,6 +827,21 @@ class MissionExecutorService:
             finalized = True
             return record
         finally:
+            for mcp_proc in mcp_process_holder:
+                try:
+                    if hasattr(mcp_proc, "terminate") and hasattr(mcp_proc, "poll"):
+                        if mcp_proc.poll() is None:
+                            mcp_proc.terminate()
+                        mcp_proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+            with contextlib.suppress(Exception):
+                cred_store.revoke_credential(
+                    token_id=mcp_cred.token_id,
+                    revoked_by=actor,
+                    rationale=f"Encerramento da execução {record.id}.",
+                    idempotent=True,
+                )
             if not finalized:
                 current_env = self.repo.get_mission_envelope(dispatched_env.id)
                 if current_env is not None and current_env.status == MissionEnvelopeStatus.DISPATCHED:
@@ -823,9 +879,15 @@ class MissionExecutorService:
     ) -> list[MissionExecutionRecord]:
         """Reconcilia execuções presas em ``DISPATCHED`` após queda abrupta do controlador."""
         abandoned = self.repo.list_abandoned_executions(project_id)
+        cred_store = CredentialStore(self.repo.db)
         reconciled: list[MissionExecutionRecord] = []
         now = utc_now_iso()
         for rec in abandoned:
+            cred_store.revoke_execution_bound_credentials(
+                rec.id,
+                revoked_by=actor,
+                rationale="Reconciliação de execução abandonada em DISPATCHED.",
+            )
             updated = rec.model_copy(
                 update={
                     "termination_state": TerminationState.TERMINATION_UNCONFIRMED.value,

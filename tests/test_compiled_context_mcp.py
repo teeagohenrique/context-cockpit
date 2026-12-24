@@ -1067,4 +1067,4 @@ def test_pragma_user_version_permanece_21(tmp_path: Path) -> None:
     with sqlite3.connect(db_path) as conn:
         row = conn.execute("PRAGMA user_version").fetchone()
     assert row is not None
-    assert row[0] == 22
+    assert row[0] == 23
