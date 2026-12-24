@@ -627,9 +627,11 @@ def _inspect_process_token_is_app_container(
 ) -> bool:
     """Open the suspended child's token and return its ``TokenIsAppContainer`` identity.
 
-    Distinguishes the BOOL returned by ``GetTokenInformation`` (API success/failure)
-    from the DWORD value stored in the output buffer (the logical token identity).
-    Returns ``True`` only when the API succeeds and the DWORD is non-zero.
+    Enforces the Win32 probe contract: the size probe must return FALSE with
+    ``LastError == ERROR_INSUFFICIENT_BUFFER`` and an exact DWORD
+    ``ReturnLength``. The effective read must return TRUE with an exact DWORD
+    ``ReturnLength`` and a DWORD value of exactly 1. Returns ``True`` only when
+    every condition is satisfied.
     """
     h_token = wintypes.HANDLE()
     if not advapi32.OpenProcessToken(h_process, TOKEN_QUERY, ctypes.byref(h_token)):
@@ -641,7 +643,7 @@ def _inspect_process_token_is_app_container(
         raise AppContainerExecutionError("OpenProcessToken returned null handle")
     try:
         ret_len = wintypes.DWORD(0)
-        advapi32.GetTokenInformation(
+        probe_ok = advapi32.GetTokenInformation(
             token_handle,
             TokenIsAppContainer,
             None,
@@ -649,10 +651,16 @@ def _inspect_process_token_is_app_container(
             ctypes.byref(ret_len),
         )
         last_err = ctypes.get_last_error()
-        if ret_len.value < ctypes.sizeof(wintypes.DWORD):
+        if (
+            probe_ok
+            or last_err != ERROR_INSUFFICIENT_BUFFER
+            or ret_len.value != ctypes.sizeof(wintypes.DWORD)
+        ):
             raise AppContainerExecutionError(
-                f"GetTokenInformation(TokenIsAppContainer) size probe failed: "
-                f"winerr={last_err}, ret_len={ret_len.value}"
+                "GetTokenInformation(TokenIsAppContainer) size probe failed: "
+                f"ok={probe_ok}, winerr={last_err}, ret_len={ret_len.value}, "
+                f"expected_winerr={ERROR_INSUFFICIENT_BUFFER}, "
+                f"expected_ret_len={ctypes.sizeof(wintypes.DWORD)}"
             )
         buf = ctypes.create_string_buffer(ret_len.value)
         actual_len = wintypes.DWORD(0)
@@ -666,12 +674,19 @@ def _inspect_process_token_is_app_container(
             raise AppContainerExecutionError(
                 f"GetTokenInformation(TokenIsAppContainer) failed: winerr={ctypes.get_last_error()}"
             )
-        if actual_len.value < ctypes.sizeof(wintypes.DWORD):
+        if actual_len.value != ctypes.sizeof(wintypes.DWORD):
             raise AppContainerExecutionError(
-                f"GetTokenInformation(TokenIsAppContainer) returned truncated buffer: "
-                f"{actual_len.value}"
+                f"GetTokenInformation(TokenIsAppContainer) returned unexpected length: "
+                f"actual_len={actual_len.value}, "
+                f"expected={ctypes.sizeof(wintypes.DWORD)}"
             )
-        return int(wintypes.DWORD.from_buffer(buf).value) != 0
+        app_container_value = int(wintypes.DWORD.from_buffer(buf).value)
+        if app_container_value != 1:
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenIsAppContainer) returned unexpected value: "
+                f"value={app_container_value}, expected=1"
+            )
+        return True
     finally:
         _close_handle_safe(kernel32, token_handle)
 

@@ -286,7 +286,9 @@ def _setup_appcontainer_audit_stubs(
     open_token_ok: bool = True,
     get_token_probe_ok: bool = True,
     get_token_read_ok: bool = True,
-    get_token_is_app_container_ok: bool = True,
+    get_token_is_app_container_read_ok: bool = True,
+    is_app_container_probe_mode: str = "expected",
+    is_app_container_read_ret_len_mode: str = "exact",
     token_is_app_container_value: int = 1,
     token_group_count: int = 0,
     configured_cap_count: int = 0,
@@ -301,12 +303,16 @@ def _setup_appcontainer_audit_stubs(
 
     order: list[str] = []
     closed_handles: list[int] = []
+    last_error_state = {"value": 0}
+    active_app_handles: set[int] = set()
+    app_handle_ids = {1001, 2001, 2002, 4001}
 
     class _FakeKernel32:
         def LocalFree(self, _ptr) -> int:
             return 0
 
         def CreateJobObjectW(self, _sa, _name) -> int:
+            active_app_handles.add(1001)
             return 1001
 
         def SetInformationJobObject(self, _h, _cls, _ptr, _sz) -> int:
@@ -341,6 +347,7 @@ def _setup_appcontainer_audit_stubs(
             pi_obj.hThread = 2002
             pi_obj.dwProcessId = 3001
             pi_obj.dwThreadId = 3002
+            active_app_handles.update({2001, 2002})
             return 1
 
         def AssignProcessToJobObject(self, _hj, _hp) -> int:
@@ -352,6 +359,7 @@ def _setup_appcontainer_audit_stubs(
             return 1
 
         def WaitForSingleObject(self, _hp, _ms) -> int:
+            order.append("WaitForSingleObject")
             return 0
 
         def GetExitCodeProcess(self, _hp, code_ptr) -> int:
@@ -367,7 +375,12 @@ def _setup_appcontainer_audit_stubs(
             return 1
 
         def CloseHandle(self, h) -> int:
-            closed_handles.append(int(h))
+            handle = int(h)
+            closed_handles.append(handle)
+            if handle in active_app_handles:
+                active_app_handles.remove(handle)
+            elif handle in app_handle_ids:
+                raise AssertionError(f"double close of app handle {handle}")
             return 1
 
     class _FakeAdvapi32:
@@ -382,41 +395,91 @@ def _setup_appcontainer_audit_stubs(
             if not open_token_ok:
                 return 0
             ctypes.cast(h_token_ptr, ctypes.POINTER(wa_mod.wintypes.HANDLE)).contents.value = 4001
+            active_app_handles.add(4001)
             return 1
 
         def GetTokenInformation(self, _ht, _cls, buf, buf_len, ret_len_ptr) -> int:
+            ret_len = ctypes.cast(
+                ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)
+            ).contents
+            dword_size = ctypes.sizeof(wa_mod.wintypes.DWORD)
             if _cls == wa_mod.TokenIsAppContainer:
                 if buf is None:
-                    order.append("GetTokenInformation(probe)")
-                    if not get_token_is_app_container_ok:
-                        ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = 0
+                    order.append("GetTokenInformation(TokenIsAppContainer,probe)")
+                    if is_app_container_probe_mode == "expected":
+                        last_error_state["value"] = wa_mod.ERROR_INSUFFICIENT_BUFFER
+                        ret_len.value = dword_size
                         return 0
-                    needed = ctypes.sizeof(wa_mod.wintypes.DWORD)
-                    ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
+                    if is_app_container_probe_mode == "true":
+                        last_error_state["value"] = wa_mod.ERROR_INSUFFICIENT_BUFFER
+                        ret_len.value = dword_size
+                        return 1
+                    if is_app_container_probe_mode == "wrong_error":
+                        last_error_state["value"] = 5
+                        ret_len.value = dword_size
+                        return 0
+                    if is_app_container_probe_mode == "ret_len_zero":
+                        last_error_state["value"] = wa_mod.ERROR_INSUFFICIENT_BUFFER
+                        ret_len.value = 0
+                        return 0
+                    if is_app_container_probe_mode == "ret_len_too_small":
+                        last_error_state["value"] = wa_mod.ERROR_INSUFFICIENT_BUFFER
+                        ret_len.value = dword_size - 1
+                        return 0
+                    if is_app_container_probe_mode == "ret_len_too_large":
+                        last_error_state["value"] = wa_mod.ERROR_INSUFFICIENT_BUFFER
+                        ret_len.value = dword_size + 4
+                        return 0
+                    raise AssertionError(
+                        f"unknown is_app_container_probe_mode: {is_app_container_probe_mode}"
+                    )
+                order.append("GetTokenInformation(TokenIsAppContainer,read)")
+                if not get_token_is_app_container_read_ok:
+                    last_error_state["value"] = 5
                     return 0
-                order.append("GetTokenInformation(read)")
-                if not get_token_is_app_container_ok:
-                    return 0
-                needed = ctypes.sizeof(wa_mod.wintypes.DWORD)
-                ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
-                ctypes.memmove(buf, ctypes.byref(wa_mod.wintypes.DWORD(token_is_app_container_value)), needed)
+                if is_app_container_read_ret_len_mode == "exact":
+                    ret_len.value = dword_size
+                elif is_app_container_read_ret_len_mode == "zero":
+                    ret_len.value = 0
+                elif is_app_container_read_ret_len_mode == "too_small":
+                    ret_len.value = dword_size - 1
+                elif is_app_container_read_ret_len_mode == "too_large":
+                    ret_len.value = dword_size + 4
+                else:
+                    raise AssertionError(
+                        "unknown is_app_container_read_ret_len_mode: "
+                        f"{is_app_container_read_ret_len_mode}"
+                    )
+                if ret_len.value:
+                    ctypes.memmove(
+                        buf,
+                        ctypes.byref(
+                            wa_mod.wintypes.DWORD(token_is_app_container_value)
+                        ),
+                        min(ret_len.value, dword_size),
+                    )
+                last_error_state["value"] = 0
                 return 1
             if buf is None:
-                order.append("GetTokenInformation(probe)")
+                order.append("GetTokenInformation(TokenCapabilities,probe)")
                 if not get_token_probe_ok:
-                    ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = 0
+                    last_error_state["value"] = 5
+                    ret_len.value = 0
                     return 0
                 needed = ctypes.sizeof(wa_mod._TOKEN_GROUPS)
-                ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
+                last_error_state["value"] = wa_mod.ERROR_INSUFFICIENT_BUFFER
+                ret_len.value = needed
                 return 0
-            order.append("GetTokenInformation(read)")
+            order.append("GetTokenInformation(TokenCapabilities,read)")
             if not get_token_read_ok:
+                last_error_state["value"] = 5
                 return 0
             needed = ctypes.sizeof(wa_mod._TOKEN_GROUPS)
-            ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
+            ret_len.value = needed
             tg = wa_mod._TOKEN_GROUPS()
             tg.GroupCount = token_group_count
             ctypes.memmove(buf, ctypes.byref(tg), needed)
+            last_error_state["value"] = 0
             return 1
 
     class _FakeUserenv:
@@ -446,7 +509,9 @@ def _setup_appcontainer_audit_stubs(
     )
     monkeypatch.setattr(wa_mod, "os", os_proxy)
     monkeypatch.setattr(wa_mod.ctypes, "WinDLL", _fake_windll, raising=False)
-    monkeypatch.setattr(wa_mod.ctypes, "get_last_error", lambda: 5, raising=False)
+    monkeypatch.setattr(
+        wa_mod.ctypes, "get_last_error", lambda: last_error_state["value"], raising=False
+    )
     monkeypatch.setattr(wa_mod, "verify_sandbox_root", lambda _p: None)
     monkeypatch.setattr(wa_mod, "inspect_python_runtime_acl", lambda _p, **_kw: None)
     monkeypatch.setattr(wa_mod, "apply_execution_acls", lambda *_a: None)
@@ -474,6 +539,18 @@ def _setup_appcontainer_audit_stubs(
     return py_exe, order, closed_handles
 
 
+def _assert_fail_closed_and_cleaned(order: list[str], closed: list[int]) -> None:
+    assert "ResumeThread" not in order
+    assert "TerminateJobObject" in order
+    terminate_idx = order.index("TerminateJobObject")
+    assert "WaitForSingleObject" in order
+    assert terminate_idx < order.index("WaitForSingleObject")
+    assert closed.count(1001) == 1
+    assert closed.count(2001) == 1
+    assert closed.count(2002) == 1
+    assert closed.count(4001) == order.count("OpenProcessToken")
+
+
 def test_appcontainer_suspended_token_validation_order_and_zero_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -491,12 +568,13 @@ def test_appcontainer_suspended_token_validation_order_and_zero_counts(
         "CreateProcessW(CREATE_SUSPENDED)",
         "AssignProcessToJobObject",
         "OpenProcessToken",
-        "GetTokenInformation(probe)",
-        "GetTokenInformation(read)",
+        "GetTokenInformation(TokenCapabilities,probe)",
+        "GetTokenInformation(TokenCapabilities,read)",
         "OpenProcessToken",
-        "GetTokenInformation(probe)",
-        "GetTokenInformation(read)",
+        "GetTokenInformation(TokenIsAppContainer,probe)",
+        "GetTokenInformation(TokenIsAppContainer,read)",
         "ResumeThread",
+        "WaitForSingleObject",
     ]
     assert 4001 in closed and 2001 in closed and 2002 in closed and 1001 in closed
 
@@ -542,71 +620,96 @@ def test_appcontainer_token_is_app_container_consulted_before_resume(
     assert res.succeeded is True
     assert res.token_is_app_container is True
     assert res.evidence.token_is_app_container is True
-    assert "GetTokenInformation(probe)" in order
-    assert "GetTokenInformation(read)" in order
+    capability_read_idx = order.index("GetTokenInformation(TokenCapabilities,read)")
+    token_probe_idx = order.index("GetTokenInformation(TokenIsAppContainer,probe)")
+    token_read_idx = order.index("GetTokenInformation(TokenIsAppContainer,read)")
     resume_idx = order.index("ResumeThread")
-    token_read_idx = order.index("GetTokenInformation(read)")
-    assert token_read_idx < resume_idx
+    assert capability_read_idx < token_probe_idx < token_read_idx < resume_idx
 
 
-def test_appcontainer_token_is_app_container_zero_dword_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("dword_value", [0, 2])
+def test_appcontainer_token_is_app_container_non_one_dword_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dword_value: int
 ) -> None:
     py_exe, order, closed = _setup_appcontainer_audit_stubs(
-        tmp_path, monkeypatch, token_is_app_container_value=0
+        tmp_path, monkeypatch, token_is_app_container_value=dword_value
     )
     with pytest.raises(AppContainerExecutionError):
         wa_mod.run_python_in_appcontainer(
             AppContainerConfig(python_exe=py_exe, sandbox_root=tmp_path / "sb"),
             ["-c", "pass"],
         )
-    assert "ResumeThread" not in order
-    assert 2001 in closed and 2002 in closed and 1001 in closed and 4001 in closed
+    probe_idx = order.index("GetTokenInformation(TokenIsAppContainer,probe)")
+    read_idx = order.index("GetTokenInformation(TokenIsAppContainer,read)")
+    assert probe_idx < read_idx < order.index("TerminateJobObject")
+    _assert_fail_closed_and_cleaned(order, closed)
 
 
-def test_appcontainer_token_is_app_container_api_false_rejected(
+def test_appcontainer_token_is_app_container_read_api_false_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     py_exe, order, closed = _setup_appcontainer_audit_stubs(
-        tmp_path, monkeypatch, get_token_is_app_container_ok=False
+        tmp_path, monkeypatch, get_token_is_app_container_read_ok=False
     )
     with pytest.raises(AppContainerExecutionError):
         wa_mod.run_python_in_appcontainer(
             AppContainerConfig(python_exe=py_exe, sandbox_root=tmp_path / "sb"),
             ["-c", "pass"],
         )
-    assert "ResumeThread" not in order
-    assert 2001 in closed and 2002 in closed and 1001 in closed and 4001 in closed
+    assert order.count("GetTokenInformation(TokenIsAppContainer,probe)") == 1
+    assert order.count("GetTokenInformation(TokenIsAppContainer,read)") == 1
+    probe_idx = order.index("GetTokenInformation(TokenIsAppContainer,probe)")
+    read_idx = order.index("GetTokenInformation(TokenIsAppContainer,read)")
+    assert probe_idx < read_idx < order.index("TerminateJobObject")
+    _assert_fail_closed_and_cleaned(order, closed)
 
 
-def test_appcontainer_token_is_app_container_probe_failure_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "probe_mode",
+    [
+        "true",
+        "wrong_error",
+        "ret_len_zero",
+        "ret_len_too_small",
+        "ret_len_too_large",
+    ],
+)
+def test_appcontainer_token_is_app_container_probe_contract_violations_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_mode: str
 ) -> None:
     py_exe, order, closed = _setup_appcontainer_audit_stubs(
-        tmp_path, monkeypatch, get_token_is_app_container_ok=False
+        tmp_path, monkeypatch, is_app_container_probe_mode=probe_mode
     )
     with pytest.raises(AppContainerExecutionError):
         wa_mod.run_python_in_appcontainer(
             AppContainerConfig(python_exe=py_exe, sandbox_root=tmp_path / "sb"),
             ["-c", "pass"],
         )
-    assert "ResumeThread" not in order
-    assert 4001 in closed
+    assert order.count("GetTokenInformation(TokenIsAppContainer,probe)") == 1
+    assert "GetTokenInformation(TokenIsAppContainer,read)" not in order
+    probe_idx = order.index("GetTokenInformation(TokenIsAppContainer,probe)")
+    assert probe_idx < order.index("TerminateJobObject")
+    _assert_fail_closed_and_cleaned(order, closed)
 
 
-def test_appcontainer_token_is_app_container_read_failure_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("read_len_mode", ["zero", "too_small", "too_large"])
+def test_appcontainer_token_is_app_container_read_invalid_ret_len_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_len_mode: str
 ) -> None:
     py_exe, order, closed = _setup_appcontainer_audit_stubs(
-        tmp_path, monkeypatch, get_token_is_app_container_ok=False
+        tmp_path, monkeypatch, is_app_container_read_ret_len_mode=read_len_mode
     )
     with pytest.raises(AppContainerExecutionError):
         wa_mod.run_python_in_appcontainer(
             AppContainerConfig(python_exe=py_exe, sandbox_root=tmp_path / "sb"),
             ["-c", "pass"],
         )
-    assert "ResumeThread" not in order
-    assert 2001 in closed and 2002 in closed and 1001 in closed and 4001 in closed
+    assert order.count("GetTokenInformation(TokenIsAppContainer,probe)") == 1
+    assert order.count("GetTokenInformation(TokenIsAppContainer,read)") == 1
+    probe_idx = order.index("GetTokenInformation(TokenIsAppContainer,probe)")
+    read_idx = order.index("GetTokenInformation(TokenIsAppContainer,read)")
+    assert probe_idx < read_idx < order.index("TerminateJobObject")
+    _assert_fail_closed_and_cleaned(order, closed)
 
 
 def test_mission_executor_rejects_nonzero_capabilities_and_oracle_fail_closed(
