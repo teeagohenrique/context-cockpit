@@ -419,6 +419,81 @@ class CockpitRepository:
             ).fetchall()
         return [self._row_to_evidence(r) for r in rows]
 
+    def list_governed_decisions_for_envelope(
+        self,
+        project_id: str,
+        *,
+        decision_ids: list[str] | tuple[str, ...],
+        package_id: str | None,
+        limit: int,
+    ) -> list[Decision]:
+        """Consulta read-only de decisões elegíveis estritamente vinculadas ao envelope/pacote."""
+        if limit < 1:
+            raise ValueError("limit deve ser >= 1.")
+        clean_ids = [d.strip() for d in decision_ids if isinstance(d, str) and d.strip()]
+        clean_pkg = package_id.strip() if isinstance(package_id, str) and package_id.strip() else None
+        if not clean_ids and clean_pkg is None:
+            return []
+
+        clauses: list[str] = []
+        params: list[Any] = [project_id, LifecycleState.APPROVED.value]
+        if clean_ids:
+            placeholders = ",".join("?" for _ in clean_ids)
+            clauses.append(f"id IN ({placeholders})")
+            params.extend(clean_ids)
+        if clean_pkg is not None:
+            clauses.append("package_id = ?")
+            params.append(clean_pkg)
+            clauses.append(
+                "id IN (SELECT entity_id FROM package_items WHERE package_id = ? AND entity_type = 'decision')"
+            )
+            params.append(clean_pkg)
+
+        scope_sql = " OR ".join(clauses)
+        params.append(limit + 1)
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM decisions
+                WHERE project_id = ? AND lifecycle_state = ?
+                  AND ({scope_sql})
+                ORDER BY approved_at ASC, id ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [self._row_to_decision(r) for r in rows]
+
+    def list_governed_evidence_for_package(
+        self,
+        project_id: str,
+        *,
+        package_id: str | None,
+        limit: int,
+    ) -> list[Evidence]:
+        """Consulta read-only de evidências ligadas estritamente a context_items do pacote."""
+        if limit < 1:
+            raise ValueError("limit deve ser >= 1.")
+        clean_pkg = package_id.strip() if isinstance(package_id, str) and package_id.strip() else None
+        if clean_pkg is None:
+            return []
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT e.*
+                FROM evidence e
+                JOIN context_item_evidence cie ON cie.evidence_id = e.id
+                JOIN package_items pi ON pi.entity_id = cie.context_item_id
+                WHERE e.project_id = ?
+                  AND pi.package_id = ?
+                  AND pi.entity_type = 'context_item'
+                ORDER BY e.observed_at ASC, e.id ASC
+                LIMIT ?
+                """,
+                (project_id, clean_pkg, limit + 1),
+            ).fetchall()
+        return [self._row_to_evidence(r) for r in rows]
+
     def find_evidence_by_locator(self, project_id: str, locator: str) -> list[Evidence]:
         with self.db.transaction() as conn:
             rows = conn.execute(
@@ -2329,6 +2404,40 @@ class CockpitRepository:
                     project_id,
                     MemoryValidityStatus.ACTIVE.value,
                     MemoryReviewState.APPROVED.value,
+                    limit + 1,
+                ),
+            ).fetchall()
+            return [self._row_to_engineering_memory(row) for row in rows]
+
+    def list_governed_memories_for_envelope(
+        self,
+        project_id: str,
+        *,
+        mission_id: str,
+        envelope_id: str,
+        limit: int,
+    ) -> list[EngineeringMemoryEntry]:
+        """Consulta read-only de memórias elegíveis vinculadas à missão/envelope."""
+        if limit < 1:
+            raise ValueError("limit deve ser >= 1.")
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM engineering_memory
+                WHERE project_id = ?
+                  AND validity_status = ?
+                  AND review_state = ?
+                  AND mission_id = ?
+                  AND (envelope_id IS NULL OR envelope_id = ?)
+                ORDER BY created_at ASC, version ASC, id ASC
+                LIMIT ?
+                """,
+                (
+                    project_id,
+                    MemoryValidityStatus.ACTIVE.value,
+                    MemoryReviewState.APPROVED.value,
+                    mission_id,
+                    envelope_id,
                     limit + 1,
                 ),
             ).fetchall()

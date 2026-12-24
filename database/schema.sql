@@ -2,7 +2,7 @@
 -- Alinhado a docs/DOMAIN_MODEL.md v1.0 e docs/PRODUCT_SPEC.md v1.1
 
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 22;
+PRAGMA user_version = 23;
 
 CREATE TABLE IF NOT EXISTS projects (
     id TEXT PRIMARY KEY,
@@ -939,6 +939,11 @@ CREATE TABLE IF NOT EXISTS mcp_client_credentials (
     created_at TEXT NOT NULL,
     expires_at TEXT NULL,
     replaces_token_id TEXT NULL REFERENCES mcp_client_credentials(token_id) ON DELETE RESTRICT,
+    grant_scope TEXT NOT NULL DEFAULT 'legacy_project'
+        CHECK (grant_scope IN ('legacy_project', 'execution_bound')),
+    mission_id TEXT NULL,
+    envelope_id TEXT NULL REFERENCES mission_envelopes(id) ON DELETE RESTRICT,
+    execution_id TEXT NULL REFERENCES mission_executions(id) ON DELETE RESTRICT,
     CHECK (substr(credential_hash, 1, 7) = 'sha256:' AND length(credential_hash) = 71),
     CHECK (replaces_token_id IS NULL OR replaces_token_id <> token_id)
 );
@@ -946,6 +951,48 @@ CREATE TABLE IF NOT EXISTS mcp_client_credentials (
 CREATE INDEX IF NOT EXISTS idx_mcp_cred_hash ON mcp_client_credentials(credential_hash);
 CREATE INDEX IF NOT EXISTS idx_mcp_cred_client ON mcp_client_credentials(client_id_institutional);
 CREATE INDEX IF NOT EXISTS idx_mcp_cred_replaces ON mcp_client_credentials(replaces_token_id);
+CREATE INDEX IF NOT EXISTS idx_mcp_cred_scope ON mcp_client_credentials(grant_scope);
+CREATE INDEX IF NOT EXISTS idx_mcp_cred_mission_exec
+    ON mcp_client_credentials(mission_id, envelope_id, execution_id);
+
+CREATE TRIGGER IF NOT EXISTS trg_mcp_cred_validate_scope
+BEFORE INSERT ON mcp_client_credentials
+BEGIN
+    SELECT CASE
+        WHEN NEW.grant_scope = 'legacy_project'
+             AND (
+                 NEW.mission_id IS NOT NULL
+                 OR NEW.envelope_id IS NOT NULL
+                 OR NEW.execution_id IS NOT NULL
+             )
+        THEN RAISE(ABORT, 'legacy_project_must_not_bind_mission')
+        WHEN NEW.grant_scope = 'execution_bound'
+             AND (
+                 NEW.mission_id IS NULL OR TRIM(NEW.mission_id) = ''
+                 OR NEW.envelope_id IS NULL OR TRIM(NEW.envelope_id) = ''
+                 OR NEW.execution_id IS NULL OR TRIM(NEW.execution_id) = ''
+                 OR NEW.expires_at IS NULL OR TRIM(NEW.expires_at) = ''
+                 OR json_valid(NEW.allowed_projects) != 1
+                 OR json_type(NEW.allowed_projects) != 'array'
+                 OR json_array_length(NEW.allowed_projects) != 1
+                 OR json_type(NEW.allowed_projects, '$[0]') != 'text'
+                 OR TRIM(json_extract(NEW.allowed_projects, '$[0]')) = ''
+                 OR NOT EXISTS (
+                     SELECT 1 FROM mission_envelopes me
+                     JOIN mission_executions mx ON mx.id = NEW.execution_id
+                     WHERE me.id = NEW.envelope_id
+                       AND me.mission_id = NEW.mission_id
+                       AND mx.mission_id = NEW.mission_id
+                       AND mx.envelope_id = NEW.envelope_id
+                       AND me.project_id IS NOT NULL AND TRIM(me.project_id) != ''
+                       AND mx.project_id IS NOT NULL AND TRIM(mx.project_id) != ''
+                       AND me.project_id = mx.project_id
+                       AND json_extract(NEW.allowed_projects, '$[0]') = me.project_id
+                 )
+             )
+        THEN RAISE(ABORT, 'execution_bound_scope_violation')
+    END;
+END;
 
 CREATE TABLE IF NOT EXISTS mcp_client_credential_revocations (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -998,7 +1045,10 @@ CREATE TABLE IF NOT EXISTS mcp_audit_events (
     reason_code TEXT NULL,
     policy TEXT NULL,
     delivery_result TEXT NULL CHECK (delivery_result IN ('completed', 'failed', 'not_attempted')),
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    mission_id TEXT NULL,
+    envelope_id TEXT NULL,
+    execution_id TEXT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_event_type_seq ON mcp_audit_events(event_type, seq DESC);
@@ -1006,6 +1056,8 @@ CREATE INDEX IF NOT EXISTS idx_mcp_audit_client_seq ON mcp_audit_events(client_i
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_project_seq ON mcp_audit_events(project_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_token_seq ON mcp_audit_events(token_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_request ON mcp_audit_events(request_id);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_mission_exec
+    ON mcp_audit_events(mission_id, envelope_id, execution_id);
 
 CREATE TRIGGER IF NOT EXISTS trg_mcp_audit_no_update
 BEFORE UPDATE ON mcp_audit_events

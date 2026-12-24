@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -50,12 +51,16 @@ def _copy_migrations_up_to(dest_dir: Path, max_version: int) -> None:
 
 def _write_v21_schema(dest_path: Path) -> Path:
     schema_text = DEFAULT_SCHEMA_PATH.read_text(encoding="utf-8")
-    schema_v21 = schema_text.replace(
-        "    trace_id TEXT NULL,\n"
-        "    primary_cleanup_status TEXT NULL\n"
-        "        CHECK (primary_cleanup_status IS NULL OR primary_cleanup_status IN ('verified', 'failed'))\n",
-        "    trace_id TEXT NULL\n",
-    ).replace("PRAGMA user_version = 22;", "PRAGMA user_version = 21;")
+    schema_v21 = re.sub(
+        r"PRAGMA user_version = \d+;",
+        "PRAGMA user_version = 21;",
+        schema_text.replace(
+            "    trace_id TEXT NULL,\n"
+            "    primary_cleanup_status TEXT NULL\n"
+            "        CHECK (primary_cleanup_status IS NULL OR primary_cleanup_status IN ('verified', 'failed'))\n",
+            "    trace_id TEXT NULL\n",
+        ),
+    )
     assert "primary_cleanup_status" not in schema_v21
     assert "PRAGMA user_version = 21;" in schema_v21
     dest_path.write_text(schema_v21, encoding="utf-8")
@@ -197,10 +202,10 @@ def test_v21_to_v22_migration_and_idempotency(tmp_path: Path) -> None:
         )
         conn.commit()
 
-    # Aplica migration 022 real
-    db_v22 = Database(db_path)
-    with db_v22.transaction() as conn:
-        assert conn.execute("PRAGMA user_version;").fetchone()[0] == 22
+    # Aplica migration 022/023 real
+    db_v23 = Database(db_path)
+    with db_v23.transaction() as conn:
+        assert conn.execute("PRAGMA user_version;").fetchone()[0] == 23
         cols = {
             row["name"]
             for row in conn.execute("PRAGMA table_info(mission_executions);").fetchall()
@@ -210,7 +215,7 @@ def test_v21_to_v22_migration_and_idempotency(tmp_path: Path) -> None:
     # Reabertura deve ser idempotente
     db_reopened = Database(db_path)
     with db_reopened.transaction() as conn:
-        assert conn.execute("PRAGMA user_version;").fetchone()[0] == 22
+        assert conn.execute("PRAGMA user_version;").fetchone()[0] == 23
 
     # Linha legada v21 continua legível com primary_cleanup_status=None e veredito DENY
     repo_v22 = CockpitRepository(db_reopened)

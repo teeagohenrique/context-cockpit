@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import sqlite3
 from datetime import datetime
 from typing import Any
 
@@ -22,6 +23,7 @@ from cockpit.access.models import (
     ClientCredential,
     ClientCredentialRevocation,
     CredentialState,
+    GrantScope,
     _validate_credential_hash,
 )
 from cockpit.domain.models import utc_now_iso
@@ -66,6 +68,10 @@ class CredentialStore:
         expires_at: str | None = None,
         replaces_token_id: str | None = None,
         token_id: str | None = None,
+        grant_scope: GrantScope | str = GrantScope.LEGACY_PROJECT,
+        mission_id: str | None = None,
+        envelope_id: str | None = None,
+        execution_id: str | None = None,
     ) -> ClientCredential:
         """Insere uma nova credencial imutável.
 
@@ -94,6 +100,10 @@ class CredentialStore:
             created_at=now,
             expires_at=expires_at,
             replaces_token_id=replaces_token_id,
+            grant_scope=GrantScope(grant_scope),
+            mission_id=mission_id.strip() if isinstance(mission_id, str) else mission_id,
+            envelope_id=envelope_id.strip() if isinstance(envelope_id, str) else envelope_id,
+            execution_id=execution_id.strip() if isinstance(execution_id, str) else execution_id,
         )
 
         # Serialização determinística das listas (espelho do padrão do códigobase:
@@ -114,9 +124,10 @@ class CredentialStore:
                 INSERT INTO mcp_client_credentials (
                     token_id, credential_hash, client_id_institutional,
                     allowed_purposes, allowed_projects, allowed_tools,
-                    created_at, expires_at, replaces_token_id
+                    created_at, expires_at, replaces_token_id,
+                    grant_scope, mission_id, envelope_id, execution_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cred.token_id,
@@ -128,6 +139,10 @@ class CredentialStore:
                     cred.created_at,
                     cred.expires_at,
                     cred.replaces_token_id,
+                    cred.grant_scope.value,
+                    cred.mission_id,
+                    cred.envelope_id,
+                    cred.execution_id,
                 ),
             )
 
@@ -143,7 +158,8 @@ class CredentialStore:
                 """
                 SELECT token_id, credential_hash, client_id_institutional,
                        allowed_purposes, allowed_projects, allowed_tools,
-                       created_at, expires_at, replaces_token_id
+                       created_at, expires_at, replaces_token_id,
+                       grant_scope, mission_id, envelope_id, execution_id
                 FROM mcp_client_credentials
                 WHERE credential_hash = ?
                 """,
@@ -160,7 +176,8 @@ class CredentialStore:
                 """
                 SELECT token_id, credential_hash, client_id_institutional,
                        allowed_purposes, allowed_projects, allowed_tools,
-                       created_at, expires_at, replaces_token_id
+                       created_at, expires_at, replaces_token_id,
+                       grant_scope, mission_id, envelope_id, execution_id
                 FROM mcp_client_credentials
                 WHERE token_id = ?
                 """,
@@ -175,7 +192,8 @@ class CredentialStore:
                 """
                 SELECT token_id, credential_hash, client_id_institutional,
                        allowed_purposes, allowed_projects, allowed_tools,
-                       created_at, expires_at, replaces_token_id
+                       created_at, expires_at, replaces_token_id,
+                       grant_scope, mission_id, envelope_id, execution_id
                 FROM mcp_client_credentials
                 ORDER BY created_at ASC, token_id ASC
                 """
@@ -192,11 +210,19 @@ class CredentialStore:
         rationale: str,
         replaced_by_token_id: str | None = None,
         revoked_at: str | None = None,
+        idempotent: bool = False,
     ) -> ClientCredentialRevocation:
         """Registra uma revogação append-only.
 
         A constraint UNIQUE(token_id) no banco impede dupla revogação.
+        Quando ``idempotent=True``, devolve o registro existente em caso de
+        revogação prévia sem executar UPDATE/DELETE.
         """
+        if idempotent:
+            existing = self.get_revocations_for_token(token_id)
+            if existing:
+                return existing[0]
+
         now = revoked_at or utc_now_iso()
         revocation_id = f"mcr_{__import__('uuid').uuid4().hex[:12]}"
 
@@ -211,26 +237,64 @@ class CredentialStore:
             replaced_by_token_id=replaced_by_token_id,
         )
 
-        with self.db.transaction() as conn:
-            conn.execute(
-                """
-                INSERT INTO mcp_client_credential_revocations (
-                    revocation_id, token_id, revoked_by, revoked_at,
-                    rationale, replaced_by_token_id
+        try:
+            with self.db.transaction() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO mcp_client_credential_revocations (
+                        revocation_id, token_id, revoked_by, revoked_at,
+                        rationale, replaced_by_token_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rev.revocation_id,
+                        rev.token_id,
+                        rev.revoked_by,
+                        rev.revoked_at,
+                        rev.rationale,
+                        rev.replaced_by_token_id,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    rev.revocation_id,
-                    rev.token_id,
-                    rev.revoked_by,
-                    rev.revoked_at,
-                    rev.rationale,
-                    rev.replaced_by_token_id,
-                ),
-            )
+        except sqlite3.IntegrityError:
+            if idempotent:
+                existing = self.get_revocations_for_token(token_id)
+                if existing:
+                    return existing[0]
+            raise
 
         return rev
+
+    def revoke_execution_bound_credentials(
+        self,
+        execution_id: str,
+        *,
+        revoked_by: str,
+        rationale: str,
+    ) -> int:
+        """Revoga de forma idempotente todas as credenciais execution_bound da execução."""
+        with self.db.transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT token_id
+                FROM mcp_client_credentials
+                WHERE grant_scope = 'execution_bound' AND execution_id = ?
+                ORDER BY created_at ASC, token_id ASC
+                """,
+                (execution_id,),
+            ).fetchall()
+        revoked_count = 0
+        for row in rows:
+            token_id = row["token_id"]
+            if not self.is_revoked(token_id):
+                self.revoke_credential(
+                    token_id=token_id,
+                    revoked_by=revoked_by,
+                    rationale=rationale,
+                    idempotent=True,
+                )
+                revoked_count += 1
+        return revoked_count
 
     def get_revocations_for_token(
         self, token_id: str
@@ -379,6 +443,10 @@ class CredentialStore:
             allowed_tools=list(credential.allowed_tools),
             human_confirmation_evidence=None,
             declared_actor=declared_actor,
+            grant_scope=credential.grant_scope,
+            mission_id=credential.mission_id,
+            envelope_id=credential.envelope_id,
+            execution_id=credential.execution_id,
         )
 
     # --- Rotação atômica ---
@@ -541,6 +609,10 @@ class CredentialStore:
         allowed_tools: list[str] | None = None,
         expires_at: str | None = None,
         token_id: str | None = None,
+        grant_scope: GrantScope | str = GrantScope.LEGACY_PROJECT,
+        mission_id: str | None = None,
+        envelope_id: str | None = None,
+        execution_id: str | None = None,
     ) -> tuple[str, ClientCredential]:
         """Emite uma credencial, retornando o token original e o modelo.
 
@@ -558,6 +630,10 @@ class CredentialStore:
             allowed_tools=allowed_tools,
             expires_at=expires_at,
             token_id=token_id,
+            grant_scope=grant_scope,
+            mission_id=mission_id,
+            envelope_id=envelope_id,
+            execution_id=execution_id,
         )
         return raw_token, cred
 
@@ -575,6 +651,10 @@ class CredentialStore:
             created_at=row["created_at"],
             expires_at=row["expires_at"],
             replaces_token_id=row["replaces_token_id"],
+            grant_scope=GrantScope(row["grant_scope"]),
+            mission_id=row["mission_id"],
+            envelope_id=row["envelope_id"],
+            execution_id=row["execution_id"],
         )
 
     @staticmethod

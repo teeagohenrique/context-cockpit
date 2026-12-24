@@ -10,7 +10,7 @@ from pathlib import Path
 
 DEFAULT_SCHEMA_PATH = Path(__file__).resolve().parents[3] / "database" / "schema.sql"
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "database" / "migrations"
-EXPECTED_USER_VERSION = 22
+EXPECTED_USER_VERSION = 23
 _MIGRATION_FILE_RE = re.compile(r"^(\d+)_.*\.sql$")
 
 
@@ -62,6 +62,24 @@ class Database:
 
             for ver, mig_path in sorted(pending, key=lambda pair: pair[0]):
                 sql = mig_path.read_text(encoding="utf-8")
+                if ver == 23 and mig_path.name == "023_mcp_mission_scoped_grants.sql":
+                    cred_cols = {
+                        r[1]
+                        for r in conn.execute(
+                            "PRAGMA table_info(mcp_client_credentials);"
+                        ).fetchall()
+                    }
+                    audit_cols = {
+                        r[1]
+                        for r in conn.execute("PRAGMA table_info(mcp_audit_events);").fetchall()
+                    }
+                    if (
+                        cred_cols
+                        and audit_cols
+                        and {"grant_scope", "mission_id", "envelope_id", "execution_id"} <= cred_cols
+                        and {"mission_id", "envelope_id", "execution_id"} <= audit_cols
+                    ):
+                        sql = "PRAGMA user_version = 23;"
                 if ver == 22 and mig_path.name == "022_primary_cleanup_status.sql":
                     me_cols = {
                         r[1]
