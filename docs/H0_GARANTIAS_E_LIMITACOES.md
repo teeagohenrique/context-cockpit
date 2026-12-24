@@ -45,11 +45,11 @@ Este documento consolida o estado técnico da fundação de engenharia **H0** do
 
 ## C. Mitigação com limites conhecidos
 
-1. **Cobertura direta vs. indireta de `detect_self_modified_oracle` (`H0.2b`):**
-   - `detect_self_modified_oracle` (`../src/cockpit/services/workspace_isolation.py`) detecta apenas alterações diretas (`added ∪ modified ∪ deleted`) nos caminhos e nomes protegidos por `TRUSTED_CHECK_PATHS` e `TRUSTED_CHECK_FILENAMES`.
-   - Não fecha todas as possibilidades de alteração indireta em código de produção, fixtures indiretas ou dependências capazes de influenciar o comportamento dos checks sem tocar esses caminhos.
-2. **Ausência de `CapabilityCount` numérico em `AppContainerResult` (`H0.0` / `H0.2b`):**
-   - Embora `win_appcontainer.py` configure `SECURITY_CAPABILITIES` com zero capabilities ao lançar o processo, `AppContainerResult` não expõe numericamente o `CapabilityCount` do token Win32 no objeto de retorno. Nenhuma inspeção numérica em runtime é afirmada além do que está no dataclass.
+1. **Cobertura direta vs. indireta de `detect_self_modified_oracle` (`H0.2b` / `Onda 2B`):**
+   - A partir da Onda 2B (`AUD-008`), `analyze_oracle_closure` ([workspace_isolation.py](../src/cockpit/services/workspace_isolation.py)) complementa a detecção direta com fechamento transitivo de imports estáticos via AST e lista versionada de TCB (`TCB_VERSION = "2026-12-24.v1"`), preservando SUT legítimo apenas dentro de `allowed_write_paths` e fora da TCB/oráculo direto.
+   - **Limite conhecido:** imports dinâmicos não literais, `exec`/`eval` e manipulações de `sys.meta_path` são registrados em `analysis_limitations`, mas não são resolvidos estaticamente.
+2. **Contagem numérica de capabilities em `ExecutionEvidence` / `AppContainerResult` (`H0.0` / `H0.2b` / `Onda 2B`):**
+   - A partir da Onda 2B (`AUD-008`), `ExecutionEvidence` e `AppContainerResult` ([win_appcontainer.py](../src/cockpit/harness/win_appcontainer.py)) expõem `capability_count` (configuração `_SECURITY_CAPABILITIES`) e `token_capability_count` (introspecção real via `OpenProcessToken` + `GetTokenInformation(TokenCapabilities)` com o processo suspenso via `CREATE_SUSPENDED` antes de `ResumeThread`). Ver Seção G.
 3. **Credencial escopada no processo filho sob `CLOUD_ALLOWLISTED` (`Etapa 2`):**
    - Na H0/H1 sob `CLOUD_ALLOWLISTED`, a credencial escopada do provedor único ainda entra no processo filho do `OpenCodeAdapter` (mitigada por `permission: {"*": "deny"}` em `proposal_only`, `LOCAL_ONLY` selado e uso operacional de API key com teto baixo de gasto na H1). A remoção definitiva da chave real do processo do agente via *Local Credential-Injecting Egress Proxy* (*Credential Broker* com token placeholder) fica prevista para o Pós-H1.
 
@@ -90,3 +90,22 @@ Este documento consolida o estado técnico da fundação de engenharia **H0** do
 4. **Diferença entre proteção de credencial e isolamento de rede (limitação residual):**
    - O Fluxo 2 (`MissionExecutorService` + AppContainer `CapabilityCount = 0`) permanece estritamente `LOCAL_ONLY`, sem credenciais, sem placeholder e sem proxy/loopback exemption.
    - O Fluxo 1 (`OpenCodeAdapter`) executa fora do AppContainer (token Win32 do usuário sob Job Object); portanto, o proxy **protege a credencial real**, mas **não constitui firewall nem prova bloqueio em nível de SO contra tentativas de conexão externa direta** por um subprocesso comprometido (que ainda não possuirá a chave real). Uma barreira OS-level no Fluxo 1 depende de evolução futura se exigida pelo modelo de ameaça.
+
+---
+
+## G. Onda 2B (`AUD-008`) — Fechamento Transitivo AST do Oráculo e Introspecção de Capabilities em AppContainer
+
+1. **Fechamento transitivo AST e TCB versionada (`src/cockpit/services/workspace_isolation.py`, `src/cockpit/services/mission_executor.py`):**
+   - **Análise estática de imports:** `analyze_oracle_closure` parte das raízes do oráculo no workspace (`TRUSTED_CHECK_PATHS`, `_TRUSTED_FILENAMES_CASEFOLD`, `pytest_plugins`), analisa `ast.Import`, `ast.ImportFrom` (incluindo relativos e `__init__.py`), `importlib.import_module("literal")` e `__import__("literal")`, com controle de ciclos (`max_depth=32`, `max_modules=2000`), resolvendo módulos locais sob `workspace_root` e `workspace_root/src` sem tratar stdlib/bibliotecas externas como erro.
+   - **Hierarquia e autorização por `allowed_paths`:** (1) oráculo direto bloqueia sempre (mesmo dentro de `allowed_paths`); (2) `TRUSTED_TCB_PATHS` (`TCB_VERSION = "2026-12-24.v1"`) bloqueia sempre com precedência sobre `allowed_paths`; (3) módulos locais alcançados pelo oráculo só são aceitos como SUT legítimo quando estão dentro de `allowed_write_paths` do envelope e fora do oráculo direto e da TCB.
+   - **Fail-closed:** `SyntaxError`, `UnicodeDecodeError`, `OSError`, resolução local ambígua, symlinks/reparse points, traversal ou escape do workspace produzem bloqueio explícito (`fail_closed_errors`).
+   - **Limitações de imports dinâmicos:** chamadas dinâmicas não literais (`importlib.import_module(var)`, `__import__(var)`), `exec`, `eval` e referências a `sys.meta_path` são registradas em `analysis_limitations`, sem bloquear testes legítimos apenas por conterem esses constructos.
+2. **AppContainer `CREATE_SUSPENDED` e introspecção real do token (`src/cockpit/harness/win_appcontainer.py`):**
+   - **Configuração e introspecção real:** entre `AssignProcessToJobObject` e `ResumeThread`, com o processo ainda suspenso (`CREATE_SUSPENDED`), `run_python_in_appcontainer` valida `sec_caps.CapabilityCount == 0` / `sec_caps.Capabilities is None` e consulta o kernel via `OpenProcessToken(..., TOKEN_QUERY)` + `GetTokenInformation(..., TokenCapabilities)` para extrair `TOKEN_GROUPS.GroupCount == 0`. Além disso, consulta `GetTokenInformation(..., TokenIsAppContainer)` (valor `29`) para confirmar a identidade real do token como AppContainer. Qualquer falha de leitura, `GroupCount != 0`, `TokenIsAppContainer != 1` ou configuração inválida encerra o processo/Job antes de `ResumeThread`, fecha os handles e propaga `AppContainerExecutionError`.
+   - **Três evidências independentes (todas obrigatórias em `LOCAL_ONLY`):**
+     1. `capability_count == 0`: nenhuma capability configurada na estrutura de inicialização `_SECURITY_CAPABILITIES`.
+     2. `token_capability_count == 0`: nenhum grupo de capability presente no token inspecionado via `TokenCapabilities`.
+     3. `token_is_app_container is True`: identidade real do token confirmada por `GetTokenInformation(TokenIsAppContainer)` retornando DWORD diferente de zero.
+   - **Fail-closed estrito:** ausência de evidência (`None`) nunca equivale a evidência positiva. Em `LOCAL_ONLY`, `MissionExecutorService` exige simultaneamente `capability_count == 0`, `token_capability_count == 0` e `token_is_app_container is True`. Qualquer campo ausente, zero ou falso rejeita a execução.
+   - **Fonte única:** `ExecutionEvidence` armazena `capability_count`, `token_capability_count` e `token_is_app_container`, expostos em `AppContainerResult` como propriedades read-only e verificados por `MissionExecutorService` no modo `LOCAL_ONLY`. Não foi adicionada migration v24 (o schema permanece em v23).
+   - **Separação de evidências (Linux mocks vs. Windows real):** a sequência `CREATE_SUSPENDED -> AssignProcessToJobObject -> OpenProcessToken -> GetTokenInformation(TokenCapabilities) -> GetTokenInformation(TokenIsAppContainer) -> ResumeThread` e todos os caminhos fail-closed estão cobertos por testes com stubs Win32 em `tests/test_wave2b_windows_isolation_and_oracle.py` e `tests/test_harness_win_contract.py`. Testes com stubs não constituem prova de execução Windows real. O teste real Windows `test_real_windows_appcontainer_zero_capabilities_before_resume` requer host Windows com `sandbox_root` e `python.exe` provisionados fora de `USERPROFILE` (sendo ignorado com skip quando o host atual tem Python sob `USERPROFILE`).

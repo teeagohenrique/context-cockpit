@@ -104,6 +104,9 @@ def _fake_harness_runner(tmp_path: Path):
                     network=PhaseStatus.NOT_APPLICABLE,
                     termination=TerminationState.TERMINATION_CONFIRMED,
                     cleanup=PhaseStatus.VERIFIED,
+                    capability_count=0,
+                    token_capability_count=0,
+                    token_is_app_container=True,
                 ),
                 cleanup_errors=(),
                 profile_name="cockpit.ac.test",
@@ -751,6 +754,7 @@ def test_run_skill_usages_snapshot_consistency_and_partial_unique_indexes(tmp_pa
         python_args=["-c", "pass"],
         trace_id="trc_exec_only",
     )
+    assert exec_rec.final_status == MissionEnvelopeStatus.COMPLETED
 
     record_run_skill_usage(
         db,
@@ -857,6 +861,7 @@ def test_execute_handoff_service_and_http_validation_and_retrocompatibility(
         python_args=["-c", "pass"],
         proposal_attempt_id=valid_attempt.attempt_id,
     )
+    assert correlated.final_status == MissionEnvelopeStatus.COMPLETED
     assert correlated.proposal_attempt_id == valid_attempt.attempt_id
     assert correlated.trace_id == "trc_valid_1"
     assert classify_execution_correlation(correlated) == ExecutionCorrelationClass.CORRELATED
@@ -927,5 +932,6 @@ def test_execute_handoff_service_and_http_validation_and_retrocompatibility(
     )
     assert resp_ok.status_code == 200
     payload = resp_ok.json()
+    assert payload["final_status"] == MissionEnvelopeStatus.COMPLETED.value
     assert payload["proposal_attempt_id"] == ok_http_attempt.attempt_id
     assert payload["trace_id"] == "trc_http_ok"
