@@ -83,6 +83,7 @@ WAIT_TIMEOUT = 0x00000102
 _TERMINATE_WAIT_MS = 3000
 
 TOKEN_QUERY = 0x0008
+TokenIsAppContainer = 29
 TokenCapabilities = 30
 ERROR_INSUFFICIENT_BUFFER = 122
 
@@ -121,6 +122,7 @@ class ExecutionEvidence:
     cleanup: PhaseStatus = PhaseStatus.PENDING
     capability_count: int | None = None
     token_capability_count: int | None = None
+    token_is_app_container: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -187,6 +189,11 @@ class AppContainerResult:
     def token_capability_count(self) -> int | None:
         """Return inspected ``TOKEN_GROUPS.GroupCount`` from ``ExecutionEvidence``."""
         return self.evidence.token_capability_count
+
+    @property
+    def token_is_app_container(self) -> bool | None:
+        """Return inspected ``TokenIsAppContainer`` identity from ``ExecutionEvidence``."""
+        return self.evidence.token_is_app_container
 
     @property
     def succeeded(self) -> bool:
@@ -613,6 +620,62 @@ def _inspect_process_token_capability_count(
         _close_handle_safe(kernel32, token_handle)
 
 
+def _inspect_process_token_is_app_container(
+    advapi32: ctypes.WinDLL,
+    kernel32: ctypes.WinDLL,
+    h_process: int,
+) -> bool:
+    """Open the suspended child's token and return its ``TokenIsAppContainer`` identity.
+
+    Distinguishes the BOOL returned by ``GetTokenInformation`` (API success/failure)
+    from the DWORD value stored in the output buffer (the logical token identity).
+    Returns ``True`` only when the API succeeds and the DWORD is non-zero.
+    """
+    h_token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(h_process, TOKEN_QUERY, ctypes.byref(h_token)):
+        raise AppContainerExecutionError(
+            f"OpenProcessToken failed: winerr={ctypes.get_last_error()}"
+        )
+    token_handle = int(h_token.value or 0)
+    if not token_handle:
+        raise AppContainerExecutionError("OpenProcessToken returned null handle")
+    try:
+        ret_len = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(
+            token_handle,
+            TokenIsAppContainer,
+            None,
+            0,
+            ctypes.byref(ret_len),
+        )
+        last_err = ctypes.get_last_error()
+        if ret_len.value < ctypes.sizeof(wintypes.DWORD):
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenIsAppContainer) size probe failed: "
+                f"winerr={last_err}, ret_len={ret_len.value}"
+            )
+        buf = ctypes.create_string_buffer(ret_len.value)
+        actual_len = wintypes.DWORD(0)
+        if not advapi32.GetTokenInformation(
+            token_handle,
+            TokenIsAppContainer,
+            buf,
+            ret_len.value,
+            ctypes.byref(actual_len),
+        ):
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenIsAppContainer) failed: winerr={ctypes.get_last_error()}"
+            )
+        if actual_len.value < ctypes.sizeof(wintypes.DWORD):
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenIsAppContainer) returned truncated buffer: "
+                f"{actual_len.value}"
+            )
+        return int(wintypes.DWORD.from_buffer(buf).value) != 0
+    finally:
+        _close_handle_safe(kernel32, token_handle)
+
+
 def _poll_job_drained(
     kernel32: ctypes.WinDLL,
     h_job: int,
@@ -719,6 +782,7 @@ def run_python_in_appcontainer(
 
     configured_cap_count: int | None = None
     token_cap_count: int | None = None
+    token_is_app_container_value: bool | None = None
     try:
         # 2. Create 0-capability AppContainer profile.
         hr = userenv.CreateAppContainerProfile(
@@ -941,6 +1005,25 @@ def run_python_in_appcontainer(
                 f"LOCAL_ONLY AppContainer token has non-zero capabilities: {token_cap_count}"
             )
 
+        try:
+            token_is_app_container_value = _inspect_process_token_is_app_container(
+                advapi32, kernel32, h_process
+            )
+        except Exception:
+            if not kernel32.TerminateJobObject(h_job, 1):
+                kernel32.TerminateProcess(h_process, 1)
+            kernel32.WaitForSingleObject(h_process, _TERMINATE_WAIT_MS)
+            identity_status = PhaseStatus.FAILED
+            raise
+        if not token_is_app_container_value:
+            if not kernel32.TerminateJobObject(h_job, 1):
+                kernel32.TerminateProcess(h_process, 1)
+            kernel32.WaitForSingleObject(h_process, _TERMINATE_WAIT_MS)
+            identity_status = PhaseStatus.FAILED
+            raise AppContainerExecutionError(
+                "LOCAL_ONLY AppContainer token identity not confirmed: TokenIsAppContainer != 1"
+            )
+
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
         out_state: dict[str, int | bool] = {"total": 0, "truncated": False}
@@ -1051,6 +1134,7 @@ def run_python_in_appcontainer(
                     cleanup=PhaseStatus.PENDING,
                     capability_count=configured_cap_count,
                     token_capability_count=token_cap_count,
+                    token_is_app_container=token_is_app_container_value,
                 ),
                 cleanup_errors=(),
                 profile_name=profile_name,
@@ -1140,6 +1224,7 @@ def run_python_in_appcontainer(
             cleanup=cleanup_status,
             capability_count=configured_cap_count,
             token_capability_count=token_cap_count,
+            token_is_app_container=token_is_app_container_value,
         ),
         cleanup_errors=tuple(cleanup_errors),
         profile_name=profile_name,

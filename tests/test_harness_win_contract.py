@@ -825,14 +825,24 @@ def _setup_portable_runner_stubs(
             return 1
 
         def GetTokenInformation(self, _ht, _cls, buf, buf_len, ret_len_ptr) -> int:
-            needed = ctypes.sizeof(wa_mod._TOKEN_GROUPS)
-            ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
-            if buf is None or buf_len < needed:
-                return 0
-            tg = wa_mod._TOKEN_GROUPS()
-            tg.GroupCount = 0
-            ctypes.memmove(buf, ctypes.byref(tg), needed)
-            return 1
+            if _cls == wa_mod.TokenCapabilities:
+                needed = ctypes.sizeof(wa_mod._TOKEN_GROUPS)
+                ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
+                if buf is None or buf_len < needed:
+                    return 0
+                tg = wa_mod._TOKEN_GROUPS()
+                tg.GroupCount = 0
+                ctypes.memmove(buf, ctypes.byref(tg), needed)
+                return 1
+            if _cls == wa_mod.TokenIsAppContainer:
+                needed = ctypes.sizeof(wa_mod.wintypes.DWORD)
+                ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
+                if buf is None or buf_len < needed:
+                    return 0
+                ctypes.memmove(buf, ctypes.byref(wa_mod.wintypes.DWORD(1)), needed)
+                return 1
+            ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = 0
+            return 0
 
     class _FakeUserenv:
         def CreateAppContainerProfile(self, *_args) -> int:

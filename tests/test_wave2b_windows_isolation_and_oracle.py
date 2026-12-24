@@ -17,6 +17,7 @@ import pytest
 
 import cockpit.harness.win_appcontainer as wa_mod
 from cockpit.domain.enums import (
+    GovernanceVerdict,
     LifecycleState,
     MissionEnvelopeStatus,
     PackageStatus,
@@ -26,6 +27,7 @@ from cockpit.domain.enums import (
 from cockpit.domain.models import (
     CommandSpec,
     Decision,
+    MissionExecutionRecord,
     Package,
     Project,
     Stage,
@@ -284,6 +286,8 @@ def _setup_appcontainer_audit_stubs(
     open_token_ok: bool = True,
     get_token_probe_ok: bool = True,
     get_token_read_ok: bool = True,
+    get_token_is_app_container_ok: bool = True,
+    token_is_app_container_value: int = 1,
     token_group_count: int = 0,
     configured_cap_count: int = 0,
 ) -> tuple[Path, list[str], list[int]]:
@@ -381,6 +385,22 @@ def _setup_appcontainer_audit_stubs(
             return 1
 
         def GetTokenInformation(self, _ht, _cls, buf, buf_len, ret_len_ptr) -> int:
+            if _cls == wa_mod.TokenIsAppContainer:
+                if buf is None:
+                    order.append("GetTokenInformation(probe)")
+                    if not get_token_is_app_container_ok:
+                        ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = 0
+                        return 0
+                    needed = ctypes.sizeof(wa_mod.wintypes.DWORD)
+                    ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
+                    return 0
+                order.append("GetTokenInformation(read)")
+                if not get_token_is_app_container_ok:
+                    return 0
+                needed = ctypes.sizeof(wa_mod.wintypes.DWORD)
+                ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
+                ctypes.memmove(buf, ctypes.byref(wa_mod.wintypes.DWORD(token_is_app_container_value)), needed)
+                return 1
             if buf is None:
                 order.append("GetTokenInformation(probe)")
                 if not get_token_probe_ok:
@@ -473,6 +493,9 @@ def test_appcontainer_suspended_token_validation_order_and_zero_counts(
         "OpenProcessToken",
         "GetTokenInformation(probe)",
         "GetTokenInformation(read)",
+        "OpenProcessToken",
+        "GetTokenInformation(probe)",
+        "GetTokenInformation(read)",
         "ResumeThread",
     ]
     assert 4001 in closed and 2001 in closed and 2002 in closed and 1001 in closed
@@ -506,6 +529,84 @@ def test_appcontainer_fail_closed_never_resumes_and_closes_handles(
         assert 2001 in closed and 2002 in closed and 1001 in closed
     if kwargs.get("open_token_ok", True) and kwargs.get("create_process_ok", True) and kwargs.get("assign_job_ok", True) and not kwargs.get("configured_cap_count", 0):
         assert 4001 in closed
+
+
+def test_appcontainer_token_is_app_container_consulted_before_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    py_exe, order, closed = _setup_appcontainer_audit_stubs(tmp_path, monkeypatch)
+    res = wa_mod.run_python_in_appcontainer(
+        AppContainerConfig(python_exe=py_exe, sandbox_root=tmp_path / "sb"),
+        ["-c", "pass"],
+    )
+    assert res.succeeded is True
+    assert res.token_is_app_container is True
+    assert res.evidence.token_is_app_container is True
+    assert "GetTokenInformation(probe)" in order
+    assert "GetTokenInformation(read)" in order
+    resume_idx = order.index("ResumeThread")
+    token_read_idx = order.index("GetTokenInformation(read)")
+    assert token_read_idx < resume_idx
+
+
+def test_appcontainer_token_is_app_container_zero_dword_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    py_exe, order, closed = _setup_appcontainer_audit_stubs(
+        tmp_path, monkeypatch, token_is_app_container_value=0
+    )
+    with pytest.raises(AppContainerExecutionError):
+        wa_mod.run_python_in_appcontainer(
+            AppContainerConfig(python_exe=py_exe, sandbox_root=tmp_path / "sb"),
+            ["-c", "pass"],
+        )
+    assert "ResumeThread" not in order
+    assert 2001 in closed and 2002 in closed and 1001 in closed and 4001 in closed
+
+
+def test_appcontainer_token_is_app_container_api_false_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    py_exe, order, closed = _setup_appcontainer_audit_stubs(
+        tmp_path, monkeypatch, get_token_is_app_container_ok=False
+    )
+    with pytest.raises(AppContainerExecutionError):
+        wa_mod.run_python_in_appcontainer(
+            AppContainerConfig(python_exe=py_exe, sandbox_root=tmp_path / "sb"),
+            ["-c", "pass"],
+        )
+    assert "ResumeThread" not in order
+    assert 2001 in closed and 2002 in closed and 1001 in closed and 4001 in closed
+
+
+def test_appcontainer_token_is_app_container_probe_failure_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    py_exe, order, closed = _setup_appcontainer_audit_stubs(
+        tmp_path, monkeypatch, get_token_is_app_container_ok=False
+    )
+    with pytest.raises(AppContainerExecutionError):
+        wa_mod.run_python_in_appcontainer(
+            AppContainerConfig(python_exe=py_exe, sandbox_root=tmp_path / "sb"),
+            ["-c", "pass"],
+        )
+    assert "ResumeThread" not in order
+    assert 4001 in closed
+
+
+def test_appcontainer_token_is_app_container_read_failure_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    py_exe, order, closed = _setup_appcontainer_audit_stubs(
+        tmp_path, monkeypatch, get_token_is_app_container_ok=False
+    )
+    with pytest.raises(AppContainerExecutionError):
+        wa_mod.run_python_in_appcontainer(
+            AppContainerConfig(python_exe=py_exe, sandbox_root=tmp_path / "sb"),
+            ["-c", "pass"],
+        )
+    assert "ResumeThread" not in order
+    assert 2001 in closed and 2002 in closed and 1001 in closed and 4001 in closed
 
 
 def test_mission_executor_rejects_nonzero_capabilities_and_oracle_fail_closed(
@@ -652,6 +753,207 @@ def test_mission_executor_rejects_nonzero_capabilities_and_oracle_fail_closed(
     assert rec.patch_discarded is True
 
 
+def _make_repo_and_envelope(tmp_path: Path) -> tuple[CockpitRepository, str]:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    subprocess.run(["git", "init"], cwd=repo_root, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=repo_root, check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=repo_root, check=True)
+    _write_file(repo_root, "src/app.py", "def f(): return 1\n")
+    _write_file(repo_root, "tests/test_app.py", "from src.app import f\n")
+    subprocess.run(["git", "add", "."], cwd=repo_root, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_root, check=True, capture_output=True)
+
+    db = Database(tmp_path / "exec.db")
+    repo = CockpitRepository(db)
+    project = repo.create_project(Project(name="LOC", north_star="Isolation"))
+    stage = repo.create_stage(
+        Stage(project_id=project.id, title="S", objective="O", status=StageStatus.ACTIVE)
+    )
+    dec = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="D",
+            rationale="R",
+            author="lead",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    snap: dict[str, Any] = {
+        "project": {"id": project.id, "name": project.name, "north_star": project.north_star},
+        "stage": {"id": stage.id, "title": stage.title, "objective": stage.objective, "done_criteria": []},
+        "selection": {"route": "focus"},
+        "constraints": [],
+        "acceptance_criteria": [],
+        "hard_facts": [],
+        "narrative_summary": [],
+        "decisions": [],
+        "skills": [],
+        "budget": {"limit": 2000, "estimated_tokens": 20, "estimator": "approx", "precision": "exact"},
+    }
+    snap["content_hash"] = _hash_snapshot_core(snap)
+    pkg = repo.save_package(
+        Package(
+            stage_id=stage.id,
+            version=1,
+            route=RouteType.FOCUS,
+            compiler_version="1.0",
+            budget_limit=2000,
+            fixed_tokens=10,
+            required_tokens=10,
+            estimated_tokens=20,
+            estimator="approx",
+            precision="exact",
+            status=PackageStatus.APPROVED,
+            snapshot=snap,
+            markdown_render="# LOC\n",
+            content_hash=snap["content_hash"],
+            approved_by="lead",
+            approved_at=utc_now_iso(),
+            approval_rationale="OK",
+        ),
+        [],
+    )
+    env_svc = MissionEnvelopeService(repo)
+    env = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="g1",
+        mission_id="msn_loc",
+        base_ref="HEAD",
+        objective="Testar LOCAL_ONLY",
+        package_id=pkg.id,
+        context_hash=pkg.content_hash,
+        decision_ids=[dec.id],
+        allowed_read_paths=["src"],
+        allowed_write_paths=["src"],
+        forbidden_paths=[],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        acceptance_criteria=["pytest pass"],
+        execution_policy_id="local_only",
+    )
+    env = env_svc.validate_envelope(env.id, actor="val")
+    env = env_svc.authorize_envelope(env.id, authorized_by="lead", authorization_ref=dec.id)
+    return repo, env.id
+
+
+def _make_harness_result(
+    tmp_path: Path,
+    *,
+    capability_count: int | None,
+    token_capability_count: int | None,
+    token_is_app_container: bool | None,
+) -> AppContainerResult:
+    return AppContainerResult(
+        exit_code=0,
+        stdout="OK\n",
+        stderr="",
+        output_truncated=False,
+        timed_out=False,
+        termination_state=TerminationState.TERMINATION_CONFIRMED,
+        evidence=ExecutionEvidence(
+            creation=PhaseStatus.VERIFIED,
+            identity=PhaseStatus.VERIFIED,
+            environment=PhaseStatus.VERIFIED,
+            filesystem=PhaseStatus.VERIFIED,
+            network=PhaseStatus.NOT_APPLICABLE,
+            termination=TerminationState.TERMINATION_CONFIRMED,
+            cleanup=PhaseStatus.VERIFIED,
+            capability_count=capability_count,
+            token_capability_count=token_capability_count,
+            token_is_app_container=token_is_app_container,
+        ),
+        cleanup_errors=(),
+        profile_name="test",
+        work_root=tmp_path / "sb",
+        cwd=tmp_path / "sb" / "cwd",
+    )
+
+
+def _run_locally_only(
+    tmp_path: Path,
+    repo: CockpitRepository,
+    env_id: str,
+    capability_count: int | None,
+    token_capability_count: int | None,
+    token_is_app_container: bool | None,
+) -> MissionExecutionRecord:
+    work_dir = tmp_path / "sb_exec"
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    cwd = work_dir / "cwd"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    def _harness(
+        config: AppContainerConfig,
+        python_args: Sequence[str],
+        *,
+        working_subdir: str | None = None,
+        pre_execution_hook: Callable[[Path], None] | None = None,
+        post_execution_hook: Callable[[Path, AppContainerResult], None] | None = None,
+    ) -> AppContainerResult:
+        if pre_execution_hook:
+            pre_execution_hook(cwd)
+        _write_file(cwd, "src/app.py", "def f(): return 2\n")
+        res = _make_harness_result(
+            tmp_path,
+            capability_count=capability_count,
+            token_capability_count=token_capability_count,
+            token_is_app_container=token_is_app_container,
+        )
+        if post_execution_hook:
+            post_execution_hook(cwd, res)
+        return res
+
+    svc = MissionExecutorService(repo, harness_runner=_harness)
+    return svc.execute_envelope(
+        env_id,
+        repo_root=tmp_path / "repo",
+        appcontainer_config=AppContainerConfig(
+            python_exe=tmp_path / "python.exe",
+            sandbox_root=tmp_path / "sb_cfg",
+            timeout_seconds=15.0,
+            active_process_limit=4,
+            job_memory_limit_bytes=256 * 1024 * 1024,
+        ),
+        python_args=["-c", "pass"],
+    )
+
+
+@pytest.mark.parametrize(
+    "capability_count,token_capability_count,token_is_app_container,expected_status",
+    [
+        (None, 0, True, MissionEnvelopeStatus.INTERRUPTED),
+        (0, None, True, MissionEnvelopeStatus.INTERRUPTED),
+        (0, 0, None, MissionEnvelopeStatus.INTERRUPTED),
+        (0, 0, False, MissionEnvelopeStatus.INTERRUPTED),
+        (0, 0, True, MissionEnvelopeStatus.COMPLETED),
+    ],
+)
+def test_mission_executor_local_only_capability_evidence_strict(
+    tmp_path: Path,
+    capability_count: int | None,
+    token_capability_count: int | None,
+    token_is_app_container: bool | None,
+    expected_status: MissionEnvelopeStatus,
+) -> None:
+    repo, env_id = _make_repo_and_envelope(tmp_path)
+    rec = _run_locally_only(
+        tmp_path,
+        repo,
+        env_id,
+        capability_count,
+        token_capability_count,
+        token_is_app_container,
+    )
+    assert rec.final_status == expected_status
+    if expected_status == MissionEnvelopeStatus.COMPLETED:
+        assert rec.patch_discarded is False
+        assert rec.governance_verdict == GovernanceVerdict.ALLOW
+    else:
+        assert rec.patch_discarded is True
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows-only real AppContainer test")
 def test_real_windows_appcontainer_zero_capabilities_before_resume() -> None:
     """Executa AppContainer real no Windows quando sandbox_root e runtime estiverem provisionados."""
@@ -672,6 +974,8 @@ def test_real_windows_appcontainer_zero_capabilities_before_resume() -> None:
     assert res.succeeded is True
     assert res.capability_count == 0
     assert res.token_capability_count == 0
+    assert res.token_is_app_container is True
     assert res.evidence.capability_count == 0
     assert res.evidence.token_capability_count == 0
+    assert res.evidence.token_is_app_container is True
     assert "ac_zero_caps_ok" in res.stdout

@@ -735,8 +735,9 @@ class MissionExecutorService:
             capabilities_ok = (
                 effective_egress_policy.mode != EgressMode.LOCAL_ONLY
                 or (
-                    primary_res.capability_count in (None, 0)
-                    and primary_res.token_capability_count in (None, 0)
+                    primary_res.capability_count == 0
+                    and primary_res.token_capability_count == 0
+                    and primary_res.token_is_app_container is True
                 )
             )
             succeeded = (
