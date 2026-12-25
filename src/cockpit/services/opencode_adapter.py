@@ -191,7 +191,9 @@ def _build_minimal_env(
     env["XDG_STATE_HOME"] = str(xdg_root / "state")
     env["TEMP"] = str(xdg_root / "tmp")
     env["TMP"] = str(xdg_root / "tmp")
-    return env
+    from cockpit.services.mission_executor import sanitize_non_mcp_env
+
+    return sanitize_non_mcp_env(env)
 
 
 def _extract_model_provider(model: str) -> str:

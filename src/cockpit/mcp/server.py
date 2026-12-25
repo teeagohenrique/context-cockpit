@@ -352,7 +352,11 @@ def _build_ga() -> GovernedAccessLayer:
     Não importa nem constrói diretamente módulos de serviço ou repositório
     fora da camada de acesso governado.
     """
-    return create_governed_access_layer(_resolve_db_path())
+    require_exec_bound = os.environ.get("COCKPIT_MCP_REQUIRE_EXECUTION_BOUND", "").strip() == "1"
+    return create_governed_access_layer(
+        _resolve_db_path(),
+        require_execution_bound=require_exec_bound,
+    )
 
 
 def _decision_to_mcp_result(decision: Any, *, is_error: bool | None = None) -> dict[str, Any]:
@@ -439,6 +443,9 @@ def _prepare_delivery(
         "request_id": request_id,
         "purpose": purpose,
         "policy": decision.policy,
+        "mission_id": auth_ctx.mission_id,
+        "envelope_id": auth_ctx.envelope_id,
+        "execution_id": auth_ctx.execution_id,
     }
 
     try:

@@ -20,7 +20,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def new_id(prefix: str) -> str:
@@ -127,6 +127,13 @@ def _validate_credential_hash(value: str) -> str:
     return value
 
 
+class GrantScope(StrEnum):
+    """Escopo institucional formal de uma credencial MCP (AUD-006 / Onda 2A)."""
+
+    LEGACY_PROJECT = "legacy_project"
+    EXECUTION_BOUND = "execution_bound"
+
+
 class ClientCredential(BaseModel):
     """Emissão imutável de uma credencial de cliente MCP.
 
@@ -146,6 +153,10 @@ class ClientCredential(BaseModel):
     created_at: str = Field(default_factory=utc_now)
     expires_at: str | None = None
     replaces_token_id: str | None = None
+    grant_scope: GrantScope = GrantScope.LEGACY_PROJECT
+    mission_id: str | None = None
+    envelope_id: str | None = None
+    execution_id: str | None = None
 
     @field_validator("token_id", "client_id_institutional")
     @classmethod
@@ -184,6 +195,31 @@ class ClientCredential(BaseModel):
         if value is not None and info.data.get("token_id") == value:
             raise ValueError("replaces_token_id não pode apontar para o próprio token_id.")
         return value
+
+    @model_validator(mode="after")
+    def _validate_grant_scope_invariants(self) -> ClientCredential:
+        if self.grant_scope == GrantScope.LEGACY_PROJECT:
+            if (
+                self.mission_id is not None
+                or self.envelope_id is not None
+                or self.execution_id is not None
+            ):
+                raise ValueError(
+                    "Credencial legacy_project não pode vincular mission_id, envelope_id ou execution_id."
+                )
+            return self
+
+        for field_name in ("mission_id", "envelope_id", "execution_id", "expires_at"):
+            val = getattr(self, field_name)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"Credencial execution_bound exige {field_name} não-nulo e não-vazio."
+                )
+        if len(self.allowed_projects) != 1 or not self.allowed_projects[0].strip():
+            raise ValueError(
+                "Credencial execution_bound exige exatamente 1 project_id não-vazio em allowed_projects."
+            )
+        return self
 
 
 class ClientCredentialRevocation(BaseModel):
@@ -234,6 +270,9 @@ class McpAuditEvent(BaseModel):
     policy: str | None = None
     delivery_result: AuditDeliveryResult | None = None
     created_at: str = Field(default_factory=utc_now)
+    mission_id: str | None = None
+    envelope_id: str | None = None
+    execution_id: str | None = None
 
     @field_validator("decision")
     @classmethod
@@ -299,6 +338,10 @@ class AuthContext(BaseModel):
     allowed_tools: list[str] = Field(default_factory=list)
     human_confirmation_evidence: str | None = None
     declared_actor: str | None = None
+    grant_scope: GrantScope = GrantScope.LEGACY_PROJECT
+    mission_id: str | None = None
+    envelope_id: str | None = None
+    execution_id: str | None = None
 
     def to_audit_dict(self) -> dict[str, str | None]:
         return {

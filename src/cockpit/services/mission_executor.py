@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 import os
-from collections.abc import Callable, Sequence
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from cockpit.access.credentials import CredentialStore
+from cockpit.access.models import AccessPurpose, GrantScope
 from cockpit.domain.enums import (
     EvidenceSourceType,
     GovernanceVerdict,
@@ -49,7 +56,7 @@ from cockpit.services.workspace_isolation import (
     WorkspaceManifest,
     _run_git_cmd,
     _validate_base_ref,
-    detect_self_modified_oracle,
+    analyze_oracle_closure,
     enforce_envelope_scope,
     hash_verification_workspace,
     inspect_workspace_changes,
@@ -63,6 +70,20 @@ MAX_JOB_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
 MIN_ACTIVE_PROCESS_LIMIT = 4
 MAX_ACTIVE_PROCESS_LIMIT = 16
 MAX_OUTPUT_BYTES = 1024 * 1024
+
+logger = logging.getLogger(__name__)
+# Registro em memória restrito ao processo atual (cobre múltiplas threads e instâncias de
+# MissionExecutorService no mesmo processo sobre o mesmo SQLite). Não protege execuções em
+# outros processos; deployments multiprocess exigem lease/heartbeat persistido.
+_ACTIVE_EXECUTIONS_LOCK = threading.Lock()
+_ACTIVE_EXECUTIONS: set[tuple[str, str]] = set()
+
+
+def _db_identity_key(db: Any) -> str:
+    raw = str(getattr(db, "db_path", ""))
+    if raw == ":memory:":
+        return f"mem:{id(db)}"
+    return str(Path(raw).resolve()).casefold()
 
 
 class MissionExecutionError(RuntimeError):
@@ -98,6 +119,40 @@ class CheckCommandResult:
 
 HarnessRunner = Callable[..., AppContainerResult]
 CheckRunner = Callable[[Path, CommandSpec, AppContainerConfig], CheckCommandResult]
+
+
+def sanitize_non_mcp_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Retorna cópia do ambiente sem credenciais MCP para subprocessos não-MCP."""
+    source = os.environ if base_env is None else base_env
+    return {
+        k: v
+        for k, v in source.items()
+        if k not in {"COCKPIT_MCP_TOKEN", "COCKPIT_MCP_REQUIRE_EXECUTION_BOUND"}
+    }
+
+
+def launch_execution_mcp_server(
+    mcp_env: Mapping[str, str],
+    *,
+    cwd: Path | None = None,
+) -> subprocess.Popen[bytes]:
+    """Inicia o servidor MCP stdio de produção com ambiente dedicado sem mutar ``os.environ``."""
+    child_env = sanitize_non_mcp_env()
+    child_env.update({str(k): str(v) for k, v in mcp_env.items()})
+    src_dir = str(Path(__file__).resolve().parents[2])
+    existing_pp = child_env.get("PYTHONPATH", "").strip()
+    if not existing_pp:
+        child_env["PYTHONPATH"] = src_dir
+    elif src_dir not in existing_pp.split(os.pathsep):
+        child_env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}"
+    return subprocess.Popen(
+        [sys.executable, "-m", "cockpit.mcp.server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=child_env,
+        cwd=str(cwd) if cwd is not None else None,
+    )
 
 
 def build_clamped_appcontainer_config(
@@ -336,6 +391,8 @@ class MissionExecutorService:
         auth_audit: dict[str, str | None] | None = None,
         proposal_attempt_id: str | None = None,
         trace_id: str | None = None,
+        enable_mcp: bool = False,
+        mcp_session_runner: Callable[[dict[str, str]], Any] | None = None,
     ) -> MissionExecutionRecord:
         """Executa missão autorizada em workspace isolado + AppContainer, falhando fechado."""
         if not actor.strip():
@@ -443,6 +500,10 @@ class MissionExecutorService:
             trace_id=effective_trace_id,
         )
 
+        db_key = _db_identity_key(self.repo.db)
+        with _ACTIVE_EXECUTIONS_LOCK:
+            _ACTIVE_EXECUTIONS.add((db_key, initial_record.id))
+
         # Claim atômico AUTHORIZED -> DISPATCHED + criação do registro em uma única transação.
         try:
             dispatched_env, record = self.repo.claim_mission_execution_atomic(
@@ -452,9 +513,15 @@ class MissionExecutorService:
                 record=initial_record,
             )
         except ConcurrentModificationError as exc:
+            with _ACTIVE_EXECUTIONS_LOCK:
+                _ACTIVE_EXECUTIONS.discard((db_key, initial_record.id))
             raise ExecutionPreconditionError(
                 f"MissionEnvelope {envelope.id} já foi reivindicado concorrentemente."
             ) from exc
+        except BaseException:
+            with _ACTIVE_EXECUTIONS_LOCK:
+                _ACTIVE_EXECUTIONS.discard((db_key, initial_record.id))
+            raise
 
         manifest_holder: list[WorkspaceManifest] = []
         inspection_holder: list[WorkspaceDiffResult] = []
@@ -463,6 +530,95 @@ class MissionExecutorService:
         checks_holder: list[CheckCommandResult] = []
         post_check_error: list[str] = []
         finalized = False
+
+        cred_store = CredentialStore(self.repo.db)
+        mcp_token_id: str | None = None
+        mcp_token_secret: str | None = None
+        mcp_process: Any = None
+        mcp_cleanup_done = False
+        mcp_cleanup_failed = False
+        mcp_cleanup_errors: list[str] = []
+
+        def _cleanup_mcp_session() -> tuple[bool, str]:
+            nonlocal mcp_cleanup_done, mcp_cleanup_failed
+            if mcp_cleanup_done:
+                return mcp_cleanup_failed, "; ".join(mcp_cleanup_errors)
+            mcp_cleanup_done = True
+            extra_sec = (mcp_token_secret,) if mcp_token_secret else ()
+
+            if mcp_process is not None:
+                stdin_pipe = getattr(mcp_process, "stdin", None)
+                if stdin_pipe is not None and not getattr(stdin_pipe, "closed", False):
+                    try:
+                        stdin_pipe.close()
+                    except Exception as exc:  # noqa: BLE001
+                        mcp_cleanup_failed = True
+                        mcp_cleanup_errors.append(
+                            redact_secrets(
+                                f"Falha ao fechar stdin do servidor MCP: {type(exc).__name__}: {exc}",
+                                extra_secrets=extra_sec,
+                            )
+                        )
+                try:
+                    if hasattr(mcp_process, "poll") and hasattr(mcp_process, "terminate"):
+                        if mcp_process.poll() is None:
+                            mcp_process.terminate()
+                            if hasattr(mcp_process, "wait"):
+                                try:
+                                    mcp_process.wait(timeout=5)
+                                except subprocess.TimeoutExpired:
+                                    if hasattr(mcp_process, "kill"):
+                                        mcp_process.kill()
+                                    mcp_process.wait(timeout=5)
+                        elif hasattr(mcp_process, "wait"):
+                            mcp_process.wait(timeout=5)
+                except Exception as exc:  # noqa: BLE001
+                    mcp_cleanup_failed = True
+                    mcp_cleanup_errors.append(
+                        redact_secrets(
+                            f"Falha ao encerrar servidor MCP: {type(exc).__name__}: {exc}",
+                            extra_secrets=extra_sec,
+                        )
+                    )
+                finally:
+                    for pipe_name in ("stdout", "stderr"):
+                        pipe = getattr(mcp_process, pipe_name, None)
+                        if pipe is not None and not getattr(pipe, "closed", False):
+                            try:
+                                pipe.close()
+                            except Exception as exc:  # noqa: BLE001
+                                mcp_cleanup_failed = True
+                                mcp_cleanup_errors.append(
+                                    redact_secrets(
+                                        f"Falha ao fechar {pipe_name} do servidor MCP: "
+                                        f"{type(exc).__name__}: {exc}",
+                                        extra_secrets=extra_sec,
+                                    )
+                                )
+                    if hasattr(mcp_process, "poll") and mcp_process.poll() is None:
+                        mcp_cleanup_failed = True
+                        mcp_cleanup_errors.append(
+                            "Servidor MCP permaneceu ativo após tentativa de encerramento."
+                        )
+
+            if mcp_token_id is not None:
+                try:
+                    cred_store.revoke_credential(
+                        token_id=mcp_token_id,
+                        revoked_by=actor,
+                        rationale=f"Encerramento da execução {record.id}.",
+                        idempotent=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    mcp_cleanup_failed = True
+                    mcp_cleanup_errors.append(
+                        redact_secrets(
+                            f"Falha ao revogar credencial MCP: {type(exc).__name__}: {exc}",
+                            extra_secrets=extra_sec,
+                        )
+                    )
+
+            return mcp_cleanup_failed, "; ".join(mcp_cleanup_errors)
 
         def _pre_hook(process_cwd: Path) -> None:
             manifest = materialize_isolated_workspace(
@@ -499,9 +655,16 @@ class MissionExecutorService:
                 *inspection.modified_files,
                 *inspection.deleted_files,
             ]
-            oracle_paths = detect_self_modified_oracle(changed_paths)
-            if oracle_paths:
-                oracle_holder.extend(oracle_paths)
+            oracle_analysis = analyze_oracle_closure(
+                changed_paths,
+                workspace_root=process_cwd,
+                allowed_paths=dispatched_env.allowed_write_paths,
+            )
+            if oracle_analysis.compromised_paths:
+                oracle_holder.extend(oracle_analysis.compromised_paths)
+                return
+            if oracle_analysis.fail_closed_errors:
+                post_check_error.extend(oracle_analysis.fail_closed_errors)
                 return
 
             for cmd in check_commands:
@@ -542,6 +705,38 @@ class MissionExecutorService:
                     )
 
         try:
+            mcp_token_secret = CredentialStore.generate_opaque_token()
+            mcp_expires_at = (
+                datetime.now(UTC)
+                + timedelta(seconds=max(60, int(clamped_cfg.timeout_seconds) + 60))
+            ).isoformat()
+            _, mcp_cred = cred_store.issue_credential(
+                raw_token=mcp_token_secret,
+                client_id_institutional=f"mcp_exec:{record.id}",
+                allowed_purposes=[p.value for p in AccessPurpose],
+                allowed_projects=[dispatched_env.project_id],
+                allowed_tools=[
+                    "get_project_brief",
+                    "get_envelope_state",
+                    "get_governed_knowledge",
+                    "get_compiled_context",
+                ],
+                expires_at=mcp_expires_at,
+                grant_scope=GrantScope.EXECUTION_BOUND,
+                mission_id=dispatched_env.mission_id,
+                envelope_id=dispatched_env.id,
+                execution_id=record.id,
+            )
+            mcp_token_id = mcp_cred.token_id
+            mcp_dedicated_env = {
+                "COCKPIT_DB_PATH": str(self.repo.db.db_path),
+                "COCKPIT_MCP_TOKEN": mcp_token_secret,
+                "COCKPIT_MCP_REQUIRE_EXECUTION_BOUND": "1",
+            }
+            if mcp_session_runner is not None:
+                mcp_process = mcp_session_runner(dict(mcp_dedicated_env))
+            elif enable_mcp:
+                mcp_process = launch_execution_mcp_server(dict(mcp_dedicated_env), cwd=repo_root)
             runner_res = self.harness_runner(
                 clamped_cfg,
                 list(python_args),
@@ -550,8 +745,11 @@ class MissionExecutorService:
                 post_execution_hook=_post_hook,
             )
             primary_res = runner_res
-            safe_stdout = redact_secrets(primary_res.stdout)
-            safe_stderr = redact_secrets(primary_res.stderr)
+            extra_secrets = (mcp_token_secret,) if mcp_token_secret else ()
+            safe_stdout = redact_secrets(primary_res.stdout, extra_secrets=extra_secrets)
+            safe_stderr = redact_secrets(primary_res.stderr, extra_secrets=extra_secrets)
+
+            mcp_failed, mcp_cleanup_reason = _cleanup_mcp_session()
 
             inspection = inspection_holder[0] if inspection_holder else None
             scope_res = scope_holder[0] if scope_holder else None
@@ -560,10 +758,20 @@ class MissionExecutorService:
             checks_ok = all(c.passed for c in checks_holder)
             all_checks_ran = len(checks_holder) == len(check_commands)
 
+            capabilities_ok = (
+                effective_egress_policy.mode != EgressMode.LOCAL_ONLY
+                or (
+                    primary_res.capability_count == 0
+                    and primary_res.token_capability_count == 0
+                    and primary_res.token_is_app_container is True
+                )
+            )
             succeeded = (
                 primary_res.termination_state == TerminationState.TERMINATION_CONFIRMED
                 and primary_res.evidence.cleanup == PhaseStatus.VERIFIED
                 and not primary_res.cleanup_errors
+                and not mcp_failed
+                and capabilities_ok
                 and not primary_res.timed_out
                 and primary_res.exit_code == 0
                 and inspection is not None
@@ -630,6 +838,7 @@ class MissionExecutorService:
                         "final_status": MissionEnvelopeStatus.COMPLETED,
                         "error_message": "",
                         "finished_at": now,
+                        "primary_cleanup_status": "verified",
                         "self_modified_oracle": False,
                         "governance_verdict": GovernanceVerdict.ALLOW,
                     }
@@ -692,13 +901,22 @@ class MissionExecutorService:
                     checks_holder,
                     post_check_error,
                     oracle_paths_sorted,
-                )
+                ),
+                extra_secrets=extra_secrets,
             )
+            if mcp_failed and mcp_cleanup_reason:
+                failure_reason = (
+                    f"{failure_reason} | Cleanup MCP falhou: {mcp_cleanup_reason}"
+                    if failure_reason
+                    else f"Cleanup MCP falhou: {mcp_cleanup_reason}"
+                )
             result_hash = inspection.result_state_hash if inspection else ""
             primary_cleanup_ok = (
                 primary_res.evidence.cleanup == PhaseStatus.VERIFIED
                 and not primary_res.cleanup_errors
+                and not mcp_failed
             )
+            primary_cleanup_status = "verified" if primary_cleanup_ok else "failed"
             if self_modified_oracle:
                 verdict = GovernanceVerdict.ESCALATE
             elif not primary_cleanup_ok:
@@ -712,6 +930,7 @@ class MissionExecutorService:
                     check_results=check_dicts,
                     result_state_hash=result_hash,
                     error_message=failure_reason,
+                    primary_cleanup_status=primary_cleanup_status,
                 )
             record = record.model_copy(
                 update={
@@ -731,6 +950,7 @@ class MissionExecutorService:
                     "final_status": MissionEnvelopeStatus.INTERRUPTED,
                     "error_message": failure_reason,
                     "finished_at": now,
+                    "primary_cleanup_status": primary_cleanup_status,
                     "self_modified_oracle": self_modified_oracle,
                     "governance_verdict": verdict,
                 }
@@ -752,7 +972,14 @@ class MissionExecutorService:
             return record
         except Exception as exc:  # noqa: BLE001
             now = utc_now_iso()
-            safe_err = redact_secrets(f"Falha inesperada na execução: {exc}")
+            extra_secrets = (mcp_token_secret,) if mcp_token_secret else ()
+            mcp_failed, mcp_cleanup_reason = _cleanup_mcp_session()
+            safe_err = redact_secrets(
+                f"Falha inesperada na execução: {exc}",
+                extra_secrets=extra_secrets,
+            )
+            if mcp_failed and mcp_cleanup_reason:
+                safe_err = f"{safe_err} | Cleanup MCP falhou: {mcp_cleanup_reason}"
             record = record.model_copy(
                 update={
                     "termination_state": TerminationState.TERMINATION_UNCONFIRMED.value,
@@ -762,6 +989,7 @@ class MissionExecutorService:
                     "final_status": MissionEnvelopeStatus.INTERRUPTED,
                     "error_message": safe_err,
                     "finished_at": now,
+                    "primary_cleanup_status": "failed" if mcp_failed else None,
                     "self_modified_oracle": False,
                     "governance_verdict": GovernanceVerdict.VERIFY,
                 }
@@ -782,46 +1010,103 @@ class MissionExecutorService:
             finalized = True
             return record
         finally:
-            if not finalized:
-                current_env = self.repo.get_mission_envelope(dispatched_env.id)
-                if current_env is not None and current_env.status == MissionEnvelopeStatus.DISPATCHED:
-                    now = utc_now_iso()
-                    fallback_rec = record.model_copy(
-                        update={
-                            "patch_discarded": True,
-                            "diff_text": "",
-                            "final_status": MissionEnvelopeStatus.INTERRUPTED,
-                            "error_message": "Execução interrompida antes da finalização.",
-                            "finished_at": now,
-                            "self_modified_oracle": False,
-                            "governance_verdict": GovernanceVerdict.VERIFY,
-                        }
-                    )
-                    fallback_tr = MissionEnvelopeTransition(
-                        envelope_id=dispatched_env.id,
-                        from_status=MissionEnvelopeStatus.DISPATCHED,
-                        to_status=MissionEnvelopeStatus.INTERRUPTED,
-                        actor=actor,
-                        decision_ref=dispatched_env.authorization_ref,
-                        reason="Execução interrompida antes da finalização.",
-                        recorded_at=now,
-                    )
-                    self.repo.finalize_mission_execution_atomic(
-                        fallback_rec,
-                        transition=fallback_tr,
-                    )
+            try:
+                cleanup_exc: BaseException | None = None
+                mcp_failed = False
+                mcp_cleanup_reason = ""
+                try:
+                    mcp_failed, mcp_cleanup_reason = _cleanup_mcp_session()
+                except BaseException as exc:  # noqa: BLE001
+                    cleanup_exc = exc
+                    mcp_failed = True
+                    mcp_cleanup_reason = f"{type(exc).__name__}: {exc}"
+                if not finalized:
+                    current_env = self.repo.get_mission_envelope(dispatched_env.id)
+                    if (
+                        current_env is not None
+                        and current_env.status == MissionEnvelopeStatus.DISPATCHED
+                    ):
+                        now = utc_now_iso()
+                        fallback_err = "Execução interrompida antes da finalização."
+                        if mcp_failed and mcp_cleanup_reason:
+                            fallback_err = (
+                                f"{fallback_err} | Cleanup MCP falhou: {mcp_cleanup_reason}"
+                            )
+                        fallback_rec = record.model_copy(
+                            update={
+                                "patch_discarded": True,
+                                "diff_text": "",
+                                "final_status": MissionEnvelopeStatus.INTERRUPTED,
+                                "error_message": fallback_err,
+                                "finished_at": now,
+                                "primary_cleanup_status": "failed" if mcp_failed else None,
+                                "self_modified_oracle": False,
+                                "governance_verdict": GovernanceVerdict.VERIFY,
+                            }
+                        )
+                        fallback_tr = MissionEnvelopeTransition(
+                            envelope_id=dispatched_env.id,
+                            from_status=MissionEnvelopeStatus.DISPATCHED,
+                            to_status=MissionEnvelopeStatus.INTERRUPTED,
+                            actor=actor,
+                            decision_ref=dispatched_env.authorization_ref,
+                            reason=fallback_err,
+                            recorded_at=now,
+                        )
+                        self.repo.finalize_mission_execution_atomic(
+                            fallback_rec,
+                            transition=fallback_tr,
+                        )
+                if cleanup_exc is not None:
+                    raise cleanup_exc
+            finally:
+                with _ACTIVE_EXECUTIONS_LOCK:
+                    _ACTIVE_EXECUTIONS.discard((db_key, record.id))
 
     def reconcile_abandoned_executions(
         self,
         *,
         project_id: str | None = None,
         actor: str = "reconciler",
+        exclude_execution_ids: Iterable[str] | None = None,
+        min_age_seconds: float | None = None,
     ) -> list[MissionExecutionRecord]:
-        """Reconcilia execuções presas em ``DISPATCHED`` após queda abrupta do controlador."""
+        """Reconcilia execuções presas em ``DISPATCHED`` após queda abrupta do controlador.
+
+        A proteção automática contra interrupção de execuções ativas via registro em memória
+        cobre apenas concorrência in-process (múltiplas threads e instâncias de
+        ``MissionExecutorService`` no mesmo processo sobre o mesmo SQLite). Execuções em
+        outros processos não são visíveis por esse registro; deployments multiprocess sobre
+        o mesmo banco exigem mecanismo persistido (como lease/heartbeat).
+        """
         abandoned = self.repo.list_abandoned_executions(project_id)
+        db_key = _db_identity_key(self.repo.db)
+        with _ACTIVE_EXECUTIONS_LOCK:
+            active_ids = {eid for dk, eid in _ACTIVE_EXECUTIONS if dk == db_key}
+        excluded = set(exclude_execution_ids or ()) | active_ids
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
+        cred_store = CredentialStore(self.repo.db)
         reconciled: list[MissionExecutionRecord] = []
-        now = utc_now_iso()
         for rec in abandoned:
+            if rec.id in excluded:
+                continue
+            if min_age_seconds is not None:
+                try:
+                    started_dt = datetime.fromisoformat(rec.started_at)
+                    if started_dt.tzinfo is None:
+                        started_dt = started_dt.replace(tzinfo=UTC)
+                    if (now_dt - started_dt).total_seconds() < min_age_seconds:
+                        continue
+                except ValueError:
+                    if min_age_seconds > 0:
+                        logger.warning(
+                            "Execução %s ignorada na reconciliação: started_at inválido (%r) com min_age_seconds=%s.",
+                            rec.id,
+                            rec.started_at,
+                            min_age_seconds,
+                        )
+                        continue
             updated = rec.model_copy(
                 update={
                     "termination_state": TerminationState.TERMINATION_UNCONFIRMED.value,
@@ -836,19 +1121,31 @@ class MissionExecutorService:
                 }
             )
             env = self.repo.get_mission_envelope(rec.envelope_id)
-            if env is not None and env.status == MissionEnvelopeStatus.DISPATCHED:
-                tr = MissionEnvelopeTransition(
-                    envelope_id=env.id,
-                    from_status=MissionEnvelopeStatus.DISPATCHED,
-                    to_status=MissionEnvelopeStatus.INTERRUPTED,
-                    actor=actor,
-                    decision_ref=env.authorization_ref,
-                    reason="Reconciliação de execução abandonada em DISPATCHED.",
-                    recorded_at=now,
+            try:
+                if env is not None and env.status == MissionEnvelopeStatus.DISPATCHED:
+                    tr = MissionEnvelopeTransition(
+                        envelope_id=env.id,
+                        from_status=MissionEnvelopeStatus.DISPATCHED,
+                        to_status=MissionEnvelopeStatus.INTERRUPTED,
+                        actor=actor,
+                        decision_ref=env.authorization_ref,
+                        reason="Reconciliação de execução abandonada em DISPATCHED.",
+                        recorded_at=now,
+                    )
+                    self.repo.finalize_mission_execution_atomic(updated, transition=tr)
+                else:
+                    self.repo.mark_mission_execution_interrupted_if_dispatched(updated)
+            except ConcurrentModificationError:
+                logger.info(
+                    "Execução %s já transicionada concorrentemente durante reconciliação; pulando.",
+                    rec.id,
                 )
-                self.repo.finalize_mission_execution_atomic(updated, transition=tr)
-            else:
-                self.repo.update_mission_execution(updated)
+                continue
+            cred_store.revoke_execution_bound_credentials(
+                rec.id,
+                revoked_by=actor,
+                rationale="Reconciliação de execução abandonada em DISPATCHED.",
+            )
             reconciled.append(updated)
         return reconciled
 

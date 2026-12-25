@@ -753,6 +753,7 @@ def _setup_portable_runner_stubs(
 
     events: list[str] = []
     rmtree_calls: list[Path] = []
+    last_error_state = {"value": 0}
 
     class _FakeKernel32:
         def LocalFree(self, _ptr) -> int:
@@ -820,6 +821,35 @@ def _setup_portable_runner_stubs(
         def FreeSid(self, _sid) -> None:
             return None
 
+        def OpenProcessToken(self, _hp, _access, h_token_ptr) -> int:
+            ctypes.cast(h_token_ptr, ctypes.POINTER(wa_mod.wintypes.HANDLE)).contents.value = 4001
+            return 1
+
+        def GetTokenInformation(self, _ht, _cls, buf, buf_len, ret_len_ptr) -> int:
+            if _cls == wa_mod.TokenCapabilities:
+                needed = ctypes.sizeof(wa_mod._TOKEN_GROUPS)
+                ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
+                if buf is None or buf_len < needed:
+                    last_error_state["value"] = wa_mod.ERROR_INSUFFICIENT_BUFFER
+                    return 0
+                tg = wa_mod._TOKEN_GROUPS()
+                tg.GroupCount = 0
+                ctypes.memmove(buf, ctypes.byref(tg), needed)
+                last_error_state["value"] = 0
+                return 1
+            if _cls == wa_mod.TokenIsAppContainer:
+                needed = ctypes.sizeof(wa_mod.wintypes.DWORD)
+                ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = needed
+                if buf is None or buf_len < needed:
+                    last_error_state["value"] = wa_mod.ERROR_INSUFFICIENT_BUFFER
+                    return 0
+                ctypes.memmove(buf, ctypes.byref(wa_mod.wintypes.DWORD(1)), needed)
+                last_error_state["value"] = 0
+                return 1
+            ctypes.cast(ret_len_ptr, ctypes.POINTER(wa_mod.wintypes.DWORD)).contents.value = 0
+            last_error_state["value"] = 5
+            return 0
+
     class _FakeUserenv:
         def CreateAppContainerProfile(self, *_args) -> int:
             ctypes.cast(_args[-1], ctypes.POINTER(ctypes.c_void_p)).contents.value = 999
@@ -853,7 +883,9 @@ def _setup_portable_runner_stubs(
     )
     monkeypatch.setattr(wa_mod, "os", os_proxy)
     monkeypatch.setattr(wa_mod.ctypes, "WinDLL", _fake_windll, raising=False)
-    monkeypatch.setattr(wa_mod.ctypes, "get_last_error", lambda: 5, raising=False)
+    monkeypatch.setattr(
+        wa_mod.ctypes, "get_last_error", lambda: last_error_state["value"], raising=False
+    )
     monkeypatch.setattr(wa_mod, "verify_sandbox_root", lambda _p: None)
     monkeypatch.setattr(wa_mod, "inspect_python_runtime_acl", lambda _p, **_kw: None)
     monkeypatch.setattr(wa_mod, "apply_execution_acls", lambda *_a: None)

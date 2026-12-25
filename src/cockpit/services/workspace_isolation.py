@@ -16,6 +16,7 @@ Separa estritamente três responsabilidades:
 
 from __future__ import annotations
 
+import ast
 import ctypes
 import difflib
 import hashlib
@@ -25,6 +26,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+from collections import deque
 from collections.abc import Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -81,6 +83,38 @@ TRUSTED_CHECK_FILENAMES: tuple[str, ...] = (
 _TRUSTED_FILENAMES_CASEFOLD: frozenset[str] = frozenset(
     name.casefold() for name in TRUSTED_CHECK_FILENAMES
 )
+TCB_VERSION = "2026-12-24.v2"
+TRUSTED_TCB_PATHS: tuple[str, ...] = (
+    "src/cockpit/harness",
+    "src/cockpit/access",
+    "src/cockpit/mcp",
+    "src/cockpit/repositories",
+    "src/cockpit/api",
+    "src/cockpit/domain/security.py",
+    "src/cockpit/domain/text_guards.py",
+    "src/cockpit/services/mission_executor.py",
+    "src/cockpit/services/mission_envelope.py",
+    "src/cockpit/services/workspace_isolation.py",
+    "src/cockpit/services/workspace_integration.py",
+    "src/cockpit/services/egress_governance.py",
+    "src/cockpit/services/egress_proxy.py",
+    "src/cockpit/services/opencode_adapter.py",
+    "src/cockpit/services/agent_gateway.py",
+    "src/cockpit/services/agent_proposal.py",
+    "src/cockpit/services/compiler.py",
+    "src/cockpit/services/compiler_estimation.py",
+    "src/cockpit/services/compiler_selection.py",
+    "src/cockpit/services/governance.py",
+    "src/cockpit/services/repo_root_guard.py",
+    "src/cockpit/services/skill_resource_governance.py",
+    "database/migrations",
+    "database/schema.sql",
+)
+_ORACLE_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", "_sb_localappdata", "__pycache__", ".venv", "venv", "node_modules"}
+)
+_MAX_ORACLE_IMPORT_DEPTH = 32
+_MAX_ORACLE_IMPORT_MODULES = 2000
 _RESERVED_WORKSPACE_DIRS: frozenset[str] = frozenset({".git", "_sb_localappdata"})
 
 _FILE_ATTRIBUTE_DIRECTORY = 0x0010
@@ -199,27 +233,546 @@ class VerificationSnapshot:
     file_count: int
 
 
-def detect_self_modified_oracle(changed_paths: Sequence[str]) -> list[str]:
-    """Detecta alterações em caminhos confiáveis de verificação (``added ∪ modified ∪ deleted``).
+@dataclass(frozen=True)
+class OracleImportedModule:
+    """Módulo local alcançado transitivamente a partir de raízes do oráculo."""
 
-    Limitação epistemológica: detecta apenas alterações diretas nos caminhos classificados
-    (``TRUSTED_CHECK_PATHS`` e ``TRUSTED_CHECK_FILENAMES``). Não comprova independência
-    epistêmica total caso código de produção, fixtures indiretas ou dependências alterem o
-    comportamento dos checks sem tocar esses caminhos.
-    """
-    normalized = sorted({normalize_workspace_relpath(raw) for raw in changed_paths})
-    matched_by_casefold: dict[str, str] = {}
-    for norm in normalized:
-        if norm == ".":
+    rel_path: str
+    roots: tuple[str, ...]
+    classification: str
+
+
+@dataclass(frozen=True)
+class OracleAnalysisResult:
+    """Resultado completo do fechamento transitivo AST do oráculo e TCB."""
+
+    compromised_paths: tuple[str, ...]
+    direct_oracle_paths: tuple[str, ...]
+    tcb_paths: tuple[str, ...]
+    imported_modules: tuple[OracleImportedModule, ...]
+    sut_allowed_paths: tuple[str, ...]
+    fail_closed_errors: tuple[str, ...]
+    analysis_limitations: tuple[str, ...]
+    tcb_version: str = TCB_VERSION
+
+    @property
+    def blocked(self) -> bool:
+        """Retorna True se houver comprometimento de oráculo/TCB ou erro fail-closed."""
+        return bool(self.compromised_paths or self.fail_closed_errors)
+
+
+class _OracleFailClosedError(RuntimeError):
+    """Erro de integridade ou resolução ambígua durante análise AST do oráculo."""
+
+
+def _is_direct_oracle_path(norm_path: str) -> bool:
+    if norm_path == ".":
+        return False
+    basename = norm_path.rsplit("/", 1)[-1].casefold()
+    return basename in _TRUSTED_FILENAMES_CASEFOLD or any(
+        is_within_path(norm_path, trusted) for trusted in TRUSTED_CHECK_PATHS
+    )
+
+
+def _is_tcb_path(norm_path: str) -> bool:
+    if norm_path == ".":
+        return False
+    return any(is_within_path(norm_path, tcb) for tcb in TRUSTED_TCB_PATHS)
+
+
+def _is_within_allowed_paths(
+    norm_path: str, allowed_paths: Sequence[str] | None
+) -> bool:
+    if not allowed_paths:
+        return False
+    for allowed in allowed_paths:
+        try:
+            if is_within_path(norm_path, allowed):
+                return True
+        except EnvelopeValidationError:
             continue
-        basename = norm.rsplit("/", 1)[-1].casefold()
-        if basename in _TRUSTED_FILENAMES_CASEFOLD or any(
-            is_within_path(norm, trusted) for trusted in TRUSTED_CHECK_PATHS
+    return False
+
+
+def _is_reparse_point_win32(path: str | Path) -> bool:
+    if not os.path.lexists(path):
+        return False
+    try:
+        _assert_not_link_or_reparse(Path(path))
+        return False
+    except WorkspaceContainmentViolation:
+        return True
+
+
+def _ensure_safe_workspace_subpath(
+    workspace_root: Path,
+    rel_path: str,
+    *,
+    resolved_root: Path | None = None,
+) -> Path:
+    root_res = resolved_root or workspace_root.resolve(strict=True)
+    cur = workspace_root
+    if os.path.islink(cur) or _is_reparse_point_win32(cur):
+        raise _OracleFailClosedError(f"Workspace root é symlink/reparse point: {cur}")
+    for part in rel_path.split("/"):
+        if not part or part in {".", ".."}:
+            raise _OracleFailClosedError(f"Segmento inválido em caminho: {rel_path!r}")
+        cur = cur / part
+        if os.path.islink(cur) or _is_reparse_point_win32(cur):
+            raise _OracleFailClosedError(
+                f"Symlink ou reparse point detectado na resolução do oráculo: {rel_path}"
+            )
+    resolved = cur.resolve(strict=True)
+    if not resolved.is_relative_to(root_res):
+        raise _OracleFailClosedError(
+            f"Caminho escapa do workspace após resolução: {rel_path}"
+        )
+    return cur
+
+
+def _extract_string_literals(node: ast.AST) -> list[str] | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        out: list[str] = []
+        for elt in node.elts:
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                return None
+            out.append(elt.value)
+        return out
+    return None
+
+
+def _extract_static_imports_and_limitations(
+    source: str, rel_path: str
+) -> tuple[list[tuple[int, str | None, list[str]]], list[str], list[str]]:
+    tree = ast.parse(source, filename=rel_path)
+    imports: list[tuple[int, str | None, list[str]]] = []
+    pytest_plugins: list[str] = []
+    limitations: list[str] = []
+    import_module_aliases: set[str] = set()
+    importlib_aliases: set[str] = {"importlib"}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.append((0, alias.name, []))
+                if alias.name == "importlib":
+                    importlib_aliases.add(alias.asname or "importlib")
+        elif isinstance(node, ast.ImportFrom):
+            names = [a.name for a in node.names if a.name != "*"]
+            imports.append((node.level, node.module, names))
+            if node.level == 0 and node.module == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        import_module_aliases.add(alias.asname or "import_module")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                if func.id == "__import__":
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(
+                        node.args[0].value, str
+                    ):
+                        imports.append((0, node.args[0].value, []))
+                    else:
+                        limitations.append(
+                            f"{rel_path}:{node.lineno}: __import__ dinâmico não literal"
+                        )
+                elif func.id in import_module_aliases:
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(
+                        node.args[0].value, str
+                    ):
+                        imports.append((0, node.args[0].value, []))
+                    else:
+                        limitations.append(
+                            f"{rel_path}:{node.lineno}: import_module dinâmico não literal"
+                        )
+                elif func.id in {"exec", "eval"}:
+                    limitations.append(f"{rel_path}:{node.lineno}: chamada {func.id}()")
+            elif (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in importlib_aliases
+                and func.attr == "import_module"
+            ):
+                if (
+                    node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                ):
+                    imports.append((0, node.args[0].value, []))
+                else:
+                    limitations.append(
+                        f"{rel_path}:{node.lineno}: importlib.import_module dinâmico não literal"
+                    )
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "sys"
+            and node.attr == "meta_path"
         ):
-            key = norm.casefold()
-            if key not in matched_by_casefold:
-                matched_by_casefold[key] = norm
-    return sorted(matched_by_casefold.values())
+            limitations.append(f"{rel_path}:{node.lineno}: referência a sys.meta_path")
+
+    for stmt in tree.body:
+        target_names: list[str] = []
+        value_node: ast.AST | None = None
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    target_names.append(tgt.id)
+            value_node = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_names.append(stmt.target.id)
+            value_node = stmt.value
+        if "pytest_plugins" in target_names and value_node is not None:
+            lits = _extract_string_literals(value_node)
+            if lits is not None:
+                pytest_plugins.extend(lits)
+            else:
+                limitations.append(
+                    f"{rel_path}:{stmt.lineno}: pytest_plugins dinâmico não literal"
+                )
+
+    return imports, pytest_plugins, limitations
+
+
+def _resolve_dotted_module_in_roots(
+    workspace_root: Path,
+    resolved_root: Path,
+    dotted_name: str,
+    search_roots: tuple[tuple[str, Path], ...],
+) -> list[str]:
+    clean = dotted_name.strip()
+    if not clean:
+        return []
+    parts = clean.split(".")
+    if any(not p or p in {".", ".."} or "/" in p or "\\" in p or "\x00" in p for p in parts):
+        raise _OracleFailClosedError(f"Nome de módulo inválido: {dotted_name!r}")
+
+    matched_files: list[str] = []
+    package_inits: list[str] = []
+
+    for root_prefix, root_dir in search_roots:
+        # Verificar __init__.py dos pacotes ancestrais
+        for i in range(1, len(parts)):
+            init_rel_parts = parts[:i] + ["__init__.py"]
+            rel = "/".join(([root_prefix] if root_prefix else []) + init_rel_parts)
+            cand = root_dir.joinpath(*init_rel_parts)
+            if os.path.islink(cand) or _is_reparse_point_win32(cand) or cand.exists():
+                _ensure_safe_workspace_subpath(workspace_root, rel, resolved_root=resolved_root)
+                if cand.is_file():
+                    package_inits.append(rel)
+
+        mod_rel = "/".join(([root_prefix] if root_prefix else []) + parts[:-1] + [f"{parts[-1]}.py"])
+        pkg_rel = "/".join(([root_prefix] if root_prefix else []) + parts + ["__init__.py"])
+        mod_cand = root_dir.joinpath(*parts[:-1], f"{parts[-1]}.py")
+        pkg_cand = root_dir.joinpath(*parts, "__init__.py")
+
+        mod_exists = os.path.islink(mod_cand) or _is_reparse_point_win32(mod_cand) or mod_cand.exists()
+        pkg_exists = os.path.islink(pkg_cand) or _is_reparse_point_win32(pkg_cand) or pkg_cand.exists()
+
+        if mod_exists:
+            _ensure_safe_workspace_subpath(workspace_root, mod_rel, resolved_root=resolved_root)
+        if pkg_exists:
+            _ensure_safe_workspace_subpath(workspace_root, pkg_rel, resolved_root=resolved_root)
+
+        mod_is_file = mod_exists and mod_cand.is_file()
+        pkg_is_file = pkg_exists and pkg_cand.is_file()
+        if mod_is_file and pkg_is_file:
+            raise _OracleFailClosedError(
+                f"Resolução local ambígua para módulo {dotted_name!r}: {mod_rel} e {pkg_rel}"
+            )
+        if mod_is_file:
+            matched_files.append(mod_rel)
+        elif pkg_is_file:
+            matched_files.append(pkg_rel)
+
+    if len(matched_files) > 1:
+        raise _OracleFailClosedError(
+            f"Resolução local ambígua para módulo {dotted_name!r} em múltiplas raízes: {matched_files}"
+        )
+    if not matched_files:
+        return []
+    return list(dict.fromkeys([*package_inits, *matched_files]))
+
+
+def _resolve_import_targets(
+    workspace_root: Path,
+    resolved_root: Path,
+    importer_rel: str,
+    level: int,
+    module_name: str | None,
+    imported_names: list[str],
+    search_roots: tuple[tuple[str, Path], ...],
+) -> list[str]:
+    targets: list[str] = []
+    if level > 0:
+        # Determina pacote do arquivo importador relativo à sua raiz de busca
+        rel_parts = importer_rel.split("/")
+        base_root_prefix = ""
+        pkg_rel_parts = rel_parts[:-1]
+        if rel_parts[0] == "src" and any(rp == "src" for rp, _ in search_roots):
+            base_root_prefix = "src"
+            pkg_rel_parts = rel_parts[1:-1]
+        up_steps = level - 1
+        if up_steps > len(pkg_rel_parts):
+            raise _OracleFailClosedError(
+                f"Import relativo escapa do workspace em {importer_rel} (level={level})"
+            )
+        anchor_parts = pkg_rel_parts[: len(pkg_rel_parts) - up_steps]
+        if module_name:
+            anchor_parts = [*anchor_parts, *module_name.split(".")]
+        scoped_roots = tuple((rp, rd) for rp, rd in search_roots if rp == base_root_prefix)
+        if anchor_parts:
+            base_dotted = ".".join(anchor_parts)
+            targets.extend(
+                _resolve_dotted_module_in_roots(
+                    workspace_root, resolved_root, base_dotted, scoped_roots
+                )
+            )
+            for name in imported_names:
+                targets.extend(
+                    _resolve_dotted_module_in_roots(
+                        workspace_root, resolved_root, f"{base_dotted}.{name}", scoped_roots
+                    )
+                )
+        else:
+            for name in imported_names:
+                targets.extend(
+                    _resolve_dotted_module_in_roots(
+                        workspace_root, resolved_root, name, scoped_roots
+                    )
+                )
+        return list(dict.fromkeys(targets))
+
+    if module_name:
+        targets.extend(
+            _resolve_dotted_module_in_roots(
+                workspace_root, resolved_root, module_name, search_roots
+            )
+        )
+        for name in imported_names:
+            targets.extend(
+                _resolve_dotted_module_in_roots(
+                    workspace_root, resolved_root, f"{module_name}.{name}", search_roots
+                )
+            )
+    return list(dict.fromkeys(targets))
+
+
+def _discover_oracle_roots(
+    workspace_root: Path, resolved_root: Path
+) -> tuple[list[str], list[str]]:
+    roots: list[str] = []
+    errors: list[str] = []
+    stack: list[tuple[Path, str]] = [(workspace_root, "")]
+    while stack:
+        cur_dir, rel_dir = stack.pop()
+        try:
+            entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+        except OSError as exc:
+            errors.append(f"Erro ao listar diretório {rel_dir or '.'}: {exc}")
+            continue
+        for entry in entries:
+            if entry.name in _ORACLE_SCAN_SKIP_DIRS:
+                continue
+            rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+            is_link_or_reparse = entry.is_symlink() or _is_reparse_point_win32(entry.path)
+            if is_link_or_reparse:
+                if _is_direct_oracle_path(rel):
+                    errors.append(f"Symlink/reparse point em raiz do oráculo: {rel}")
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                stack.append((Path(entry.path), rel))
+            elif (
+                entry.is_file(follow_symlinks=False)
+                and entry.name.endswith(".py")
+                and _is_direct_oracle_path(rel)
+            ):
+                    try:
+                        _ensure_safe_workspace_subpath(
+                            workspace_root, rel, resolved_root=resolved_root
+                        )
+                        roots.append(rel)
+                    except _OracleFailClosedError as exc:
+                        errors.append(str(exc))
+    return sorted(set(roots)), errors
+
+
+def analyze_oracle_closure(
+    changed_paths: Sequence[str],
+    *,
+    workspace_root: Path | None = None,
+    allowed_paths: Sequence[str] | None = None,
+    max_depth: int = _MAX_ORACLE_IMPORT_DEPTH,
+    max_modules: int = _MAX_ORACLE_IMPORT_MODULES,
+) -> OracleAnalysisResult:
+    """Executa detecção de alteração direta, TCB e fechamento transitivo AST do oráculo."""
+    fail_closed_errors: list[str] = []
+    normalized_changed: list[str] = []
+    for raw in changed_paths:
+        try:
+            norm = normalize_workspace_relpath(raw)
+            if norm != ".":
+                normalized_changed.append(norm)
+        except EnvelopeValidationError as exc:
+            fail_closed_errors.append(f"Caminho inválido em changed_paths ({raw!r}): {exc}")
+
+    normalized_changed = sorted(set(normalized_changed))
+    direct_oracle_changed: set[str] = set()
+    tcb_changed: set[str] = set()
+    for norm in normalized_changed:
+        if _is_direct_oracle_path(norm):
+            direct_oracle_changed.add(norm)
+        elif _is_tcb_path(norm):
+            tcb_changed.add(norm)
+
+    imported_reachability: dict[str, set[str]] = {}
+    limitations: list[str] = []
+
+    if workspace_root is not None:
+        try:
+            resolved_root = workspace_root.resolve(strict=True)
+        except OSError as exc:
+            fail_closed_errors.append(f"Falha ao resolver workspace_root: {exc}")
+            resolved_root = None
+
+        if resolved_root is not None:
+            search_roots_list: list[tuple[str, Path]] = [("", workspace_root)]
+            src_dir = workspace_root / "src"
+            if src_dir.is_dir() and not os.path.islink(src_dir) and not _is_reparse_point_win32(src_dir):
+                search_roots_list.append(("src", src_dir))
+            search_roots = tuple(search_roots_list)
+
+            roots, root_errors = _discover_oracle_roots(workspace_root, resolved_root)
+            fail_closed_errors.extend(root_errors)
+
+            queue: deque[tuple[str, str, int]] = deque((r, r, 0) for r in roots)
+            parsed_cache: dict[str, tuple[list[str], list[str]]] = {}
+            visited_pairs: set[tuple[str, str]] = set()
+            visited_modules: set[str] = set()
+
+            while queue:
+                mod_rel, root_rel, depth = queue.popleft()
+                if depth > max_depth:
+                    fail_closed_errors.append(
+                        f"Profundidade máxima de imports do oráculo excedida ({max_depth}) em {mod_rel}"
+                    )
+                    break
+                if (mod_rel, root_rel) in visited_pairs:
+                    continue
+                visited_pairs.add((mod_rel, root_rel))
+                visited_modules.add(mod_rel)
+                if len(visited_modules) > max_modules:
+                    fail_closed_errors.append(
+                        f"Quantidade máxima de módulos do oráculo excedida ({max_modules})"
+                    )
+                    break
+                imported_reachability.setdefault(mod_rel, set()).add(root_rel)
+
+                if mod_rel not in parsed_cache:
+                    try:
+                        safe_path = _ensure_safe_workspace_subpath(
+                            workspace_root, mod_rel, resolved_root=resolved_root
+                        )
+                        source_text = safe_path.read_text(encoding="utf-8-sig")
+                        static_imports, plugin_refs, mod_limits = (
+                            _extract_static_imports_and_limitations(source_text, mod_rel)
+                        )
+                        limitations.extend(mod_limits)
+                        neighbors: list[str] = []
+                        for level, mod_name, names in static_imports:
+                            neighbors.extend(
+                                _resolve_import_targets(
+                                    workspace_root,
+                                    resolved_root,
+                                    mod_rel,
+                                    level,
+                                    mod_name,
+                                    names,
+                                    search_roots,
+                                )
+                            )
+                        for plugin_mod in plugin_refs:
+                            neighbors.extend(
+                                _resolve_dotted_module_in_roots(
+                                    workspace_root, resolved_root, plugin_mod, search_roots
+                                )
+                            )
+                        parsed_cache[mod_rel] = (list(dict.fromkeys(neighbors)), mod_limits)
+                    except (
+                        SyntaxError,
+                        UnicodeDecodeError,
+                        OSError,
+                        _OracleFailClosedError,
+                    ) as exc:
+                        fail_closed_errors.append(
+                            f"Falha fail-closed ao analisar {mod_rel}: {type(exc).__name__}: {exc}"
+                        )
+                        parsed_cache[mod_rel] = ([], [])
+
+                for nxt in parsed_cache[mod_rel][0]:
+                    if (nxt, root_rel) not in visited_pairs:
+                        queue.append((nxt, root_rel, depth + 1))
+
+    imported_modules: list[OracleImportedModule] = []
+    sut_allowed_paths: list[str] = []
+    transitive_blocked: set[str] = set()
+
+    for norm in normalized_changed:
+        if norm in direct_oracle_changed:
+            classification = "direct_oracle"
+        elif norm in tcb_changed:
+            classification = "tcb"
+        elif norm in imported_reachability:
+            if _is_within_allowed_paths(norm, allowed_paths):
+                classification = "sut_allowed"
+                sut_allowed_paths.append(norm)
+            else:
+                classification = "outside_allowed_paths"
+                transitive_blocked.add(norm)
+        else:
+            continue
+
+        imported_modules.append(
+            OracleImportedModule(
+                rel_path=norm,
+                roots=tuple(sorted(imported_reachability.get(norm, ()))),
+                classification=classification,
+            )
+        )
+
+    all_compromised_raw = direct_oracle_changed | tcb_changed | transitive_blocked
+    matched_by_casefold: dict[str, str] = {}
+    for norm in sorted(all_compromised_raw):
+        key = norm.casefold()
+        if key not in matched_by_casefold:
+            matched_by_casefold[key] = norm
+
+    return OracleAnalysisResult(
+        compromised_paths=tuple(sorted(matched_by_casefold.values())),
+        direct_oracle_paths=tuple(sorted(direct_oracle_changed)),
+        tcb_paths=tuple(sorted(tcb_changed)),
+        imported_modules=tuple(imported_modules),
+        sut_allowed_paths=tuple(sorted(set(sut_allowed_paths))),
+        fail_closed_errors=tuple(dict.fromkeys(fail_closed_errors)),
+        analysis_limitations=tuple(dict.fromkeys(limitations)),
+    )
+
+
+def detect_self_modified_oracle(
+    changed_paths: Sequence[str],
+    *,
+    workspace_root: Path | None = None,
+    allowed_paths: Sequence[str] | None = None,
+) -> list[str]:
+    """Detecta alterações no oráculo direto, na TCB ou em módulos importados fora do SUT autorizado."""
+    analysis = analyze_oracle_closure(
+        changed_paths,
+        workspace_root=workspace_root,
+        allowed_paths=allowed_paths,
+    )
+    return list(analysis.compromised_paths)
 
 
 def is_within_path(changed_path: str, allowed_path: str) -> bool:
