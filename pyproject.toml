@@ -24,7 +24,7 @@ dev = [
     "ruff>=0.8.0",
 ]
 mcp = [
-    "mcp==2.3.0",
+    "mcp==2.4.0",
 ]
 
 [project.scripts]
