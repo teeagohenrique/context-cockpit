@@ -83,7 +83,7 @@ TRUSTED_CHECK_FILENAMES: tuple[str, ...] = (
 _TRUSTED_FILENAMES_CASEFOLD: frozenset[str] = frozenset(
     name.casefold() for name in TRUSTED_CHECK_FILENAMES
 )
-TCB_VERSION = "2026-12-24.v1"
+TCB_VERSION = "2026-12-24.v2"
 TRUSTED_TCB_PATHS: tuple[str, ...] = (
     "src/cockpit/harness",
     "src/cockpit/access",
@@ -102,6 +102,8 @@ TRUSTED_TCB_PATHS: tuple[str, ...] = (
     "src/cockpit/services/agent_gateway.py",
     "src/cockpit/services/agent_proposal.py",
     "src/cockpit/services/compiler.py",
+    "src/cockpit/services/compiler_estimation.py",
+    "src/cockpit/services/compiler_selection.py",
     "src/cockpit/services/governance.py",
     "src/cockpit/services/repo_root_guard.py",
     "src/cockpit/services/skill_resource_governance.py",
