@@ -33,9 +33,11 @@ from cockpit.access.models import (
     AuthorizationDecision,
     CredentialState,
     DisclosureDecision,
+    GrantScope,
 )
 from cockpit.domain.models import LifecycleState, PackageStatus
 from cockpit.domain.security import detect_secrets, redact_secrets
+from cockpit.domain.text_guards import neutralize_reserved_untrusted_tags
 from cockpit.export.renderer import (
     SnapshotHashStatus,
     render_package_markdown,
@@ -96,6 +98,14 @@ INTERNAL_ENVELOPE_MISSING_PACKAGE = "envelope_missing_package"
 INTERNAL_PACKAGE_NOT_APPROVED = "package_not_approved"
 INTERNAL_PAYLOAD_TOO_LARGE = "payload_too_large"
 
+# Códigos de negação que representam falha operacional/interna do servidor
+# (distintos de negações determinísticas de política, escopo, auth ou validação).
+OPERATIONAL_ERROR_REASON_CODES: frozenset[str] = frozenset({
+    INTERNAL_AUDIT_PERSISTENCE_FAILED,
+    "serialization_failed",
+    "internal_error",
+})
+
 
 class GovernedAccessError(Exception):
     """Erro base da Governed Access Layer."""
@@ -106,9 +116,20 @@ class DisclosureBlockedError(GovernedAccessError):
 
 
 def serialize_disclosure_decision(
-    decision: Any, *, is_error: bool = False
+    decision: Any, *, is_error: bool | None = None
 ) -> dict[str, Any]:
-    """Serializa uma ``DisclosureDecision`` no formato exato do envelope MCP."""
+    """Serializa uma ``DisclosureDecision`` no formato exato do envelope MCP.
+
+    Quando ``is_error`` é omitido (``None``), reflete exclusivamente falhas
+    operacionais (``OPERATIONAL_ERROR_REASON_CODES``), distinguindo-as de
+    negações determinísticas de política/autorização.
+    """
+    if is_error is None:
+        effective_is_error = (not bool(decision.allowed)) and (
+            getattr(decision, "reason_code", None) in OPERATIONAL_ERROR_REASON_CODES
+        )
+    else:
+        effective_is_error = bool(is_error)
     return {
         "allowed": decision.allowed,
         "reason_code": decision.reason_code,
@@ -118,7 +139,7 @@ def serialize_disclosure_decision(
         "project_id": getattr(decision, "project_id", None),
         "tool": getattr(decision, "tool", None),
         "purpose": getattr(decision, "purpose", None),
-        "is_error": is_error,
+        "is_error": effective_is_error,
     }
 
 
@@ -209,6 +230,7 @@ class GovernedAccessLayer:
         audit_store: AuditStore | None = None,
         envelope_service: MissionEnvelopeService | None = None,
         egress_policy: EgressPolicy | None = None,
+        require_execution_bound: bool = False,
     ) -> None:
         self.repo = repo
         self.db = db
@@ -216,6 +238,7 @@ class GovernedAccessLayer:
         self.audit = audit_store or AuditStore(db)
         self.envelopes = envelope_service or MissionEnvelopeService(repo)
         self.egress_policy = egress_policy or DEFAULT_EGRESS_POLICY
+        self.require_execution_bound = require_execution_bound
 
     # ------------------------------------------------------------------
     # Scrubbing explícito de credenciais (Ajuste B — D4)
@@ -461,6 +484,9 @@ class GovernedAccessLayer:
             reason_code: str | None = None,
             policy: str | None = None,
             delivery_result: AuditDeliveryResult | None = None,
+            mission_id: str | None = None,
+            envelope_id: str | None = None,
+            execution_id: str | None = None,
         ) -> None:
             """Persiste um evento de auditoria com falha fail-closed.
 
@@ -505,6 +531,9 @@ class GovernedAccessLayer:
                     reason_code=_campos_sanitizados["reason_code"],
                     policy=_campos_sanitizados["policy"],
                     delivery_result=delivery_result,
+                    mission_id=mission_id,
+                    envelope_id=envelope_id,
+                    execution_id=execution_id,
                 )
             except Exception as exc:  # falha de persistência = falha de auditoria
                 raise AuditPersistenceError(
@@ -580,6 +609,9 @@ class GovernedAccessLayer:
             client_id_institutional=auth_ctx.client_id_institutional,
             purpose=auth_ctx.purpose,
             policy=self.egress_policy.mode.value,
+            mission_id=auth_ctx.mission_id,
+            envelope_id=auth_ctx.envelope_id,
+            execution_id=auth_ctx.execution_id,
         )
 
         # 3. Autorização (anti-oráculo: não consulta existência antes do escopo)
@@ -598,6 +630,9 @@ class GovernedAccessLayer:
                 purpose=auth_ctx.purpose,
                 reason_code=auth_decision.reason_code,
                 policy=auth_decision.policy,
+                mission_id=auth_ctx.mission_id,
+                envelope_id=auth_ctx.envelope_id,
+                execution_id=auth_ctx.execution_id,
             )
             return DisclosureDecision(
                 allowed=False,
@@ -612,6 +647,9 @@ class GovernedAccessLayer:
             client_id_institutional=auth_ctx.client_id_institutional,
             purpose=auth_ctx.purpose,
             policy=auth_decision.policy,
+            mission_id=auth_ctx.mission_id,
+            envelope_id=auth_ctx.envelope_id,
+            execution_id=auth_ctx.execution_id,
         )
 
         if pre_read_validator is not None:
@@ -625,6 +663,9 @@ class GovernedAccessLayer:
                     purpose=purpose,
                     reason_code=validation_error,
                     policy=auth_decision.policy,
+                    mission_id=auth_ctx.mission_id,
+                    envelope_id=auth_ctx.envelope_id,
+                    execution_id=auth_ctx.execution_id,
                 )
                 return DisclosureDecision(
                     allowed=False,
@@ -664,7 +705,11 @@ class GovernedAccessLayer:
                     "project_id": project_id,
                     "tool": tool,
                     "resource": "envelope",
-                    "envelope_id": envelope_id,
+                    **(
+                        {"envelope_id": envelope_id}
+                        if tool != "get_envelope_state"
+                        else {}
+                    ),
                 },
             )
 
@@ -804,6 +849,9 @@ class GovernedAccessLayer:
             purpose=purpose,
             reason_code=disclosure.reason_code,
             policy=disclosure.policy,
+            mission_id=auth_ctx.mission_id,
+            envelope_id=auth_ctx.envelope_id,
+            execution_id=auth_ctx.execution_id,
         )
 
         # 7. Gate confirmado: só retorna payload se allowed=True.
@@ -823,6 +871,7 @@ class GovernedAccessLayer:
         project_id: str,
         tool: str,
         purpose: str,
+        require_execution_bound: bool | None = None,
     ) -> AuthorizationDecision:
         """Verifica credencial ativa, projeto autorizado, ferramenta autorizada
         e finalidade permitida. Revalida a cada chamada contra o registro
@@ -931,6 +980,78 @@ class GovernedAccessLayer:
                 tool=tool,
                 purpose=purpose,
             )
+
+        enforce_exec_bound = (
+            self.require_execution_bound
+            if require_execution_bound is None
+            else require_execution_bound
+        )
+        if enforce_exec_bound and credential.grant_scope != GrantScope.EXECUTION_BOUND:
+            return AuthorizationDecision(
+                allowed=False,
+                reason_code=INTERNAL_SCOPE_DENIED,
+                policy=self.egress_policy.mode.value,
+                project_id=project_id,
+                tool=tool,
+                purpose=purpose,
+            )
+
+        if credential.grant_scope == GrantScope.EXECUTION_BOUND:
+            if (
+                len(credential.allowed_projects) != 1
+                or not project_id.strip()
+                or credential.allowed_projects[0] != project_id
+                or not credential.mission_id
+                or not credential.envelope_id
+                or not credential.execution_id
+                or auth_ctx.grant_scope != GrantScope.EXECUTION_BOUND
+                or auth_ctx.mission_id != credential.mission_id
+                or auth_ctx.envelope_id != credential.envelope_id
+                or auth_ctx.execution_id != credential.execution_id
+            ):
+                return AuthorizationDecision(
+                    allowed=False,
+                    reason_code=INTERNAL_SCOPE_DENIED,
+                    policy=self.egress_policy.mode.value,
+                    project_id=project_id,
+                    tool=tool,
+                    purpose=purpose,
+                )
+
+            bound_env = self.repo.get_mission_envelope(credential.envelope_id)
+            if (
+                bound_env is None
+                or bound_env.mission_id != credential.mission_id
+                or bound_env.project_id != project_id
+                or bound_env.status
+                not in {MissionEnvelopeStatus.AUTHORIZED, MissionEnvelopeStatus.DISPATCHED}
+            ):
+                return AuthorizationDecision(
+                    allowed=False,
+                    reason_code=INTERNAL_SCOPE_DENIED,
+                    policy=self.egress_policy.mode.value,
+                    project_id=project_id,
+                    tool=tool,
+                    purpose=purpose,
+                )
+
+            bound_exec = self.repo.get_mission_execution(credential.execution_id)
+            if (
+                bound_exec is None
+                or bound_exec.mission_id != credential.mission_id
+                or bound_exec.envelope_id != credential.envelope_id
+                or bound_exec.project_id != project_id
+                or bound_exec.final_status != MissionEnvelopeStatus.DISPATCHED
+                or bound_exec.finished_at is not None
+            ):
+                return AuthorizationDecision(
+                    allowed=False,
+                    reason_code=INTERNAL_SCOPE_DENIED,
+                    policy=self.egress_policy.mode.value,
+                    project_id=project_id,
+                    tool=tool,
+                    purpose=purpose,
+                )
 
         return AuthorizationDecision(
             allowed=True,
@@ -1058,6 +1179,12 @@ class GovernedAccessLayer:
             return None, {"path": None, "resource_not_found": True}
 
         envelopes = self.repo.list_mission_envelopes(project_id)
+        if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+            envelopes = [
+                e
+                for e in envelopes
+                if e.mission_id == auth_ctx.mission_id and e.id == auth_ctx.envelope_id
+            ]
         payload = {
             "project_id": project.id,
             "name": project.name,
@@ -1082,10 +1209,23 @@ class GovernedAccessLayer:
           DISPATCHED não autorizando nova execução.
         """
         requested_envelope_id = envelope_id
+        if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+            if (
+                requested_envelope_id is not None
+                and requested_envelope_id.strip() != auth_ctx.envelope_id
+            ):
+                return None, {"path": None, "denial_reason_code": INTERNAL_SCOPE_DENIED}
+            requested_envelope_id = auth_ctx.envelope_id
 
         # Lista a cadeia completa da missão (se soubermos o mission_id)
         # ou todos os envelopes do projeto.
         envelopes = self.repo.list_mission_envelopes(project_id)
+        if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+            envelopes = [
+                e
+                for e in envelopes
+                if e.mission_id == auth_ctx.mission_id and e.id == auth_ctx.envelope_id
+            ]
 
         if not envelopes:
             # Projeto autorizado, mas sem envelopes.
@@ -1154,7 +1294,6 @@ class GovernedAccessLayer:
                 "line": 1786,
             },
         }
-        metadata = {"path": None}
         return payload, metadata
 
     # ------------------------------------------------------------------
@@ -1220,12 +1359,41 @@ class GovernedAccessLayer:
             return None, {"path": None, "resource_not_found": True}
 
         if kind == "decisions":
-            rows = self.repo.list_governed_decisions(project_id, limit=limit)
+            if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+                bound_env = (
+                    self.repo.get_mission_envelope(auth_ctx.envelope_id)
+                    if auth_ctx.envelope_id
+                    else None
+                )
+                rows = (
+                    self.repo.list_governed_decisions_for_envelope(
+                        project_id,
+                        decision_ids=bound_env.decision_ids,
+                        package_id=bound_env.package_id,
+                        limit=limit,
+                    )
+                    if bound_env is not None and bound_env.project_id == project_id
+                    else []
+                )
+            else:
+                rows = self.repo.list_governed_decisions(project_id, limit=limit)
             truncated = len(rows) > limit
             visible = rows[:limit]
             items = [self._serialize_governed_decision(d) for d in visible]
         elif kind == "memories":
-            rows = self.repo.list_governed_memories(project_id, limit=limit)
+            if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+                rows = (
+                    self.repo.list_governed_memories_for_envelope(
+                        project_id,
+                        mission_id=auth_ctx.mission_id or "",
+                        envelope_id=auth_ctx.envelope_id or "",
+                        limit=limit,
+                    )
+                    if auth_ctx.mission_id and auth_ctx.envelope_id
+                    else []
+                )
+            else:
+                rows = self.repo.list_governed_memories(project_id, limit=limit)
             truncated = len(rows) > limit
             visible = rows[:limit]
             for mem in visible:
@@ -1237,7 +1405,24 @@ class GovernedAccessLayer:
                     return None, {"path": None, "integrity_invalid": True}
             items = [self._serialize_governed_memory(m) for m in visible]
         else:
-            rows = self.repo.list_governed_evidence(project_id, limit=limit)
+            if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+                bound_env = (
+                    self.repo.get_mission_envelope(auth_ctx.envelope_id)
+                    if auth_ctx.envelope_id
+                    else None
+                )
+                pkg_id = (
+                    bound_env.package_id
+                    if bound_env is not None and bound_env.project_id == project_id
+                    else None
+                )
+                rows = self.repo.list_governed_evidence_for_package(
+                    project_id,
+                    package_id=pkg_id,
+                    limit=limit,
+                )
+            else:
+                rows = self.repo.list_governed_evidence(project_id, limit=limit)
             truncated = len(rows) > limit
             visible = rows[:limit]
             items = [self._serialize_governed_evidence(e) for e in visible]
@@ -1248,6 +1433,7 @@ class GovernedAccessLayer:
             "limit": limit,
             "returned_count": len(items),
             "truncated": truncated,
+            "untrusted_content_not_authority": True,
             "items": items,
         }
         return payload, {"path": None}
@@ -1256,14 +1442,15 @@ class GovernedAccessLayer:
     def _serialize_governed_decision(decision: Any) -> dict[str, Any]:
         return {
             "entity_id": decision.id,
+            "untrusted_content_not_authority": True,
             "data": {
                 "id": decision.id,
                 "project_id": decision.project_id,
                 "stage_id": decision.stage_id,
-                "statement": decision.statement,
-                "rationale": decision.rationale,
-                "scope": list(decision.scope),
-                "author": decision.author,
+                "statement": neutralize_reserved_untrusted_tags(decision.statement),
+                "rationale": neutralize_reserved_untrusted_tags(decision.rationale),
+                "scope": [neutralize_reserved_untrusted_tags(s) for s in decision.scope],
+                "author": neutralize_reserved_untrusted_tags(decision.author),
                 "lifecycle_state": decision.lifecycle_state.value,
                 "verification_state": decision.verification_state.value,
                 "mandatory": decision.mandatory,
@@ -1288,28 +1475,31 @@ class GovernedAccessLayer:
     def _serialize_governed_memory(memory: Any) -> dict[str, Any]:
         return {
             "entity_id": memory.id,
+            "untrusted_content_not_authority": True,
             "data": {
                 "id": memory.id,
                 "project_id": memory.project_id,
                 "memory_type": memory.memory_type.value,
-                "title": memory.title,
-                "summary": memory.summary,
-                "origin_kind": memory.origin_kind,
-                "origin_ref": memory.origin_ref,
-                "author": memory.author,
+                "title": neutralize_reserved_untrusted_tags(memory.title),
+                "summary": neutralize_reserved_untrusted_tags(memory.summary),
+                "origin_kind": neutralize_reserved_untrusted_tags(memory.origin_kind),
+                "origin_ref": neutralize_reserved_untrusted_tags(memory.origin_ref),
+                "author": neutralize_reserved_untrusted_tags(memory.author),
                 "mission_id": memory.mission_id,
                 "envelope_id": memory.envelope_id,
-                "context_text": memory.context_text,
-                "cause_text": memory.cause_text,
-                "fix_text": memory.fix_text,
-                "applicability_scope": list(memory.applicability_scope),
-                "tags": list(memory.tags),
+                "context_text": neutralize_reserved_untrusted_tags(memory.context_text),
+                "cause_text": neutralize_reserved_untrusted_tags(memory.cause_text),
+                "fix_text": neutralize_reserved_untrusted_tags(memory.fix_text),
+                "applicability_scope": [
+                    neutralize_reserved_untrusted_tags(s) for s in memory.applicability_scope
+                ],
+                "tags": [neutralize_reserved_untrusted_tags(t) for t in memory.tags],
                 "evidence_ids": list(memory.evidence_ids),
                 "validity_status": memory.validity_status.value,
                 "review_state": memory.review_state.value,
-                "reviewed_by": memory.reviewed_by,
+                "reviewed_by": neutralize_reserved_untrusted_tags(memory.reviewed_by),
                 "reviewed_at": memory.reviewed_at,
-                "review_rationale": memory.review_rationale,
+                "review_rationale": neutralize_reserved_untrusted_tags(memory.review_rationale),
                 "supersedes_memory_id": memory.supersedes_memory_id,
                 "version": memory.version,
                 "content_hash": memory.content_hash,
@@ -1322,7 +1512,7 @@ class GovernedAccessLayer:
                 "validity": memory.validity_status.value,
                 "approval": {
                     "review_state": memory.review_state.value,
-                    "reviewed_by": memory.reviewed_by,
+                    "reviewed_by": neutralize_reserved_untrusted_tags(memory.reviewed_by),
                     "reviewed_at": memory.reviewed_at,
                 },
                 "confidence": None,
@@ -1351,19 +1541,22 @@ class GovernedAccessLayer:
         )
         return {
             "entity_id": evidence.id,
+            "untrusted_content_not_authority": True,
             "data": {
                 "id": evidence.id,
                 "project_id": evidence.project_id,
                 "source_type": source_type,
-                "locator": safe_locator,
+                "locator": neutralize_reserved_untrusted_tags(safe_locator),
                 "commit_sha": safe_commit_sha,
                 "content_hash": evidence.content_hash,
                 "observed_at": evidence.observed_at,
-                "verification_method": evidence.verification_method,
-                "notes": evidence.notes,
-                "selector": evidence.selector,
+                "verification_method": neutralize_reserved_untrusted_tags(
+                    evidence.verification_method
+                ),
+                "notes": neutralize_reserved_untrusted_tags(evidence.notes),
+                "selector": neutralize_reserved_untrusted_tags(evidence.selector),
                 "excerpt_hash": evidence.excerpt_hash,
-                "revalidated_by": evidence.revalidated_by,
+                "revalidated_by": neutralize_reserved_untrusted_tags(evidence.revalidated_by),
                 "revalidated_at": evidence.revalidated_at,
                 "previous_content_hash": evidence.previous_content_hash,
             },
@@ -1518,6 +1711,13 @@ class GovernedAccessLayer:
         """Resolve Package aprovado e íntegro, re-renderiza Markdown e monta manifesto."""
         _ = auth_ctx
         envelope_meta: dict[str, Any] | None = None
+        if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+            if envelope_id is None:
+                if package_id is not None:
+                    return None, {"denial_reason_code": INTERNAL_SCOPE_DENIED}
+                envelope_id = auth_ctx.envelope_id
+            elif envelope_id.strip() != auth_ctx.envelope_id:
+                return None, {"denial_reason_code": INTERNAL_SCOPE_DENIED}
 
         if envelope_id is not None:
             envelope = self.repo.get_mission_envelope(envelope_id.strip())
@@ -1525,7 +1725,12 @@ class GovernedAccessLayer:
                 return None, {"envelope_not_found": True}
             if not envelope.verify_integrity():
                 return None, {"integrity_invalid": True}
-            if envelope.status != MissionEnvelopeStatus.AUTHORIZED:
+            allowed_env_statuses = (
+                {MissionEnvelopeStatus.AUTHORIZED, MissionEnvelopeStatus.DISPATCHED}
+                if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND
+                else {MissionEnvelopeStatus.AUTHORIZED}
+            )
+            if envelope.status not in allowed_env_statuses:
                 return None, {"denial_reason_code": INTERNAL_ENVELOPE_NOT_AUTHORIZED}
             resolved_package_id = (envelope.package_id or "").strip()
             if not resolved_package_id:
@@ -1838,6 +2043,9 @@ class GovernedAccessLayer:
         delivery_result: AuditDeliveryResult,
         reason_code: str | None = None,
         policy: str | None = None,
+        mission_id: str | None = None,
+        envelope_id: str | None = None,
+        execution_id: str | None = None,
     ) -> None:
         """Registra um evento de entrega (DELIVERY_ATTEMPTED,
         TRANSPORT_WRITE_COMPLETED, TRANSPORT_WRITE_FAILED).
@@ -1869,6 +2077,9 @@ class GovernedAccessLayer:
                 reason_code=reason_code,
                 policy=policy or self.egress_policy.mode.value,
                 delivery_result=delivery_result,
+                mission_id=mission_id,
+                envelope_id=envelope_id,
+                execution_id=execution_id,
             )
         except Exception as exc:  # falha de persistência = falha de auditoria
             raise AuditPersistenceError(

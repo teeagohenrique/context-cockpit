@@ -17,7 +17,7 @@ from cockpit.domain.enums import (
     MemoryValidityStatus,
     StageStatus,
 )
-from cockpit.domain.models import Decision, Project, Stage
+from cockpit.domain.models import CommandSpec, Decision, Project, Stage
 from cockpit.harness.win_appcontainer import (
     AppContainerConfig,
     AppContainerResult,
@@ -87,7 +87,10 @@ def _seed_execution(
         goal_id="goal_4a",
         base_ref="HEAD",
         objective="Atualizar src/app.py",
+        allowed_read_paths=["."],
         allowed_write_paths=["src"],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        execution_policy_id="local_only",
         acceptance_criteria=["pytest pass"],
     )
     env = env_svc.validate_envelope(env.id, actor="validator")
@@ -125,6 +128,9 @@ def _seed_execution(
                     network=PhaseStatus.NOT_APPLICABLE,
                     termination=termination_state,
                     cleanup=PhaseStatus.VERIFIED,
+                    capability_count=0,
+                    token_capability_count=0,
+                    token_is_app_container=True,
                 ),
                 cleanup_errors=(),
                 profile_name="cockpit.ac.4a",

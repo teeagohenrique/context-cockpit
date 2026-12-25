@@ -144,7 +144,8 @@ def test_l2_get_routes_fail_closed_404_for_missing_ids(tmp_path: Path) -> None:
     assert "/api/envelopes/{envelope_id}/authorize" not in l2_paths
     assert "/api/envelopes/{envelope_id}/dispatch" not in l2_paths
 
-    with TestClient(app) as client:
+    with TestClient(app) as raw_client:
+        client = authenticate_client_via_bootstrap(raw_client, app)
         for url in (
             "/api/projects/prj_missing/memories",
             "/api/memories/mem_missing/events",
@@ -165,7 +166,8 @@ def test_l2_get_memories_filters_and_historical_toggle(tmp_path: Path) -> None:
     assert "/api/envelopes/{envelope_id}/authorize" not in l2_paths
     assert "/api/envelopes/{envelope_id}/dispatch" not in l2_paths
 
-    with TestClient(app) as client:
+    with TestClient(app) as raw_client:
+        client = authenticate_client_via_bootstrap(raw_client, app)
         res_default = client.get(f"/api/projects/{ids['project_id']}/memories")
         assert res_default.status_code == 200
         returned_ids = {m["id"] for m in res_default.json()}
@@ -210,7 +212,8 @@ def test_l2_get_memory_events_plans_envelopes_and_transitions(tmp_path: Path) ->
     assert "/api/envelopes/{envelope_id}/authorize" not in l2_paths
     assert "/api/envelopes/{envelope_id}/dispatch" not in l2_paths
 
-    with TestClient(app) as client:
+    with TestClient(app) as raw_client:
+        client = authenticate_client_via_bootstrap(raw_client, app)
         ev_res = client.get(f"/api/memories/{ids['stale_mem_id']}/events")
         assert ev_res.status_code == 200
         events = ev_res.json()

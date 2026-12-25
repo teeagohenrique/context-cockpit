@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from cockpit.api.app import create_app
 from cockpit.domain.enums import LifecycleState, MissionEnvelopeStatus, StageStatus
-from cockpit.domain.models import Decision, MissionExecutionRecord, Project, Stage
+from cockpit.domain.models import CommandSpec, Decision, MissionExecutionRecord, Project, Stage
 from cockpit.harness.win_appcontainer import (
     AppContainerConfig,
     AppContainerResult,
@@ -104,6 +104,9 @@ def _fake_harness_runner(tmp_path: Path):
                     network=PhaseStatus.NOT_APPLICABLE,
                     termination=TerminationState.TERMINATION_CONFIRMED,
                     cleanup=PhaseStatus.VERIFIED,
+                    capability_count=0,
+                    token_capability_count=0,
+                    token_is_app_container=True,
                 ),
                 cleanup_errors=(),
                 profile_name="cockpit.ac.test",
@@ -158,8 +161,11 @@ def _seed_authorized_envelope(
         goal_id="goal_64a",
         base_ref="HEAD",
         objective="Executar verificação segura",
+        allowed_read_paths=["."],
         allowed_write_paths=["src"],
         forbidden_paths=[".env"],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        execution_policy_id="local_only",
         acceptance_criteria=["pytest pass"],
     )
     envelope = env_service.validate_envelope(envelope.id, actor="validator")
@@ -195,8 +201,11 @@ def _create_extra_authorized_envelope(
         goal_id="goal_64a",
         base_ref="HEAD",
         objective=objective,
+        allowed_read_paths=["."],
         allowed_write_paths=["src"],
         forbidden_paths=[".env"],
+        allowed_commands=[CommandSpec(executable="python.exe", argv=["-c", "pass"])],
+        execution_policy_id="local_only",
         acceptance_criteria=["pytest pass"],
     )
     env = env_service.validate_envelope(env.id, actor="validator")
@@ -299,7 +308,7 @@ def test_migration_19_to_20_and_fresh_schema_and_legacy_classification(tmp_path:
         r[1] for r in conn.execute("PRAGMA table_info(mission_executions);").fetchall()
     }
     conn.close()
-    assert version_fresh == 21
+    assert version_fresh == 23
     assert {"proposal_attempts", "run_skill_usages"} <= tables_fresh
     assert {"proposal_attempt_id", "trace_id"} <= cols_exec
 
@@ -330,7 +339,7 @@ def test_migration_19_to_20_and_fresh_schema_and_legacy_classification(tmp_path:
 
     db = Database(up_path, migrations_dir=DEFAULT_MIGRATIONS_DIR)
     with db.connect() as c20:
-        assert c20.execute("PRAGMA user_version;").fetchone()[0] == 21
+        assert c20.execute("PRAGMA user_version;").fetchone()[0] == 23
         row = c20.execute(
             "SELECT id, proposal_attempt_id, trace_id FROM mission_executions WHERE id = 'exec_leg';"
         ).fetchone()
@@ -745,6 +754,7 @@ def test_run_skill_usages_snapshot_consistency_and_partial_unique_indexes(tmp_pa
         python_args=["-c", "pass"],
         trace_id="trc_exec_only",
     )
+    assert exec_rec.final_status == MissionEnvelopeStatus.COMPLETED
 
     record_run_skill_usage(
         db,
@@ -851,6 +861,7 @@ def test_execute_handoff_service_and_http_validation_and_retrocompatibility(
         python_args=["-c", "pass"],
         proposal_attempt_id=valid_attempt.attempt_id,
     )
+    assert correlated.final_status == MissionEnvelopeStatus.COMPLETED
     assert correlated.proposal_attempt_id == valid_attempt.attempt_id
     assert correlated.trace_id == "trc_valid_1"
     assert classify_execution_correlation(correlated) == ExecutionCorrelationClass.CORRELATED
@@ -921,5 +932,6 @@ def test_execute_handoff_service_and_http_validation_and_retrocompatibility(
     )
     assert resp_ok.status_code == 200
     payload = resp_ok.json()
+    assert payload["final_status"] == MissionEnvelopeStatus.COMPLETED.value
     assert payload["proposal_attempt_id"] == ok_http_attempt.attempt_id
     assert payload["trace_id"] == "trc_http_ok"

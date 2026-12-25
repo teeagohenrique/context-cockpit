@@ -88,7 +88,7 @@ def test_migration_18_to_19_preserves_existing_data_and_creates_egress_tables(tm
             ).fetchall()
         }
 
-    assert version == 21
+    assert version == 23
     assert row["name"] == "Cockpit"
     assert {"egress_authorizations", "egress_decisions"} <= tables
 
@@ -325,7 +325,7 @@ def test_new_database_from_schema_sql_has_version_19_and_append_only_triggers(
                 "SELECT name FROM sqlite_master WHERE type = 'trigger';"
             ).fetchall()
         }
-    assert version == 21
+    assert version == 23
     assert {"trg_ea_no_update", "trg_ea_no_delete", "trg_ed_no_update", "trg_ed_no_delete"} <= triggers
 
 

@@ -25,7 +25,11 @@ from .credentials import CredentialStore
 from .governed_access import GovernedAccessLayer
 
 
-def create_governed_access_layer(db_path: str | Path) -> GovernedAccessLayer:
+def create_governed_access_layer(
+    db_path: str | Path,
+    *,
+    require_execution_bound: bool = False,
+) -> GovernedAccessLayer:
     """Cria uma Governed Access Layer com todas as dependências institucionais
     devidamente conectadas.
 
@@ -53,6 +57,7 @@ def create_governed_access_layer(db_path: str | Path) -> GovernedAccessLayer:
         credential_store=credential_store,
         audit_store=audit_store,
         envelope_service=envelope_service,
+        require_execution_bound=require_execution_bound,
     )
 
 

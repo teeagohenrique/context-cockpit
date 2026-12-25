@@ -6,11 +6,13 @@ import ntpath
 import posixpath
 import re
 from collections.abc import Sequence
+from enum import StrEnum
 from typing import Any
 
-from cockpit.domain.enums import MissionEnvelopeStatus, PlanningVerdict
+from cockpit.domain.enums import LifecycleState, MissionEnvelopeStatus, PlanningVerdict
 from cockpit.domain.models import (
     CommandSpec,
+    Decision,
     MissionEnvelope,
     MissionEnvelopeTransition,
     new_id,
@@ -76,6 +78,126 @@ class EnvelopeNotFoundError(MissionEnvelopeError):
     """Envelope não encontrado no repositório."""
 
 
+class MandateDecisionErrorCode(StrEnum):
+    """Códigos tipados de falha na validação de decisões do mandato."""
+
+    INVALID_REF = "invalid_ref"
+    NOT_FOUND = "not_found"
+    PROJECT_MISMATCH = "project_mismatch"
+    NOT_APPROVED = "not_approved"
+    REVOKED = "revoked"
+    SUPERSEDED = "superseded"
+
+
+class MandateDecisionValidationError(EnvelopeValidationError):
+    """Erro tipado ao validar ``authorization_ref``, ``decision_ids`` ou ``decision_ref``."""
+
+    def __init__(
+        self,
+        code: MandateDecisionErrorCode,
+        decision_ref: str,
+        message: str,
+    ) -> None:
+        self.code = code
+        self.decision_ref = decision_ref
+        super().__init__(message)
+
+
+def validate_decision_record(
+    repo: CockpitRepository,
+    *,
+    project_id: str,
+    decision_ref: str,
+    label: str = "Decisão autorizadora",
+) -> Decision:
+    """Valida existência, vínculo de projeto, estado ``APPROVED`` e ausência de revogação/substituição."""
+    cleaned = decision_ref.strip() if isinstance(decision_ref, str) else ""
+    if not cleaned:
+        raise MandateDecisionValidationError(
+            MandateDecisionErrorCode.INVALID_REF,
+            decision_ref if isinstance(decision_ref, str) else "",
+            f"{label} inválida ou vazia.",
+        )
+
+    decision = repo.get_decision(cleaned)
+    if decision is None:
+        raise MandateDecisionValidationError(
+            MandateDecisionErrorCode.NOT_FOUND,
+            cleaned,
+            f"{label} {cleaned!r} não encontrada.",
+        )
+    if decision.project_id != project_id:
+        raise MandateDecisionValidationError(
+            MandateDecisionErrorCode.PROJECT_MISMATCH,
+            cleaned,
+            f"{label} {cleaned!r} pertence a outro projeto.",
+        )
+    if decision.supersedes_id is not None and decision.supersedes_id.strip() == decision.id:
+        raise MandateDecisionValidationError(
+            MandateDecisionErrorCode.INVALID_REF,
+            cleaned,
+            f"{label} {cleaned!r} possui autorreferência inválida em supersedes_id.",
+        )
+    if (
+        decision.lifecycle_state == LifecycleState.REVOKED
+        or decision.revoked_at is not None
+        or bool((decision.revocation_rationale or "").strip())
+    ):
+        raise MandateDecisionValidationError(
+            MandateDecisionErrorCode.REVOKED,
+            cleaned,
+            f"{label} {cleaned!r} foi revogada.",
+        )
+    if decision.lifecycle_state == LifecycleState.SUPERSEDED or any(
+        other.supersedes_id == decision.id
+        and other.id != decision.id
+        and other.lifecycle_state in {LifecycleState.APPROVED, LifecycleState.SUPERSEDED}
+        and other.revoked_at is None
+        and not (other.revocation_rationale or "").strip()
+        for other in repo.list_decisions(project_id)
+    ):
+        raise MandateDecisionValidationError(
+            MandateDecisionErrorCode.SUPERSEDED,
+            cleaned,
+            f"{label} {cleaned!r} foi substituída.",
+        )
+    if decision.lifecycle_state != LifecycleState.APPROVED:
+        raise MandateDecisionValidationError(
+            MandateDecisionErrorCode.NOT_APPROVED,
+            cleaned,
+            f"{label} {cleaned!r} não está APPROVED.",
+        )
+    return decision
+
+
+def validate_mandate_decisions(
+    repo: CockpitRepository,
+    *,
+    project_id: str,
+    authorization_ref: str,
+    decision_ids: Sequence[str] = (),
+) -> list[Decision]:
+    """Valida ``authorization_ref`` e todas as ``decision_ids`` vinculadas ao mandato."""
+    validated: list[Decision] = [
+        validate_decision_record(
+            repo,
+            project_id=project_id,
+            decision_ref=authorization_ref,
+            label="Decisão autorizadora",
+        )
+    ]
+    for did in decision_ids:
+        validated.append(
+            validate_decision_record(
+                repo,
+                project_id=project_id,
+                decision_ref=did,
+                label="Decisão do mandato",
+            )
+        )
+    return validated
+
+
 def normalize_workspace_relpath(raw_path: str) -> str:
     """Normaliza um caminho relativo ao workspace, rejeitando escapes e absolutos/UNC."""
     if not isinstance(raw_path, str):
@@ -86,6 +208,10 @@ def normalize_workspace_relpath(raw_path: str) -> str:
     cleaned = raw_path.strip()
     if not cleaned:
         raise EnvelopeValidationError("Caminho não pode ser vazio.")
+    if any(ch in cleaned for ch in ("*", "?", "[")):
+        raise EnvelopeValidationError(
+            f"Caminho literal não pode conter caracteres de glob ('*', '?', '['): {raw_path!r}"
+        )
     if cleaned.startswith(("/", "\\")) or ":" in cleaned or ntpath.isabs(cleaned) or _DRIVE_PREFIX_RE.match(cleaned):
         raise EnvelopeValidationError(f"Caminho deve ser relativo ao workspace (sem drive/ADS): {raw_path!r}")
 
@@ -342,15 +468,12 @@ class MissionEnvelopeService:
                 f"Falha de integridade: envelope_hash de {current.id} diverge do conteúdo validado."
             )
 
-        decision = self.repo.get_decision(authorization_ref.strip())
-        if authorization_ref.strip().startswith("dec_") and decision is None:
-            raise EnvelopeValidationError(
-                f"Decisão autorizadora {authorization_ref!r} não encontrada."
-            )
-        if decision is not None and decision.project_id != current.project_id:
-            raise EnvelopeValidationError(
-                f"Decisão autorizadora {authorization_ref!r} pertence a outro projeto."
-            )
+        validate_mandate_decisions(
+            self.repo,
+            project_id=current.project_id,
+            authorization_ref=authorization_ref,
+            decision_ids=current.decision_ids,
+        )
 
         now = utc_now_iso()
         audit = auth_audit or {}

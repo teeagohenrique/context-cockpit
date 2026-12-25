@@ -9,16 +9,15 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cockpit.api.session_auth import LocalSessionManager
 from cockpit.domain.enums import (
     EngineeringMemoryType,
     IntegrationDecisionAction,
-    LifecycleState,
 )
 from cockpit.domain.models import CommandSpec
 from cockpit.harness import (
@@ -40,6 +39,8 @@ from cockpit.services.mission_envelope import (
     EnvelopeNotFoundError,
     EnvelopeStateError,
     EnvelopeValidationError,
+    MandateDecisionErrorCode,
+    MandateDecisionValidationError,
     MissionEnvelopeService,
 )
 from cockpit.services.mission_executor import (
@@ -173,6 +174,21 @@ class ReconcileIntegrationRequest(BaseModel):
         if value is not None and "\x00" in value:
             raise ValueError("repo_root não pode conter byte NUL.")
         return value
+
+
+class ReconcileProjectExecutionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    min_age_seconds: int = Field(default=60, ge=0)
+    exclude_execution_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("exclude_execution_ids")
+    @classmethod
+    def _reject_blank_or_nul_ids(cls, values: list[str]) -> list[str]:
+        for value in values:
+            if "\x00" in value or not value.strip():
+                raise ValueError("exclude_execution_ids não pode conter vazio nem byte NUL.")
+        return values
 
 
 class RecordFeedbackRequest(BaseModel):
@@ -317,14 +333,6 @@ def create_l3_router(
         request: Request,
     ) -> dict[str, Any]:
         session_ctx = request.state.session_ctx
-        auth_ref = body.authorization_ref.strip()
-        if auth_ref.startswith("dec_"):
-            decision = repo.get_decision(auth_ref)
-            if decision is not None and decision.lifecycle_state != LifecycleState.APPROVED:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Decisão autorizadora {auth_ref!r} não está APPROVED.",
-                )
         try:
             env = envelope_svc.authorize_envelope(
                 envelope_id,
@@ -338,12 +346,24 @@ def create_l3_router(
         except (EnvelopeStateError, EnvelopeIntegrityError, ConcurrentModificationError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except EnvelopeValidationError as exc:
-            msg = str(exc)
-            status = 409 if "Decisão autorizadora" in msg else 422
-            raise HTTPException(status_code=status, detail=msg) from exc
+            if isinstance(exc, MandateDecisionValidationError):
+                status = (
+                    409
+                    if exc.code
+                    in {
+                        MandateDecisionErrorCode.NOT_APPROVED,
+                        MandateDecisionErrorCode.REVOKED,
+                        MandateDecisionErrorCode.SUPERSEDED,
+                    }
+                    else 422
+                )
+            else:
+                msg = str(exc)
+                status = 409 if "Decisão autorizadora" in msg else 422
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
         return env.model_dump()
 
-    @router.get("/api/projects/{project_id}/executions")
+    @router.get("/api/projects/{project_id}/executions", dependencies=[Depends(session_manager.require_session)])
     def list_project_executions(
         project_id: str,
         mission_id: str | None = None,
@@ -355,7 +375,7 @@ def create_l3_router(
             rows = [r for r in rows if r.mission_id == mission_id]
         return [r.model_dump() for r in rows]
 
-    @router.get("/api/executions/{execution_id}")
+    @router.get("/api/executions/{execution_id}", dependencies=[Depends(session_manager.require_session)])
     def get_execution(execution_id: str) -> dict[str, Any]:
         rec = repo.get_mission_execution(execution_id)
         if rec is None:
@@ -369,10 +389,16 @@ def create_l3_router(
     def reconcile_project_executions(
         project_id: str,
         request: Request,
+        body: Annotated[ReconcileProjectExecutionsRequest | None, Body()] = None,
     ) -> list[dict[str, Any]]:
         _require_project(project_id)
+        params = body or ReconcileProjectExecutionsRequest()
         exec_svc = _get_executor(request)
-        reconciled = exec_svc.reconcile_abandoned_executions(project_id=project_id)
+        reconciled = exec_svc.reconcile_abandoned_executions(
+            project_id=project_id,
+            min_age_seconds=params.min_age_seconds,
+            exclude_execution_ids=params.exclude_execution_ids,
+        )
         return [r.model_dump() for r in reconciled]
 
     @router.post(
@@ -506,7 +532,7 @@ def create_l3_router(
 
         return rec.model_dump()
 
-    @router.get("/api/executions/{execution_id}/integration")
+    @router.get("/api/executions/{execution_id}/integration", dependencies=[Depends(session_manager.require_session)])
     def get_execution_integration(execution_id: str) -> dict[str, Any]:
         try:
             rec, events = integration_svc.get_integration_state(execution_id)
@@ -567,7 +593,15 @@ def create_l3_router(
         execution_id: str,
         body: ReconcileIntegrationRequest | None = None,
     ) -> dict[str, Any]:
-        repo_path = Path(body.repo_root) if (body is not None and body.repo_root) else None
+        repo_path: Path | None = None
+        if body is not None and body.repo_root is not None:
+            current = repo.get_workspace_integration_by_execution(execution_id)
+            if current is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Integração não encontrada para execução {execution_id!r}.",
+                )
+            repo_path = _resolve_trusted_repo_root(current.project_id, body.repo_root)
         actor = body.actor if body is not None else "reconciler"
         rationale = (
             body.rationale
@@ -583,6 +617,8 @@ def create_l3_router(
             )
         except IntegrationNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except IntegrationValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except IntegrationConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {
@@ -590,7 +626,7 @@ def create_l3_router(
             "events": [ev.model_dump() for ev in events],
         }
 
-    @router.get("/api/executions/{execution_id}/feedback-draft")
+    @router.get("/api/executions/{execution_id}/feedback-draft", dependencies=[Depends(session_manager.require_session)])
     def get_execution_feedback_draft(execution_id: str) -> dict[str, Any]:
         try:
             draft = feedback_svc.build_feedback_draft(execution_id)

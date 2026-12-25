@@ -481,6 +481,39 @@ def _is_expired(expires_at: str, now_iso: str) -> bool:
         return True
 
 
+def check_egress_authorization_validity(
+    conn: sqlite3.Connection,
+    auth_row: sqlite3.Row,
+    *,
+    now_iso: str,
+) -> str | None:
+    """Valida vigência de ``egress_authorizations`` sem efeitos colaterais (consumo, evidência, expiração).
+
+    Retorna ``None`` se vigente, ou o ``reason_code`` exato da recusa.
+    """
+    consumed = conn.execute(
+        """
+        SELECT 1 FROM egress_decisions
+        WHERE authorization_ref = ?
+          AND allowed = 1
+          AND reason_code = 'seal_verified_consumed'
+        LIMIT 1;
+        """,
+        (str(auth_row["authorization_ref"]).strip(),),
+    ).fetchone()
+    if consumed is not None:
+        return "egress_authorization_already_consumed"
+
+    evidence = (auth_row["human_confirmation_evidence"] or "").strip()
+    if not evidence:
+        return "missing_human_confirmation_evidence"
+
+    if _is_expired(auth_row["expires_at"], now_iso):
+        return "egress_authorization_expired"
+
+    return None
+
+
 def verify_sealed_egress(
     db: Database,
     *,
@@ -528,50 +561,18 @@ def verify_sealed_egress(
             _insert_egress_decision(conn, decision)
             return decision
 
-        consumed = conn.execute(
-            """
-            SELECT 1 FROM egress_decisions
-            WHERE authorization_ref = ?
-              AND allowed = 1
-              AND reason_code = 'seal_verified_consumed'
-            LIMIT 1;
-            """,
-            (target.authorization_ref.strip(),),
-        ).fetchone()
-        if consumed is not None:
+        invalid_reason = check_egress_authorization_validity(
+            conn,
+            auth_row,
+            now_iso=check_now,
+        )
+        if invalid_reason is not None:
             decision = policy_decision.model_copy(
                 update={
                     "decision_id": new_id("egd"),
                     "expected_package_hash": auth_row["package_hash"],
                     "allowed": False,
-                    "reason_code": "egress_authorization_already_consumed",
-                    "created_at": utc_now_iso(),
-                }
-            )
-            _insert_egress_decision(conn, decision)
-            return decision
-
-        evidence = (auth_row["human_confirmation_evidence"] or "").strip()
-        if not evidence:
-            decision = policy_decision.model_copy(
-                update={
-                    "decision_id": new_id("egd"),
-                    "expected_package_hash": auth_row["package_hash"],
-                    "allowed": False,
-                    "reason_code": "missing_human_confirmation_evidence",
-                    "created_at": utc_now_iso(),
-                }
-            )
-            _insert_egress_decision(conn, decision)
-            return decision
-
-        if _is_expired(auth_row["expires_at"], check_now):
-            decision = policy_decision.model_copy(
-                update={
-                    "decision_id": new_id("egd"),
-                    "expected_package_hash": auth_row["package_hash"],
-                    "allowed": False,
-                    "reason_code": "egress_authorization_expired",
+                    "reason_code": invalid_reason,
                     "created_at": utc_now_iso(),
                 }
             )

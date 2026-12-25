@@ -89,7 +89,8 @@ def test_create_app_uses_playground_when_cockpit_env_is_playground(
     client = TestClient(create_app())
     res = client.get("/api/health")
     assert res.status_code == 200
-    assert Path(res.json()["db_path"]) == pg
+    assert "db_path" not in res.json()
+    assert pg.exists()
 
 
 # --- 5 a 7: Segurança do CLI (Política B) antes de instanciar Database ---
@@ -371,7 +372,7 @@ def test_reset_removes_db_wal_shm_and_recreates_schema_v10(tmp_path: Path) -> No
     db = Database(pg)
     with db.transaction() as conn:
         ver = conn.execute("PRAGMA user_version;").fetchone()[0]
-    assert ver == 21
+    assert ver == 23
     assert CockpitRepository(db).list_projects() == []
 
 

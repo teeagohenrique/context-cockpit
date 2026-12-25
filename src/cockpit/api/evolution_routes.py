@@ -74,7 +74,7 @@ def create_evolution_router(
     snapshot_svc = EvolutionSnapshotService(repo)
     signal_svc = OperationalSignalService(repo)
 
-    @router.get("/api/projects/{project_id}/evolution-snapshots")
+    @router.get("/api/projects/{project_id}/evolution-snapshots", dependencies=[Depends(session_manager.require_session)])
     def list_evolution_snapshots(project_id: str) -> list[dict[str, Any]]:
         try:
             snaps = snapshot_svc.list_snapshots(project_id)
@@ -104,7 +104,10 @@ def create_evolution_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return snap.model_dump()
 
-    @router.get("/api/projects/{project_id}/evolution-snapshots/compare")
+    @router.get(
+        "/api/projects/{project_id}/evolution-snapshots/compare",
+        dependencies=[Depends(session_manager.require_session)],
+    )
     def compare_evolution_snapshots(
         project_id: str,
         from_id: str = Query(..., min_length=1),
@@ -120,7 +123,7 @@ def create_evolution_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return comp.model_dump()
 
-    @router.get("/api/projects/{project_id}/signals")
+    @router.get("/api/projects/{project_id}/signals", dependencies=[Depends(session_manager.require_session)])
     def get_project_signals(project_id: str) -> dict[str, Any]:
         try:
             report = signal_svc.analyze_project(project_id)
@@ -154,7 +157,7 @@ def create_evolution_router(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return rec_dec.model_dump()
 
-    @router.get("/api/projects/{project_id}/observability")
+    @router.get("/api/projects/{project_id}/observability", dependencies=[Depends(session_manager.require_session)])
     def get_project_observability(project_id: str) -> dict[str, Any]:
         if repo.get_project(project_id) is None:
             raise HTTPException(

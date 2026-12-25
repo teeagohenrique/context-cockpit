@@ -8,9 +8,9 @@ import threading
 from pathlib import Path
 
 from cockpit.domain.enums import (
+    GovernanceVerdict,
     IntegrationDecisionAction,
     IntegrationStatus,
-    LifecycleState,
     MissionEnvelopeStatus,
 )
 from cockpit.domain.models import (
@@ -25,8 +25,16 @@ from cockpit.harness.win_appcontainer import TerminationState
 from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
 from cockpit.services.mission_envelope import (
     EnvelopeValidationError,
+    MandateDecisionErrorCode,
+    MandateDecisionValidationError,
     normalize_workspace_relpath,
     paths_overlap,
+    validate_decision_record,
+    validate_mandate_decisions,
+)
+from cockpit.services.repo_root_guard import (
+    RepoRootValidationError,
+    resolve_trusted_repo_root,
 )
 from cockpit.services.workspace_isolation import (
     WorkspaceContainmentViolation,
@@ -242,7 +250,9 @@ class WorkspaceIntegrationService:
             raise IntegrationValidationError("decided_by e rationale são obrigatórios.")
 
         execution, _envelope, target_paths, patch_hash = self._validate_execution_and_patch(
-            execution_id, decision_ref=decision_ref
+            execution_id,
+            decision_ref=decision_ref,
+            require_valid_mandate=(action == IntegrationDecisionAction.ACCEPT_AND_APPLY),
         )
         now = utc_now_iso()
 
@@ -499,6 +509,19 @@ class WorkspaceIntegrationService:
             raise IntegrationNotFoundError(
                 f"Integração não encontrada para execução {execution_id!r}."
             )
+
+        validated_repo_root: Path | None = None
+        if repo_root is not None:
+            project = self.repo.get_project(current.project_id)
+            trusted_source_root = project.source_root if project is not None else None
+            try:
+                validated_repo_root = resolve_trusted_repo_root(
+                    trusted_source_root,
+                    str(repo_root),
+                )
+            except RepoRootValidationError as exc:
+                raise IntegrationValidationError(str(exc)) from exc
+
         if current.status not in {IntegrationStatus.APPLYING, IntegrationStatus.APPLY_FAILED}:
             return current, self.repo.list_workspace_integration_events(execution_id)
 
@@ -507,15 +530,15 @@ class WorkspaceIntegrationService:
         proved_unapplied = False
         note = rationale
 
-        if repo_root is not None and repo_root.is_dir() and execution is not None:
+        if validated_repo_root is not None and validated_repo_root.is_dir() and execution is not None:
             try:
                 observed_head = _assert_repo_toplevel_and_no_drift(
-                    repo_root,
+                    validated_repo_root,
                     expected_base_commit_sha=current.expected_base_commit_sha,
                     target_paths=current.target_paths,
                 )
                 check_proc = _run_git(
-                    repo_root,
+                    validated_repo_root,
                     ["apply", "--check", "-"],
                     input_bytes=execution.diff_text.encode("utf-8"),
                 )
@@ -563,6 +586,7 @@ class WorkspaceIntegrationService:
         execution_id: str,
         *,
         decision_ref: str | None,
+        require_valid_mandate: bool = True,
     ) -> tuple[MissionExecutionRecord, MissionEnvelope, list[str], str]:
         execution = self.repo.get_mission_execution(execution_id)
         if execution is None:
@@ -570,6 +594,19 @@ class WorkspaceIntegrationService:
         if execution.final_status != MissionEnvelopeStatus.COMPLETED:
             raise IntegrationConflictError(
                 f"Integração exige execução COMPLETED; atual é {execution.final_status.value!r}."
+            )
+        if execution.self_modified_oracle:
+            raise IntegrationConflictError(
+                "Execução com oráculo comprometido (self_modified_oracle=True) não pode ser integrada."
+            )
+        if execution.governance_verdict != GovernanceVerdict.ALLOW:
+            verdict_val = (
+                execution.governance_verdict.value
+                if execution.governance_verdict is not None
+                else None
+            )
+            raise IntegrationConflictError(
+                f"Integração exige governance_verdict=ALLOW; atual é {verdict_val!r}."
             )
         if execution.termination_state != TerminationState.TERMINATION_CONFIRMED.value:
             raise IntegrationConflictError(
@@ -594,14 +631,28 @@ class WorkspaceIntegrationService:
                 f"Falha de integridade no envelope {envelope.id}; integração bloqueada."
             )
 
-        if decision_ref and decision_ref.strip().startswith("dec_"):
-            dec = self.repo.get_decision(decision_ref.strip())
-            if dec is None:
-                raise IntegrationConflictError(f"Decisão {decision_ref!r} não encontrada.")
-            if dec.project_id != execution.project_id:
-                raise IntegrationConflictError(f"Decisão {decision_ref!r} pertence a outro projeto.")
-            if dec.lifecycle_state != LifecycleState.APPROVED:
-                raise IntegrationConflictError(f"Decisão {decision_ref!r} não está APPROVED.")
+        try:
+            if require_valid_mandate:
+                validate_mandate_decisions(
+                    self.repo,
+                    project_id=execution.project_id,
+                    authorization_ref=envelope.authorization_ref or "",
+                    decision_ids=envelope.decision_ids,
+                )
+            if decision_ref is not None:
+                validate_decision_record(
+                    self.repo,
+                    project_id=execution.project_id,
+                    decision_ref=decision_ref,
+                    label="Decisão",
+                )
+        except MandateDecisionValidationError as exc:
+            if exc.code in {
+                MandateDecisionErrorCode.INVALID_REF,
+                MandateDecisionErrorCode.NOT_FOUND,
+            }:
+                raise IntegrationValidationError(str(exc)) from exc
+            raise IntegrationConflictError(str(exc)) from exc
 
         target_paths = extract_target_paths_from_diff(execution.diff_text)
         allowed_norm = [normalize_workspace_relpath(p) for p in envelope.allowed_write_paths]

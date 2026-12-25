@@ -28,7 +28,9 @@ from __future__ import annotations
 import ctypes
 import os
 import shutil
+import stat
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -80,6 +82,11 @@ WAIT_OBJECT_0 = 0x00000000
 WAIT_TIMEOUT = 0x00000102
 _TERMINATE_WAIT_MS = 3000
 
+TOKEN_QUERY = 0x0008
+TokenIsAppContainer = 29
+TokenCapabilities = 30
+ERROR_INSUFFICIENT_BUFFER = 122
+
 
 class TerminationState(StrEnum):
     """Contrato 3 termination proof states."""
@@ -113,6 +120,9 @@ class ExecutionEvidence:
     network: PhaseStatus = PhaseStatus.NOT_APPLICABLE
     termination: TerminationState = TerminationState.TERMINATION_UNCONFIRMED
     cleanup: PhaseStatus = PhaseStatus.PENDING
+    capability_count: int | None = None
+    token_capability_count: int | None = None
+    token_is_app_container: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +181,21 @@ class AppContainerResult:
         return self.termination_state == TerminationState.TERMINATION_CONFIRMED
 
     @property
+    def capability_count(self) -> int | None:
+        """Return configured ``SECURITY_CAPABILITIES.CapabilityCount`` from ``ExecutionEvidence``."""
+        return self.evidence.capability_count
+
+    @property
+    def token_capability_count(self) -> int | None:
+        """Return inspected ``TOKEN_GROUPS.GroupCount`` from ``ExecutionEvidence``."""
+        return self.evidence.token_capability_count
+
+    @property
+    def token_is_app_container(self) -> bool | None:
+        """Return inspected ``TokenIsAppContainer`` identity from ``ExecutionEvidence``."""
+        return self.evidence.token_is_app_container
+
+    @property
     def succeeded(self) -> bool:
         """Return True only when all phases and termination are confirmed and exit_code == 0."""
         return (
@@ -182,6 +207,8 @@ class AppContainerResult:
             and self.evidence.environment == PhaseStatus.VERIFIED
             and self.evidence.filesystem == PhaseStatus.VERIFIED
             and self.evidence.cleanup == PhaseStatus.VERIFIED
+            and self.evidence.capability_count in (None, 0)
+            and self.evidence.token_capability_count in (None, 0)
             and not self.cleanup_errors
         )
 
@@ -245,6 +272,20 @@ class _SECURITY_CAPABILITIES(ctypes.Structure):
         ("Capabilities", ctypes.c_void_p),
         ("CapabilityCount", wintypes.DWORD),
         ("Reserved", wintypes.DWORD),
+    ]
+
+
+class _SID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("Sid", ctypes.c_void_p),
+        ("Attributes", wintypes.DWORD),
+    ]
+
+
+class _TOKEN_GROUPS(ctypes.Structure):
+    _fields_ = [
+        ("GroupCount", wintypes.DWORD),
+        ("Groups", _SID_AND_ATTRIBUTES * 1),
     ]
 
 
@@ -388,6 +429,268 @@ def _create_inheritable_pipe(kernel32: ctypes.WinDLL) -> tuple[int, int]:
     return int(read_h.value), int(write_h.value)
 
 
+_TRANSIENT_CLEANUP_WINERRORS = frozenset({5, 32, 33, 145})
+_NON_CHMOD_WINERRORS = frozenset({32, 33, 145})
+_CLEANUP_BACKOFF_DELAYS: tuple[float, ...] = (0.05, 0.1, 0.2, 0.4, 0.8)
+_CLEANUP_MAX_WAIT_SECONDS = 2.5
+_JOB_DRAIN_CLEANUP_TIMEOUT_SECONDS = 1.0
+_JOB_DRAIN_CLEANUP_INTERVAL_SECONDS = 0.05
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _is_reparse_point_no_follow(path: str | Path) -> bool:
+    """Return True if ``path`` is a symlink, junction, or Win32 reparse point."""
+    raw = os.fspath(path)
+    if os.path.islink(raw):
+        return True
+    isjunction_fn = getattr(os.path, "isjunction", None)
+    if callable(isjunction_fn) and isjunction_fn(raw):
+        return True
+    try:
+        st = os.lstat(raw)
+    except OSError:
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _verify_contained_regular_or_dir_no_follow(work_root: Path, target: str | Path) -> int | None:
+    """Verify ``target`` is strictly inside ``work_root`` without traversing reparse points.
+
+    Returns ``st_mode`` from a single leaf ``os.lstat`` on success, or ``None`` if rejected.
+    Note: On Windows, ``os.chmod`` lacks ``dir_fd``/``follow_symlinks=False``, so a
+    residual TOCTOU window exists if an external/un-drained process mutates the path
+    between this check and ``os.chmod``; Job Object drain runs prior to cleanup to
+    minimize this window.
+    """
+    root_abs = os.path.abspath(os.fspath(work_root))
+    target_abs = os.path.abspath(os.fspath(target))
+    root_norm = os.path.normcase(root_abs)
+    target_norm = os.path.normcase(target_abs)
+    try:
+        if os.path.commonpath([root_norm, target_norm]) != root_norm:
+            return None
+    except ValueError:
+        return None
+    if target_norm == root_norm:
+        return None
+    if _is_reparse_point_no_follow(root_abs):
+        return None
+
+    rel = os.path.relpath(target_abs, root_abs)
+    parts = Path(rel).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+
+    cur = Path(root_abs)
+    for part in parts[:-1]:
+        cur = cur / part
+        if _is_reparse_point_no_follow(cur):
+            return None
+
+    # Leaf check in a single lstat + islink/isjunction verification
+    if os.path.islink(target_abs):
+        return None
+    isjunction_fn = getattr(os.path, "isjunction", None)
+    if callable(isjunction_fn) and isjunction_fn(target_abs):
+        return None
+    try:
+        st = os.lstat(target_abs)
+    except OSError:
+        return None
+    if getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return None
+    if stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode):
+        return st.st_mode
+    return None
+
+
+def _make_safe_readonly_onexc(work_root: Path) -> Callable[[Callable[..., object], str, BaseException], None]:
+    """Create a ``shutil.rmtree(..., onexc=...)`` handler for read-only entries inside ``work_root``."""
+
+    def _onexc(func: Callable[..., object], path: str, exc: BaseException) -> None:
+        if not isinstance(exc, PermissionError):
+            raise exc
+        if getattr(exc, "winerror", None) in _NON_CHMOD_WINERRORS:
+            raise exc
+        st_mode = _verify_contained_regular_or_dir_no_follow(work_root, path)
+        if st_mode is None:
+            raise exc
+        try:
+            os.chmod(path, st_mode | stat.S_IWUSR)
+        except OSError:
+            raise exc from None
+        func(path)
+
+    return _onexc
+
+
+def _rmtree_with_retry(
+    work_root: Path,
+    *,
+    delays: Sequence[float] = _CLEANUP_BACKOFF_DELAYS,
+    max_wait_seconds: float = _CLEANUP_MAX_WAIT_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    rmtree_fn: Callable[..., None] = shutil.rmtree,
+) -> None:
+    """Remove ``work_root`` with bounded retry/backoff on transient Win32 sharing/lock errors."""
+    if not work_root.exists() and not os.path.lexists(work_root):
+        return
+
+    onexc_handler = _make_safe_readonly_onexc(work_root)
+    if rmtree_fn is shutil.rmtree and sys.version_info < (3, 12):
+        rmtree_kwargs: dict[str, object] = {
+            "onerror": lambda func, path, exc_info: onexc_handler(func, path, exc_info[1])
+        }
+    else:
+        rmtree_kwargs = {"onexc": onexc_handler}
+    start = monotonic_fn()
+    max_attempts = len(delays) + 1
+
+    for attempt in range(max_attempts):
+        try:
+            rmtree_fn(work_root, **rmtree_kwargs)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if winerr not in _TRANSIENT_CLEANUP_WINERRORS or attempt >= len(delays):
+                raise
+            elapsed = monotonic_fn() - start
+            remaining = max_wait_seconds - elapsed
+            if remaining <= 0:
+                raise
+            delay = min(delays[attempt], remaining)
+            if delay > 0:
+                sleep_fn(delay)
+
+
+def _inspect_process_token_capability_count(
+    advapi32: ctypes.WinDLL,
+    kernel32: ctypes.WinDLL,
+    h_process: int,
+) -> int:
+    """Open the suspended child's token and return ``TOKEN_GROUPS.GroupCount``."""
+    h_token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(h_process, TOKEN_QUERY, ctypes.byref(h_token)):
+        raise AppContainerExecutionError(
+            f"OpenProcessToken failed: winerr={ctypes.get_last_error()}"
+        )
+    token_handle = int(h_token.value or 0)
+    if not token_handle:
+        raise AppContainerExecutionError("OpenProcessToken returned null handle")
+    try:
+        ret_len = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(
+            token_handle,
+            TokenCapabilities,
+            None,
+            0,
+            ctypes.byref(ret_len),
+        )
+        last_err = ctypes.get_last_error()
+        if ret_len.value < ctypes.sizeof(wintypes.DWORD):
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenCapabilities) size probe failed: "
+                f"winerr={last_err}, ret_len={ret_len.value}"
+            )
+        buf = ctypes.create_string_buffer(ret_len.value)
+        actual_len = wintypes.DWORD(0)
+        if not advapi32.GetTokenInformation(
+            token_handle,
+            TokenCapabilities,
+            buf,
+            ret_len.value,
+            ctypes.byref(actual_len),
+        ):
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenCapabilities) failed: winerr={ctypes.get_last_error()}"
+            )
+        if actual_len.value < ctypes.sizeof(wintypes.DWORD):
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenCapabilities) returned truncated buffer: "
+                f"{actual_len.value}"
+            )
+        if len(buf) >= ctypes.sizeof(_TOKEN_GROUPS):
+            return int(_TOKEN_GROUPS.from_buffer(buf).GroupCount)
+        return int(wintypes.DWORD.from_buffer(buf).value)
+    finally:
+        _close_handle_safe(kernel32, token_handle)
+
+
+def _inspect_process_token_is_app_container(
+    advapi32: ctypes.WinDLL,
+    kernel32: ctypes.WinDLL,
+    h_process: int,
+) -> bool:
+    """Open the suspended child's token and return its ``TokenIsAppContainer`` identity.
+
+    Enforces the Win32 probe contract: the size probe must return FALSE with
+    ``LastError == ERROR_INSUFFICIENT_BUFFER`` and an exact DWORD
+    ``ReturnLength``. The effective read must return TRUE with an exact DWORD
+    ``ReturnLength`` and a DWORD value of exactly 1. Returns ``True`` only when
+    every condition is satisfied.
+    """
+    h_token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(h_process, TOKEN_QUERY, ctypes.byref(h_token)):
+        raise AppContainerExecutionError(
+            f"OpenProcessToken failed: winerr={ctypes.get_last_error()}"
+        )
+    token_handle = int(h_token.value or 0)
+    if not token_handle:
+        raise AppContainerExecutionError("OpenProcessToken returned null handle")
+    try:
+        ret_len = wintypes.DWORD(0)
+        probe_ok = advapi32.GetTokenInformation(
+            token_handle,
+            TokenIsAppContainer,
+            None,
+            0,
+            ctypes.byref(ret_len),
+        )
+        last_err = ctypes.get_last_error()
+        if (
+            probe_ok
+            or last_err != ERROR_INSUFFICIENT_BUFFER
+            or ret_len.value != ctypes.sizeof(wintypes.DWORD)
+        ):
+            raise AppContainerExecutionError(
+                "GetTokenInformation(TokenIsAppContainer) size probe failed: "
+                f"ok={probe_ok}, winerr={last_err}, ret_len={ret_len.value}, "
+                f"expected_winerr={ERROR_INSUFFICIENT_BUFFER}, "
+                f"expected_ret_len={ctypes.sizeof(wintypes.DWORD)}"
+            )
+        buf = ctypes.create_string_buffer(ret_len.value)
+        actual_len = wintypes.DWORD(0)
+        if not advapi32.GetTokenInformation(
+            token_handle,
+            TokenIsAppContainer,
+            buf,
+            ret_len.value,
+            ctypes.byref(actual_len),
+        ):
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenIsAppContainer) failed: winerr={ctypes.get_last_error()}"
+            )
+        if actual_len.value != ctypes.sizeof(wintypes.DWORD):
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenIsAppContainer) returned unexpected length: "
+                f"actual_len={actual_len.value}, "
+                f"expected={ctypes.sizeof(wintypes.DWORD)}"
+            )
+        app_container_value = int(wintypes.DWORD.from_buffer(buf).value)
+        if app_container_value != 1:
+            raise AppContainerExecutionError(
+                f"GetTokenInformation(TokenIsAppContainer) returned unexpected value: "
+                f"value={app_container_value}, expected=1"
+            )
+        return True
+    finally:
+        _close_handle_safe(kernel32, token_handle)
+
+
 def _poll_job_drained(
     kernel32: ctypes.WinDLL,
     h_job: int,
@@ -473,6 +776,10 @@ def run_python_in_appcontainer(
     stderr_write: int | None = None
     h_process: int | None = None
     h_thread: int | None = None
+    process_started = False
+    job_drained = False
+    pipes_drained = False
+    post_term_drain_attempted = False
     cleanup_errors: list[str] = []
 
     exit_code: int | None = None
@@ -488,6 +795,9 @@ def run_python_in_appcontainer(
     fs_status = PhaseStatus.PENDING
     cleanup_status = PhaseStatus.PENDING
 
+    configured_cap_count: int | None = None
+    token_cap_count: int | None = None
+    token_is_app_container_value: bool | None = None
     try:
         # 2. Create 0-capability AppContainer profile.
         hr = userenv.CreateAppContainerProfile(
@@ -664,6 +974,7 @@ def run_python_in_appcontainer(
 
         h_process = int(pi.hProcess)
         h_thread = int(pi.hThread)
+        process_started = True
 
         _close_handle_safe(kernel32, stdout_write)
         stdout_write = None
@@ -679,6 +990,54 @@ def run_python_in_appcontainer(
                 f"AssignProcessToJobObject failed: winerr={ctypes.get_last_error()}"
             )
         creation_status = PhaseStatus.VERIFIED
+
+        # 7b. Verify configured and real kernel token capabilities while suspended.
+        configured_cap_count = int(sec_caps.CapabilityCount)
+        if configured_cap_count != 0 or sec_caps.Capabilities is not None:
+            if not kernel32.TerminateJobObject(h_job, 1):
+                kernel32.TerminateProcess(h_process, 1)
+            kernel32.WaitForSingleObject(h_process, _TERMINATE_WAIT_MS)
+            identity_status = PhaseStatus.FAILED
+            raise AppContainerExecutionError(
+                f"LOCAL_ONLY requires 0 capabilities; configured={configured_cap_count}"
+            )
+        try:
+            token_cap_count = _inspect_process_token_capability_count(
+                advapi32, kernel32, h_process
+            )
+        except Exception:
+            if not kernel32.TerminateJobObject(h_job, 1):
+                kernel32.TerminateProcess(h_process, 1)
+            kernel32.WaitForSingleObject(h_process, _TERMINATE_WAIT_MS)
+            identity_status = PhaseStatus.FAILED
+            raise
+        if token_cap_count != 0:
+            if not kernel32.TerminateJobObject(h_job, 1):
+                kernel32.TerminateProcess(h_process, 1)
+            kernel32.WaitForSingleObject(h_process, _TERMINATE_WAIT_MS)
+            identity_status = PhaseStatus.FAILED
+            raise AppContainerExecutionError(
+                f"LOCAL_ONLY AppContainer token has non-zero capabilities: {token_cap_count}"
+            )
+
+        try:
+            token_is_app_container_value = _inspect_process_token_is_app_container(
+                advapi32, kernel32, h_process
+            )
+        except Exception:
+            if not kernel32.TerminateJobObject(h_job, 1):
+                kernel32.TerminateProcess(h_process, 1)
+            kernel32.WaitForSingleObject(h_process, _TERMINATE_WAIT_MS)
+            identity_status = PhaseStatus.FAILED
+            raise
+        if not token_is_app_container_value:
+            if not kernel32.TerminateJobObject(h_job, 1):
+                kernel32.TerminateProcess(h_process, 1)
+            kernel32.WaitForSingleObject(h_process, _TERMINATE_WAIT_MS)
+            identity_status = PhaseStatus.FAILED
+            raise AppContainerExecutionError(
+                "LOCAL_ONLY AppContainer token identity not confirmed: TokenIsAppContainer != 1"
+            )
 
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
@@ -734,14 +1093,34 @@ def run_python_in_appcontainer(
         _close_handle_safe(kernel32, h_process)
         h_process = None
 
-        job_drained = _poll_job_drained(
-            kernel32,
-            h_job,
-            poll_interval_seconds=config.poll_interval_seconds,
-            poll_timeout_seconds=config.poll_timeout_seconds,
-        )
+        try:
+            job_drained = bool(
+                _poll_job_drained(
+                    kernel32,
+                    h_job,
+                    poll_interval_seconds=config.poll_interval_seconds,
+                    poll_timeout_seconds=config.poll_timeout_seconds,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            cleanup_errors.append(f"poll_job_drained error: {exc}")
+            job_drained = False
+
         if not job_drained:
             kernel32.TerminateJobObject(h_job, 1)
+            post_term_drain_attempted = True
+            try:
+                job_drained = bool(
+                    _poll_job_drained(
+                        kernel32,
+                        h_job,
+                        poll_interval_seconds=_JOB_DRAIN_CLEANUP_INTERVAL_SECONDS,
+                        poll_timeout_seconds=_JOB_DRAIN_CLEANUP_TIMEOUT_SECONDS,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"post_terminate poll_job_drained error: {exc}")
+                job_drained = False
 
         termination_state = (
             TerminationState.TERMINATION_CONFIRMED
@@ -768,6 +1147,9 @@ def run_python_in_appcontainer(
                     network=PhaseStatus.NOT_APPLICABLE,
                     termination=termination_state,
                     cleanup=PhaseStatus.PENDING,
+                    capability_count=configured_cap_count,
+                    token_capability_count=token_cap_count,
+                    token_is_app_container=token_is_app_container_value,
                 ),
                 cleanup_errors=(),
                 profile_name=profile_name,
@@ -782,6 +1164,32 @@ def run_python_in_appcontainer(
         _close_handle_safe(kernel32, stderr_write)
         _close_handle_safe(kernel32, stdout_read)
         _close_handle_safe(kernel32, stderr_read)
+        if h_job is not None and process_started and not job_drained and not post_term_drain_attempted:
+            post_term_drain_attempted = True
+            try:
+                if not kernel32.TerminateJobObject(h_job, 1):
+                    cleanup_errors.append(
+                        f"TerminateJobObject failed in cleanup: winerr={ctypes.get_last_error()}"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"TerminateJobObject error in cleanup: {exc}")
+            try:
+                job_drained = bool(
+                    _poll_job_drained(
+                        kernel32,
+                        h_job,
+                        poll_interval_seconds=_JOB_DRAIN_CLEANUP_INTERVAL_SECONDS,
+                        poll_timeout_seconds=_JOB_DRAIN_CLEANUP_TIMEOUT_SECONDS,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"poll_job_drained error in cleanup: {exc}")
+                job_drained = False
+            termination_state = (
+                TerminationState.TERMINATION_CONFIRMED
+                if (job_drained and pipes_drained)
+                else TerminationState.TERMINATION_UNCONFIRMED
+            )
         _close_handle_safe(kernel32, h_job)
 
         if attr_initialized and attr_buf is not None:
@@ -798,11 +1206,19 @@ def run_python_in_appcontainer(
         except Exception as exc:  # noqa: BLE001
             cleanup_errors.append(f"DeleteAppContainerProfile error: {exc}")
 
-        if work_root.exists():
-            try:
-                shutil.rmtree(work_root)
-            except OSError as exc:
-                cleanup_errors.append(f"rmtree({work_root}) error: {exc}")
+        cleanup_allowed = (not process_started) or (
+            termination_state == TerminationState.TERMINATION_CONFIRMED
+        )
+        if work_root.exists() or os.path.lexists(work_root):
+            if not cleanup_allowed:
+                cleanup_errors.append(
+                    f"skipped rmtree({work_root}): termination unconfirmed"
+                )
+            else:
+                try:
+                    _rmtree_with_retry(work_root)
+                except OSError as exc:
+                    cleanup_errors.append(f"rmtree({work_root}) error: {exc}")
 
         cleanup_status = PhaseStatus.FAILED if cleanup_errors else PhaseStatus.VERIFIED
 
@@ -821,6 +1237,9 @@ def run_python_in_appcontainer(
             network=PhaseStatus.NOT_APPLICABLE,
             termination=termination_state,
             cleanup=cleanup_status,
+            capability_count=configured_cap_count,
+            token_capability_count=token_cap_count,
+            token_is_app_container=token_is_app_container_value,
         ),
         cleanup_errors=tuple(cleanup_errors),
         profile_name=profile_name,

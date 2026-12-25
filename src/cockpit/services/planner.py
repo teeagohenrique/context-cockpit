@@ -257,6 +257,7 @@ class ControlledPlannerService:
                 required_checks=list(step.required_checks),
                 expected_evidence=list(step.expected_evidence),
                 stop_conditions=list(step.stop_conditions),
+                execution_policy_id="local_only",
                 status=MissionEnvelopeStatus.DRAFT,
                 authorized_by=None,
                 authorized_at=None,

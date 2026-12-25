@@ -341,6 +341,11 @@ class AgentProposalService:
         ctx_text = self._build_compiled_context(envelope, compiled_context)
         context_hash = compute_content_hash(ctx_text)
 
+        active_policy = egress_policy or self.egress_policy
+        if active_policy is None and not self.allow_unverified_test_adapter:
+            active_policy = EgressPolicy(mode=EgressMode.LOCAL_ONLY)
+        eff_egress_mode = active_policy.mode.value if active_policy is not None else None
+
         req = AgentProposalRequest(
             project_id=envelope.project_id,
             mission_id=envelope.mission_id,
@@ -358,6 +363,7 @@ class AgentProposalService:
             operation=operation,
             authorization_ref=authorization_ref,
             expected_package_hash=expected_package_hash,
+            egress_mode=eff_egress_mode,
             timeout_seconds=timeout_seconds,
             repo_root=repo_root,
         )
@@ -366,15 +372,11 @@ class AgentProposalService:
         started_at = utc_now_iso()
         started_ns = time.monotonic_ns()
 
-        active_policy = egress_policy or self.egress_policy
-        if active_policy is None and not self.allow_unverified_test_adapter:
-            active_policy = EgressPolicy(mode=EgressMode.LOCAL_ONLY)
         ws_cleanup_root: Path | None = None
         policy_dec: EgressDecision | None = None
         sealed_dec: EgressDecision | None = None
         eff_provider = provider.strip()
         eff_model = model.strip()
-        eff_egress_mode = active_policy.mode.value if active_policy is not None else None
         fallback_adapter_name = (
             getattr(self.adapter, "adapter_name", None) or type(self.adapter).__name__
         )
