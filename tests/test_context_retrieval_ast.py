@@ -399,7 +399,7 @@ def test_windows_case_insensitive_deduplication_preserves_original_path(
     (repo / "src").mkdir(parents=True)
     (repo / "src" / "Mod.py").write_text("def target():\n    return 1\n", encoding="utf-8")
 
-    monkeypatch.setattr(ast_mod.os, "name", "nt")
+    monkeypatch.setattr(ast_mod, "_is_case_insensitive_fs", lambda: True)
     signals = extract_task_signals("Checar `target` em `src/Mod.py` e `src/mod.py`.")
     rep = retrieve_python_ast_context(
         repo_root=repo,

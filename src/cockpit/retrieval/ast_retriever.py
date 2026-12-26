@@ -146,9 +146,14 @@ def _is_sensitive_relpath(rel_path: str) -> bool:
     return any(fnmatch.fnmatch(filename, pat) for pat in _SENSITIVE_FILE_PATTERNS)
 
 
+def _is_case_insensitive_fs() -> bool:
+    """Indica se o sistema de arquivos atual é case-insensitive (Windows)."""
+    return os.name == "nt"
+
+
 def _dedup_key(rel_path: str) -> str:
     """Normaliza chave de deduplicação respeitando semântica case-insensitive no Windows."""
-    return rel_path.casefold() if os.name == "nt" else rel_path
+    return rel_path.casefold() if _is_case_insensitive_fs() else rel_path
 
 
 def _check_lexical_scope(rel_path: str, scope: RetrievalScope) -> SkippedEntry | None:
