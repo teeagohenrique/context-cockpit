@@ -804,26 +804,27 @@ class AgentProposalService:
         persisted_attempt = record_proposal_attempt(self.repo.db, attempt_record)
         assert persisted_attempt.attempt_number is not None
 
-        evidence_notes = canonical_json(
-            {
-                "attempt_id": attempt_id,
-                "trace_id": effective_trace_id,
-                "attempt_number": persisted_attempt.attempt_number,
-                "mission_id": envelope.mission_id,
-                "envelope_id": envelope.id,
-                "envelope_hash": expected_hash,
-                "request_hash": request_hash,
-                "context_hash": context_hash,
-                "output_hash": output_hash,
-                "proposal_valid": proposal_valid,
-                "resolution_kind": resolution_kind.value,
-                "verified_automatically": verified,
-                "unverified_checks": unverified,
-                "policy_exceptions": policy_exceptions,
-                "technical_errors": technical_errors,
-                "next_authorized_effect": next_effect.model_dump(mode="json"),
-            }
-        )
+        evidence_payload: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "trace_id": effective_trace_id,
+            "attempt_number": persisted_attempt.attempt_number,
+            "mission_id": envelope.mission_id,
+            "envelope_id": envelope.id,
+            "envelope_hash": expected_hash,
+            "request_hash": request_hash,
+            "context_hash": context_hash,
+            "output_hash": output_hash,
+            "proposal_valid": proposal_valid,
+            "resolution_kind": resolution_kind.value,
+            "verified_automatically": verified,
+            "unverified_checks": unverified,
+            "policy_exceptions": policy_exceptions,
+            "technical_errors": technical_errors,
+            "next_authorized_effect": next_effect.model_dump(mode="json"),
+        }
+        if envelope.package_id:
+            evidence_payload["package_id"] = envelope.package_id
+        evidence_notes = canonical_json(evidence_payload)
         ev = self.repo.create_evidence(
             Evidence(
                 project_id=envelope.project_id,

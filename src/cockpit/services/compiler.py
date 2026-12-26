@@ -10,6 +10,7 @@ from cockpit.domain.enums import (
     BlockingCode,
     ContextItemType,
     ContextRelationType,
+    ExternalCandidateType,
     IncludedLevel,
     LifecycleState,
     ReasonCode,
@@ -704,7 +705,11 @@ class ContextCompiler:
                     eligible_external.append(ext)
 
             eligible_external.sort(
-                key=lambda c: (0 if c.validity_state == ValidityState.CURRENT else 1, c.candidate_id)
+                key=lambda c: (
+                    0 if c.entity_type == ExternalCandidateType.FAILURE_DELTA else 1,
+                    0 if c.validity_state == ValidityState.CURRENT else 1,
+                    c.candidate_id,
+                )
             )
             ext_section_header_tokens = self.estimator.count(
                 "\n## Evidências Externas Selecionadas\n"
@@ -770,7 +775,11 @@ class ContextCompiler:
                 for c in candidates
                 if c.decision == SelectionDecision.EXCLUDED
                 and (
-                    c.entity_type == "external_evidence"
+                    (
+                        c.entity_type == "external_evidence"
+                        and external_by_id[c.entity_id].entity_type
+                        != ExternalCandidateType.FAILURE_DELTA
+                    )
                     or (
                         c.reason_code == ReasonCode.EXCLUDED_BUDGET
                         and c.entity_type in ("context_item", "decision", "skill")
@@ -781,20 +790,23 @@ class ContextCompiler:
             total_eligible_pointer_tokens = 0
             for ext in eligible_external:
                 item_cost = estimate_external_candidate(self.estimator, ext)
-                ptr_cost = self.estimator.count(
-                    format_recoverable_pointer_line(
-                        RecoverablePointer(
-                            entity_type="external_evidence",
-                            entity_id=ext.candidate_id,
-                            locator=ext.locator,
-                            reason_code=ReasonCode.EXCLUDED_BUDGET.value,
-                            estimated_tokens=item_cost,
-                            retrieval_ref=f"external://{ext.locator}",
-                            validity_state=ext.validity_state,
-                        ).to_dict()
+                if ext.entity_type == ExternalCandidateType.FAILURE_DELTA:
+                    ptr_cost = 0
+                else:
+                    ptr_cost = self.estimator.count(
+                        format_recoverable_pointer_line(
+                            RecoverablePointer(
+                                entity_type="external_evidence",
+                                entity_id=ext.candidate_id,
+                                locator=ext.locator,
+                                reason_code=ReasonCode.EXCLUDED_BUDGET.value,
+                                estimated_tokens=item_cost,
+                                retrieval_ref=f"external://{ext.locator}",
+                                validity_state=ext.validity_state,
+                            ).to_dict()
+                        )
+                        + "\n"
                     )
-                    + "\n"
-                )
                 total_eligible_pointer_tokens += ptr_cost
                 eligible_costs.append((ext, item_cost, ptr_cost))
 
@@ -821,6 +833,25 @@ class ContextCompiler:
                             origin=ext.origin,
                         )
                     )
+                elif ext.entity_type == ExternalCandidateType.FAILURE_DELTA:
+                    included_external_candidates.append(ext)
+                    candidates.append(
+                        CompilationCandidate(
+                            entity_type="external_evidence",
+                            entity_id=ext.candidate_id,
+                            title=ext.locator,
+                            decision=SelectionDecision.INCLUDED,
+                            included_level=IncludedLevel.FULL,
+                            reason_code=ReasonCode.DIRECTLY_RELEVANT,
+                            reason_text="FAILURE_DELTA obrigatório preservado; orçamento excedido (OVER_BUDGET).",
+                            estimated_tokens=item_cost,
+                            origin=ext.origin,
+                        )
+                    )
+                    add_blocker(
+                        BlockingCode.OVER_BUDGET,
+                        f"FAILURE_DELTA obrigatório ({ext.candidate_id}) excede o orçamento disponível ({budget_limit}).",
+                    )
                 else:
                     candidates.append(
                         CompilationCandidate(
@@ -842,7 +873,7 @@ class ContextCompiler:
                 continue
             if cand.entity_type == "external_evidence":
                 ext = external_by_id.get(cand.entity_id)
-                if ext is None:
+                if ext is None or ext.entity_type == ExternalCandidateType.FAILURE_DELTA:
                     continue
                 recoverable_pointers.append(
                     RecoverablePointer(

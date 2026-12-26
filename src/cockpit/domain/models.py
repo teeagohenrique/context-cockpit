@@ -22,6 +22,7 @@ from cockpit.domain.enums import (
     EvidenceRelationType,
     EvidenceSourceType,
     ExternalCandidateType,
+    FailureClass,
     GoalPlanStatus,
     GovernanceVerdict,
     IncludedLevel,
@@ -37,6 +38,7 @@ from cockpit.domain.enums import (
     ReasonCode,
     RecommendationActionKind,
     RecommendationDecisionType,
+    RecommendedContextAction,
     ResourceAuthorizationState,
     RouteType,
     SelectionDecision,
@@ -1424,3 +1426,78 @@ def compute_institutional_pointer_hash(entity_type: str, entity: Any) -> str:
     else:
         raise ValueError(f"entity_type institucional não suportado: {entity_type!r}")
     return compute_content_hash(payload)
+
+
+class FailureDeltaRecord(BaseModel):
+    """Diagnóstico estruturado, imutável e determinístico de falha por tentativa (Fatia 4.3b)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["1.0"] = "1.0"
+    attempt_id: str
+    mission_id: str
+    envelope_id: str
+    package_id: str | None = None
+    compilation_fingerprint: str | None = None
+    base_commit_sha: str | None = None
+    failure_class: FailureClass
+    failure_code: str | None = None
+    evidence_refs: tuple[str, ...] = ()
+    observed_signals: tuple[str, ...] = ()
+    recommended_pointer_ids: tuple[str, ...] = ()
+    recommended_action: RecommendedContextAction
+    provenance: str
+    created_at: str
+
+    @field_validator("attempt_id", "mission_id", "envelope_id", "provenance", "created_at", mode="before")
+    @classmethod
+    def _validate_required_non_empty(cls, v: Any, info: Any) -> str:
+        cleaned = _require_non_empty_str(v, info.field_name)
+        if info.field_name in {"attempt_id", "mission_id", "envelope_id"} and (
+            "\r" in cleaned or "\n" in cleaned
+        ):
+            raise ValueError(f"{info.field_name} não pode conter quebras de linha.")
+        return cleaned
+
+    @field_validator(
+        "package_id", "compilation_fingerprint", "base_commit_sha", "failure_code", mode="before"
+    )
+    @classmethod
+    def _validate_optional_non_empty(cls, v: Any, info: Any) -> str | None:
+        if v is None:
+            return None
+        cleaned = _require_non_empty_str(v, info.field_name)
+        if info.field_name in {"package_id", "compilation_fingerprint", "base_commit_sha"} and (
+            "\r" in cleaned or "\n" in cleaned
+        ):
+            raise ValueError(f"{info.field_name} não pode conter quebras de linha.")
+        return cleaned
+
+    @field_validator(
+        "evidence_refs", "observed_signals", "recommended_pointer_ids", mode="before"
+    )
+    @classmethod
+    def _validate_str_tuple(cls, v: Any, info: Any) -> tuple[str, ...]:
+        if isinstance(v, (str, bytes)) or not isinstance(v, (tuple, list)):
+            raise ValueError(f"{info.field_name} deve ser tupla ou lista de strings não vazias.")
+        return tuple(_require_non_empty_str(item, f"{info.field_name}[]") for item in v)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Retorna representação determinística serializável do delta de falha."""
+        return {
+            "schema_version": self.schema_version,
+            "attempt_id": self.attempt_id,
+            "mission_id": self.mission_id,
+            "envelope_id": self.envelope_id,
+            "package_id": self.package_id,
+            "compilation_fingerprint": self.compilation_fingerprint,
+            "base_commit_sha": self.base_commit_sha,
+            "failure_class": self.failure_class.value,
+            "failure_code": self.failure_code,
+            "evidence_refs": list(self.evidence_refs),
+            "observed_signals": list(self.observed_signals),
+            "recommended_pointer_ids": list(self.recommended_pointer_ids),
+            "recommended_action": self.recommended_action.value,
+            "provenance": self.provenance,
+            "created_at": self.created_at,
+        }
