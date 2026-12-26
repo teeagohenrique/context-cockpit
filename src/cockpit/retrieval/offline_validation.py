@@ -491,7 +491,9 @@ def _init_git_fixture_repo(repo_dir: Path) -> None:
     )
     # Diretório proibido DENTRO do escopo permitido
     (repo_dir / "src" / "pkg" / "forbidden_sub" / "internal.py").write_text(
-        "SECRET_INTERNAL = 'forbidden'\n",
+        "SECRET_INTERNAL = 'forbidden'\n\n"
+        "def hidden_internal() -> str:\n"
+        "    return 'forbidden'\n",
         encoding="utf-8",
         newline="\n",
     )
@@ -538,7 +540,7 @@ def _run_scenario_2_ast_retriever(work_dir: Path) -> tuple[Scenario2Report, int]
                 "src/pkg/forbidden_sub/internal.py",
                 "src/pkg/leaky.py",
             ),
-            symbol_names=("Calculator", "compute_total"),
+            symbol_names=("Calculator", "compute_total", "hidden_internal"),
         ),
         scope=RetrievalScope(
             allowed_read_paths=("src/pkg",),
