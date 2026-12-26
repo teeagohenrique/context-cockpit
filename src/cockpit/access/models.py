@@ -43,6 +43,7 @@ class AccessPurpose(StrEnum):
     ENVELOPE_STATE_READ = "envelope_state_read"
     GOVERNED_KNOWLEDGE_READ = "governed_knowledge_read"
     COMPILED_CONTEXT_READ = "compiled_context_read"
+    CONTEXT_POINTER_RESOLVE = "context_pointer_resolve"
 
 
 class AuditEventType(StrEnum):

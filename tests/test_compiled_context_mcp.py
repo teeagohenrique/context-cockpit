@@ -1068,3 +1068,553 @@ def test_pragma_user_version_permanece_21(tmp_path: Path) -> None:
         row = conn.execute("PRAGMA user_version").fetchone()
     assert row is not None
     assert row[0] == 23
+
+
+def test_resolve_context_pointer_institutional_and_external_via_di(tmp_path: Path) -> None:
+    from cockpit.domain.enums import PointerResolutionStatus, ValidityState
+    from cockpit.domain.models import ExternalCandidateType, ExternalContextCandidate
+    from cockpit.domain.security import compute_content_hash
+    from cockpit.mcp.server import MCP_TOOLS
+    from cockpit.retrieval import RetrievalScope, resolve_external_pointer
+
+    assert any(t["name"] == "resolve_context_pointer" for t in MCP_TOOLS)
+
+    repo_dir = tmp_path / "workspace"
+    (repo_dir / "src").mkdir(parents=True)
+    ext_file = repo_dir / "src" / "extra.py"
+    ext_code = "def helper():\n    return 'helper-ok'\n"
+    ext_file.write_text(ext_code, encoding="utf-8", newline="\n")
+
+    db = Database(tmp_path / "ptr_mcp.db")
+    repo = CockpitRepository(db)
+    creds = CredentialStore(db)
+    audit = AuditStore(db)
+    env_svc = MissionEnvelopeService(repo)
+
+    captured_kwargs: list[dict[str, Any]] = []
+
+    def _di_resolver(**kwargs: Any) -> Any:
+        captured_kwargs.append(kwargs)
+        return resolve_external_pointer(
+            kwargs["pointer"],
+            source_root=kwargs["source_root"],
+            scope=RetrievalScope(
+                allowed_read_paths=kwargs["allowed_read_paths"],
+                forbidden_paths=kwargs["forbidden_paths"],
+            ),
+        )
+
+    ga = GovernedAccessLayer(
+        repo=repo,
+        db=db,
+        credential_store=creds,
+        audit_store=audit,
+        envelope_service=env_svc,
+        external_pointer_resolver=_di_resolver,
+    )
+
+    project = repo.create_project(
+        Project(
+            name="Proj Ptr",
+            north_star="Resolver ponteiros",
+            source_root=str(repo_dir),
+        )
+    )
+    stage = repo.create_stage(
+        Stage(project_id=project.id, title="S1", objective="Testar ponteiro", scope=["src"])
+    )
+    item_req = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.CONSTRAINT,
+            title="Regra fixa",
+            payload={"rule": "mandatory"},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    item_opt = repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.NARRATIVE_SUMMARY,
+            title="Resumo opcional grande",
+            payload={"detail": "D" * 1200},
+            lifecycle_state=LifecycleState.APPROVED,
+            verification_state=VerificationState.VERIFIED,
+            mandatory=False,
+        )
+    )
+    ext_cand = ExternalContextCandidate(
+        candidate_id="ast:ext_helper",
+        entity_type=ExternalCandidateType.CODE_SYMBOL,
+        locator="src/extra.py:1-2#helper",
+        origin="ast_retriever",
+        content=ext_code.strip(),
+        estimated_tokens=12,
+        content_hash=compute_content_hash(ext_code.strip()),
+        file_hash=compute_content_hash(ext_code),
+        commit_sha="a" * 40,
+        validity_state=ValidityState.CURRENT,
+        untrusted=True,
+    )
+
+    compiler = ContextCompiler(repo)
+    # Orçamento justo para excluir item_opt e ext_cand com RecoverablePointer
+    res = compiler.compile_route(
+        stage.id,
+        RouteType.FOCUS,
+        budget_limit=300,
+        external_candidates=(ext_cand,),
+    )
+    ptr_ids = {p.entity_id for p in res.recoverable_pointers}
+    assert item_opt.id in ptr_ids
+    assert "ast:ext_helper" in ptr_ids
+    assert any(
+        p.entity_id == item_opt.id
+        and p.retrieval_ref == f"mcp://resolve_context_pointer?entity_type=context_item&entity_id={item_opt.id}"
+        for p in res.recoverable_pointers
+    )
+
+    pkg = Package(
+        stage_id=stage.id,
+        version=1,
+        route=RouteType.FOCUS,
+        schema_version=res.snapshot["schema_version"],
+        compiler_version=res.snapshot["compiler_version"],
+        budget_limit=300,
+        fixed_tokens=res.fixed_tokens,
+        required_tokens=res.required_tokens,
+        estimated_tokens=res.estimated_tokens,
+        estimator=res.estimator,
+        precision=PrecisionType.ESTIMATED,
+        status=PackageStatus.APPROVED,
+        snapshot=res.snapshot,
+        markdown_render=res.markdown_render,
+        content_hash=res.content_hash,
+        approved_by="human",
+        approved_at="2026-12-26T00:00:00Z",
+    )
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO packages (
+                id, stage_id, version, route, schema_version, compiler_version,
+                budget_limit, fixed_tokens, required_tokens, estimated_tokens,
+                estimator, precision, status, snapshot_json, markdown_render,
+                content_hash, approved_by, approved_at, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                pkg.id,
+                pkg.stage_id,
+                pkg.version,
+                pkg.route.value,
+                pkg.schema_version,
+                pkg.compiler_version,
+                pkg.budget_limit,
+                pkg.fixed_tokens,
+                pkg.required_tokens,
+                pkg.estimated_tokens,
+                pkg.estimator,
+                pkg.precision.value,
+                pkg.status.value,
+                json.dumps(pkg.snapshot, sort_keys=True, ensure_ascii=False),
+                pkg.markdown_render,
+                pkg.content_hash,
+                pkg.approved_by,
+                pkg.approved_at,
+                pkg.created_at,
+            ),
+        )
+    dec_auth = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Autorizar ponteiro",
+            rationale="Teste MCP",
+            scope=["src"],
+            lifecycle_state=LifecycleState.APPROVED,
+            verification_state=VerificationState.VERIFIED,
+            author="human",
+            approved_at="2026-12-26T00:00:00Z",
+        )
+    )
+    env = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="goal_ptr",
+        objective="Resolver ponteiros",
+        base_ref="HEAD",
+        package_id=pkg.id,
+        context_hash=pkg.content_hash,
+        acceptance_criteria=["ok"],
+        allowed_read_paths=["src"],
+    )
+    env = env_svc.validate_envelope(env.id)
+    env = env_svc.authorize_envelope(
+        env.id,
+        authorization_ref=dec_auth.id,
+        authorized_by="human",
+    )
+
+    token = _issue_cc_token(
+        creds,
+        project.id,
+        purposes=[AccessPurpose.CONTEXT_POINTER_RESOLVE.value],
+        tools=["resolve_context_pointer"],
+    )
+
+    # 1. Resolução institucional CURRENT
+    d_inst = ga.resolve_context_pointer(
+        raw_token=token,
+        project_id=project.id,
+        package_id=pkg.id,
+        entity_id=item_opt.id,
+        request_id="req_inst_1",
+    )
+    assert d_inst.allowed is True
+    assert d_inst.data["status"] == PointerResolutionStatus.RESOLVED_CURRENT.value
+    assert d_inst.data["untrusted"] is True
+    assert item_req.id not in d_inst.data["content"]
+
+    # 2. Alterar item institucional -> RESOLVED_STALE com content=None
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE context_items SET title = 'Alterado' WHERE id = ?",
+            (item_opt.id,),
+        )
+    d_inst_stale = ga.resolve_context_pointer(
+        raw_token=token,
+        project_id=project.id,
+        package_id=pkg.id,
+        entity_id=item_opt.id,
+        request_id="req_inst_2",
+    )
+    assert d_inst_stale.allowed is True
+    assert d_inst_stale.data["status"] == PointerResolutionStatus.RESOLVED_STALE.value
+    assert d_inst_stale.data["content"] is None
+
+    # 3. Resolução externa exige envelope_id; sem envelope_id -> denied_or_not_found
+    d_no_env = ga.resolve_context_pointer(
+        raw_token=token,
+        project_id=project.id,
+        package_id=pkg.id,
+        entity_id="ast:ext_helper",
+        request_id="req_ext_no_env",
+    )
+    assert d_no_env.allowed is False
+    assert d_no_env.reason_code == PointerResolutionStatus.DENIED_OR_NOT_FOUND.value
+
+    # 4. Resolução externa com envelope_id válido -> passa apenas contexto limitado ao callback
+    d_ext = ga.resolve_context_pointer(
+        raw_token=token,
+        project_id=project.id,
+        package_id=pkg.id,
+        entity_id="ast:ext_helper",
+        envelope_id=env.id,
+        request_id="req_ext_ok",
+    )
+    assert d_ext.allowed is True
+    assert d_ext.data["status"] in (
+        PointerResolutionStatus.RESOLVED_UNKNOWN.value,
+        PointerResolutionStatus.RESOLVED_STALE.value,
+    )
+    assert len(captured_kwargs) == 1
+    assert set(captured_kwargs[0].keys()) == {
+        "pointer",
+        "source_root",
+        "allowed_read_paths",
+        "forbidden_paths",
+        "max_bytes",
+        "max_tokens",
+    }
+
+    # 5. Ponteiro forjado / inexistente -> resposta uniforme denied_or_not_found
+    d_forged = ga.resolve_context_pointer(
+        raw_token=token,
+        project_id=project.id,
+        package_id=pkg.id,
+        entity_id="forged:123",
+        envelope_id=env.id,
+        request_id="req_forged",
+    )
+    assert d_forged.allowed is False
+    assert d_forged.reason_code == PointerResolutionStatus.DENIED_OR_NOT_FOUND.value
+    assert d_forged.data is None
+
+    # 6. Auditoria append-only registrada
+    events = audit.list_events(project_id=project.id)
+    assert any(e.tool == "resolve_context_pointer" for e in events)
+
+
+def test_resolve_context_pointer_decision_skill_execution_bound_and_mcp_dispatch(
+    tmp_path: Path,
+) -> None:
+    from cockpit.access.models import GrantScope
+    from cockpit.domain.enums import PointerResolutionStatus, ValidityState
+    from cockpit.domain.models import ExternalCandidateType, ExternalContextCandidate
+    from cockpit.domain.security import compute_content_hash
+    from cockpit.mcp.server import _build_tool_handlers
+
+    db = Database(tmp_path / "ptr_inst_extra.db")
+    repo = CockpitRepository(db)
+    creds = CredentialStore(db)
+    audit = AuditStore(db)
+    env_svc = MissionEnvelopeService(repo)
+    ga = GovernedAccessLayer(
+        repo=repo,
+        db=db,
+        credential_store=creds,
+        audit_store=audit,
+        envelope_service=env_svc,
+    )
+
+    project = repo.create_project(
+        Project(name="Proj Inst", north_star="Decision e Skill")
+    )
+    stage = repo.create_stage(
+        Stage(project_id=project.id, title="S1", objective="Testar decision e skill", scope=["api"])
+    )
+    repo.create_context_item(
+        ContextItem(
+            project_id=project.id,
+            stage_id=stage.id,
+            item_type=ContextItemType.CONSTRAINT,
+            title="Regra fixa",
+            payload={"rule": "mandatory"},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    dec_opt = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Decisão opcional grande: " + ("X" * 1200),
+            rationale="Justificativa",
+            scope=["other"],
+            lifecycle_state=LifecycleState.APPROVED,
+            verification_state=VerificationState.VERIFIED,
+            author="human",
+            approved_at="2026-12-26T00:00:00Z",
+        )
+    )
+    skill_opt = repo.create_skill(
+        Skill(
+            name="opt-skill",
+            description="Skill opcional grande " + ("D" * 900),
+            body_markdown="CORPO " + ("S" * 1200),
+            resources=[],
+            tags=["api"],
+            repo_url="https://example.com/skills",
+            skill_path="skills/opt-skill/SKILL.md",
+            commit_sha="abc1234",
+            license="MIT",
+            review_state=LifecycleState.APPROVED,
+        )
+    )
+    repo.set_project_skill(
+        ProjectSkill(project_id=project.id, skill_id=skill_opt.id, enabled=True, approved_by="human")
+    )
+
+    ext_cand = ExternalContextCandidate(
+        candidate_id="ast:v2_trigger",
+        entity_type=ExternalCandidateType.CODE_SYMBOL,
+        locator="src/mod.py:1-2#fn",
+        origin="ast_retriever",
+        content="def fn():\n    return 1",
+        estimated_tokens=10,
+        content_hash=compute_content_hash("def fn():\n    return 1"),
+        validity_state=ValidityState.UNKNOWN,
+        untrusted=True,
+    )
+    compiler = ContextCompiler(repo)
+    res = compiler.compile_route(
+        stage.id,
+        RouteType.FOCUS,
+        budget_limit=250,
+        external_candidates=(ext_cand,),
+    )
+    ptr_ids = {p.entity_id for p in res.recoverable_pointers}
+    assert dec_opt.id in ptr_ids
+    assert skill_opt.id in ptr_ids
+
+    pkg = Package(
+        stage_id=stage.id,
+        version=1,
+        route=RouteType.FOCUS,
+        schema_version=res.snapshot["schema_version"],
+        compiler_version=res.snapshot["compiler_version"],
+        budget_limit=250,
+        fixed_tokens=res.fixed_tokens,
+        required_tokens=res.required_tokens,
+        estimated_tokens=res.estimated_tokens,
+        estimator=res.estimator,
+        precision=PrecisionType.ESTIMATED,
+        status=PackageStatus.APPROVED,
+        snapshot=res.snapshot,
+        markdown_render=res.markdown_render,
+        content_hash=res.content_hash,
+        approved_by="human",
+        approved_at="2026-12-26T00:00:00Z",
+    )
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO packages (
+                id, stage_id, version, route, schema_version, compiler_version,
+                budget_limit, fixed_tokens, required_tokens, estimated_tokens,
+                estimator, precision, status, snapshot_json, markdown_render,
+                content_hash, approved_by, approved_at, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                pkg.id,
+                pkg.stage_id,
+                pkg.version,
+                pkg.route.value,
+                pkg.schema_version,
+                pkg.compiler_version,
+                pkg.budget_limit,
+                pkg.fixed_tokens,
+                pkg.required_tokens,
+                pkg.estimated_tokens,
+                pkg.estimator,
+                pkg.precision.value,
+                pkg.status.value,
+                json.dumps(pkg.snapshot, sort_keys=True, ensure_ascii=False),
+                pkg.markdown_render,
+                pkg.content_hash,
+                pkg.approved_by,
+                pkg.approved_at,
+                pkg.created_at,
+            ),
+        )
+
+    dec_auth = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Autorizar envelope",
+            rationale="Teste",
+            scope=["api"],
+            lifecycle_state=LifecycleState.APPROVED,
+            verification_state=VerificationState.VERIFIED,
+            author="human",
+            approved_at="2026-12-26T00:00:00Z",
+        )
+    )
+    env = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="goal_inst",
+        objective="Testar execution bound",
+        base_ref="HEAD",
+        package_id=pkg.id,
+        context_hash=pkg.content_hash,
+        acceptance_criteria=["ok"],
+    )
+    env = env_svc.validate_envelope(env.id)
+    env = env_svc.authorize_envelope(env.id, authorization_ref=dec_auth.id, authorized_by="human")
+
+    token_proj = _issue_cc_token(
+        creds,
+        project.id,
+        purposes=[AccessPurpose.CONTEXT_POINTER_RESOLVE.value],
+        tools=["resolve_context_pointer"],
+    )
+
+    # a) Despacho via _build_tool_handlers para decision e skill -> RESOLVED_CURRENT
+    handlers = _build_tool_handlers(ga, token_proj)
+    d_dec = handlers["resolve_context_pointer"](
+        {
+            "project_id": project.id,
+            "package_id": pkg.id,
+            "entity_id": dec_opt.id,
+            "request_id": "req_dec_1",
+        }
+    )
+    assert d_dec.allowed is True
+    assert d_dec.data["status"] == PointerResolutionStatus.RESOLVED_CURRENT.value
+
+    d_skl = handlers["resolve_context_pointer"](
+        {
+            "project_id": project.id,
+            "package_id": pkg.id,
+            "entity_id": skill_opt.id,
+            "request_id": "req_skl_1",
+        }
+    )
+    assert d_skl.allowed is True
+    assert d_skl.data["status"] == PointerResolutionStatus.RESOLVED_CURRENT.value
+
+    # Alterar decision e skill -> RESOLVED_STALE com content=None
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE decisions SET statement = 'Alterada' WHERE id = ?",
+            (dec_opt.id,),
+        )
+        conn.execute(
+            "UPDATE skills SET body_markdown = 'Alterada' WHERE id = ?",
+            (skill_opt.id,),
+        )
+    d_dec_stale = ga.resolve_context_pointer(
+        raw_token=token_proj,
+        project_id=project.id,
+        package_id=pkg.id,
+        entity_id=dec_opt.id,
+        request_id="req_dec_stale",
+    )
+    assert d_dec_stale.allowed is True
+    assert d_dec_stale.data["status"] == PointerResolutionStatus.RESOLVED_STALE.value
+    assert d_dec_stale.data["content"] is None
+
+    d_skl_stale = ga.resolve_context_pointer(
+        raw_token=token_proj,
+        project_id=project.id,
+        package_id=pkg.id,
+        entity_id=skill_opt.id,
+        request_id="req_skl_stale",
+    )
+    assert d_skl_stale.allowed is True
+    assert d_skl_stale.data["status"] == PointerResolutionStatus.RESOLVED_STALE.value
+    assert d_skl_stale.data["content"] is None
+
+    # b) GrantScope.EXECUTION_BOUND com envelope_id divergente -> denied_or_not_found
+    from cockpit.domain.models import MissionExecutionRecord
+
+    repo.create_mission_execution(
+        MissionExecutionRecord(
+            id="exe_bound_1",
+            project_id=project.id,
+            mission_id=env.mission_id,
+            envelope_id=env.id,
+            base_commit_sha="a" * 40,
+        )
+    )
+    token_bound = CredentialStore.generate_opaque_token()
+    creds.issue_credential(
+        raw_token=token_bound,
+        client_id_institutional="client_bound",
+        allowed_purposes=[AccessPurpose.CONTEXT_POINTER_RESOLVE.value],
+        allowed_projects=[project.id],
+        allowed_tools=["resolve_context_pointer"],
+        grant_scope=GrantScope.EXECUTION_BOUND,
+        mission_id=env.mission_id,
+        envelope_id=env.id,
+        execution_id="exe_bound_1",
+        expires_at="2099-01-01T00:00:00+00:00",
+    )
+    d_div = ga.resolve_context_pointer(
+        raw_token=token_bound,
+        project_id=project.id,
+        package_id=pkg.id,
+        entity_id=dec_opt.id,
+        envelope_id="env_divergente",
+        request_id="req_div",
+    )
+    assert d_div.allowed is False
+    assert d_div.reason_code == PointerResolutionStatus.DENIED_OR_NOT_FOUND.value
+    assert d_div.data is None

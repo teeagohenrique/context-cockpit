@@ -51,12 +51,14 @@ EXPECTED_TOOLS = {
     "get_envelope_state",
     "get_governed_knowledge",
     "get_compiled_context",
+    "resolve_context_pointer",
 }
 EXPECTED_TITLES = {
     "get_project_brief": "Resumo do projeto",
     "get_envelope_state": "Estado do envelope de missão",
     "get_governed_knowledge": "Conhecimento institucional governado",
     "get_compiled_context": "Get Compiled Context",
+    "resolve_context_pointer": "Resolve Context Pointer",
 }
 
 
@@ -199,7 +201,7 @@ async def test_protocolo_inicializar_listar_ferramentas_e_schema_sem_credencial(
         listed = await session.list_tools()
 
     assert {t.name for t in listed.tools} == EXPECTED_TOOLS
-    assert len(listed.tools) == 4
+    assert len(listed.tools) == 5
 
     for tool in listed.tools:
         assert tool.title == EXPECTED_TITLES[tool.name]
@@ -207,7 +209,7 @@ async def test_protocolo_inicializar_listar_ferramentas_e_schema_sem_credencial(
         assert tool.annotations.title == EXPECTED_TITLES[tool.name]
         assert tool.annotations.read_only_hint is True
         assert tool.annotations.destructive_hint is False
-        if tool.name == "get_compiled_context":
+        if tool.name in ("get_compiled_context", "resolve_context_pointer"):
             assert tool.annotations.idempotent_hint is None
         else:
             assert tool.annotations.idempotent_hint is True
@@ -216,6 +218,8 @@ async def test_protocolo_inicializar_listar_ferramentas_e_schema_sem_credencial(
         nomes = _property_names(schema)
         assert nomes, f"{tool.name}: schema sem propriedades."
         for nome in nomes:
+            if nome == "max_tokens":
+                continue
             for fragmento in _FORBIDDEN_FIELD_FRAGMENTS:
                 assert fragmento not in nome.lower(), (
                     f"{tool.name}: campo '{nome}' sugere credencial no inputSchema."
@@ -229,6 +233,9 @@ async def test_protocolo_inicializar_listar_ferramentas_e_schema_sem_credencial(
             "request_id",
             "kind",
             "limit",
+            "entity_id",
+            "max_bytes",
+            "max_tokens",
         }, tool.name
 
 

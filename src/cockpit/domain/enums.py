@@ -289,3 +289,12 @@ class ExternalCandidateType(StrEnum):
     CODE_SYMBOL = "CODE_SYMBOL"
     CODE_EXCERPT = "CODE_EXCERPT"
     FAILURE_DELTA = "FAILURE_DELTA"
+
+
+class PointerResolutionStatus(StrEnum):
+    RESOLVED_CURRENT = "resolved_current"
+    RESOLVED_STALE = "resolved_stale"
+    RESOLVED_UNKNOWN = "resolved_unknown"
+    DENIED_OR_NOT_FOUND = "denied_or_not_found"
+    SECRET_BLOCKED = "secret_blocked"
+    LIMIT_EXCEEDED = "limit_exceeded"

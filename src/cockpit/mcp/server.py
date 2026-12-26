@@ -203,6 +203,56 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "resolve_context_pointer",
+        "title": "Resolve Context Pointer",
+        "description": (
+            "Resolve individualmente um RecoverablePointer autenticado no snapshot de um "
+            "Package aprovado, com revalidação de validade, sanitização e auditoria MCP."
+        ),
+        "annotations": _COMPILED_CONTEXT_TOOL_HINTS,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {
+                    "type": "string",
+                    "description": "Identificador do projeto dentro do escopo autorizado.",
+                },
+                "package_id": {
+                    "type": "string",
+                    "description": "Identificador do Package aprovado que contém o ponteiro.",
+                },
+                "entity_id": {
+                    "type": "string",
+                    "description": "Identificador do item ou evidência no manifesto recoverable_pointers.",
+                },
+                "request_id": {
+                    "type": "string",
+                    "description": "Identificador de correlação da requisição.",
+                },
+                "envelope_id": {
+                    "type": "string",
+                    "description": "Identificador do MissionEnvelope autorizado (obrigatório para external_evidence e EXECUTION_BOUND).",
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "description": "Limite máximo em bytes UTF-8 do conteúdo retornado (1 a 131072; padrão 32768).",
+                    "minimum": 1,
+                    "maximum": 131072,
+                    "default": 32768,
+                },
+                "max_tokens": {
+                    "type": "integer",
+                    "description": "Limite máximo estimado em tokens do conteúdo retornado (1 a 4800; padrão 1200).",
+                    "minimum": 1,
+                    "maximum": 4800,
+                    "default": 1200,
+                },
+            },
+            "required": ["project_id", "package_id", "entity_id", "request_id"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 # Campos e tipos estruturalmente permitidos por ferramenta, derivados do MESMO
@@ -303,11 +353,24 @@ def _build_tool_handlers(
             package_id=arguments.get("package_id"),
         )
 
+    def _resolve_context_pointer(arguments: dict[str, Any]) -> Any:
+        return ga.resolve_context_pointer(
+            raw_token=raw_token,
+            project_id=arguments["project_id"],
+            package_id=arguments["package_id"],
+            entity_id=arguments["entity_id"],
+            request_id=arguments["request_id"],
+            envelope_id=arguments.get("envelope_id"),
+            max_bytes=arguments.get("max_bytes", 32_768),
+            max_tokens=arguments.get("max_tokens", 1_200),
+        )
+
     return {
         "get_project_brief": _project_brief,
         "get_envelope_state": _envelope_state,
         "get_governed_knowledge": _governed_knowledge,
         "get_compiled_context": _compiled_context,
+        "resolve_context_pointer": _resolve_context_pointer,
     }
 
 
@@ -344,7 +407,9 @@ def _load_startup_token() -> str:
     return raw_token.strip()
 
 
-def _build_ga() -> GovernedAccessLayer:
+def _build_ga(
+    *, external_pointer_resolver: Any = None
+) -> GovernedAccessLayer:
     """Constrói uma instância da Governed Access Layer usando a fábrica
     institucional ``cockpit.access.create_governed_access_layer``.
 
@@ -356,6 +421,7 @@ def _build_ga() -> GovernedAccessLayer:
     return create_governed_access_layer(
         _resolve_db_path(),
         require_execution_bound=require_exec_bound,
+        external_pointer_resolver=external_pointer_resolver,
     )
 
 
@@ -477,7 +543,9 @@ def _prepare_delivery(
     return decision, text
 
 
-def create_mcp_server() -> Any:
+def create_mcp_server(
+    *, external_pointer_resolver: Any = None
+) -> Any:
     """Cria e configura o servidor MCP com os handlers de ferramentas.
 
     O servidor não acessa SQLite diretamente: toda operação protegida é
@@ -493,7 +561,11 @@ def create_mcp_server() -> Any:
     )
 
     raw_token = _load_startup_token()
-    ga = _build_ga()
+    ga = (
+        _build_ga()
+        if external_pointer_resolver is None
+        else _build_ga(external_pointer_resolver=external_pointer_resolver)
+    )
     handlers = _build_tool_handlers(ga, raw_token)
 
     def _result(decision: Any, text: str | None = None) -> CallToolResult:
