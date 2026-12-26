@@ -804,14 +804,6 @@ class AgentProposalService:
         persisted_attempt = record_proposal_attempt(self.repo.db, attempt_record)
         assert persisted_attempt.attempt_number is not None
 
-        pkg_for_notes = (
-            self.repo.get_package(envelope.package_id) if envelope.package_id else None
-        )
-        compilation_fp = (
-            pkg_for_notes.snapshot.get("compilation_fingerprint")
-            if pkg_for_notes is not None and isinstance(pkg_for_notes.snapshot, dict)
-            else None
-        )
         evidence_payload: dict[str, Any] = {
             "attempt_id": attempt_id,
             "trace_id": effective_trace_id,
@@ -832,8 +824,6 @@ class AgentProposalService:
         }
         if envelope.package_id:
             evidence_payload["package_id"] = envelope.package_id
-        if isinstance(compilation_fp, str) and compilation_fp.strip():
-            evidence_payload["compilation_fingerprint"] = compilation_fp
         evidence_notes = canonical_json(evidence_payload)
         ev = self.repo.create_evidence(
             Evidence(

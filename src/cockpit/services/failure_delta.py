@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -42,6 +43,17 @@ _TIMEOUT_TOKENS: frozenset[str] = frozenset(
 _TECHNICAL_ERROR_CODES: frozenset[str] = frozenset(
     {"agent_failed", "invalid_output", "adapter_error", "transport_error", "invocation_error"}
 )
+_GOV_ERROR_CODES_HARD: frozenset[str] = frozenset(
+    {
+        "secret_blocked",
+        "project_mutation_detected",
+        "egress_denied",
+        "scope_violation",
+        "policy_violation",
+        "self_modified_oracle",
+    }
+)
+_GOV_ERROR_CODES_HUMAN: frozenset[str] = frozenset({"termination_unconfirmed"})
 _PRUNABLE_EXTERNAL_TYPES: frozenset[ExternalCandidateType] = frozenset(
     {
         ExternalCandidateType.CODE_SYMBOL,
@@ -58,6 +70,36 @@ def _require_bounded_int(value: Any, field_name: str, minimum: int, maximum: int
     return value
 
 
+def _sanitize_value_for_delta(value: Any, field_path: str) -> Any:
+    """Redige, valida ausência de segredos e neutraliza tags antes da serialização JSON."""
+    if isinstance(value, str):
+        redacted = redact_secrets(value)
+        if detect_secrets(redacted, field_path):
+            raise ValueError(f"Segredo detectado em {field_path}; conversão bloqueada.")
+        return neutralize_untrusted_tag(
+            neutralize_reserved_untrusted_tags(redacted) or "",
+            "untrusted_code_evidence",
+        )
+    if isinstance(value, list):
+        return [
+            _sanitize_value_for_delta(item, f"{field_path}[{idx}]")
+            for idx, item in enumerate(value)
+        ]
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_value_for_delta(val, f"{field_path}.{key}")
+            for key, val in value.items()
+        }
+    return value
+
+
+def _is_failed_check_dict(chk: dict[str, Any]) -> bool:
+    if chk.get("passed") is False:
+        return True
+    status = str(chk.get("status", "")).strip().lower()
+    return status in {"fail", "failed", "error"}
+
+
 def _collect_failure_text(
     attempt: ProposalAttemptRecord,
     execution: MissionExecutionRecord | None,
@@ -71,38 +113,55 @@ def _collect_failure_text(
             if isinstance(text, str) and text.strip():
                 parts.append(text)
         for chk in execution.check_results:
-            if isinstance(chk, dict):
+            if isinstance(chk, dict) and _is_failed_check_dict(chk):
                 parts.append(canonical_json(chk))
     return "\n".join(parts)
 
 
-def _pointer_match_tokens(ptr: RecoverablePointer) -> tuple[str, ...]:
-    tokens: list[str] = []
+def _match_path_token(token: str, failure_blob: str) -> bool:
+    pattern = rf"(?<![A-Za-z0-9_./\\]){re.escape(token)}(?![A-Za-z0-9_./\\])"
+    return re.search(pattern, failure_blob) is not None
+
+
+def _match_symbol_token(symbol: str, failure_blob: str) -> bool:
+    pattern = rf"(?<![A-Za-z0-9_]){re.escape(symbol)}(?![A-Za-z0-9_])"
+    return re.search(pattern, failure_blob) is not None
+
+
+def _pointer_matches_failure(ptr: RecoverablePointer, failure_blob: str) -> bool:
     loc = ptr.locator.strip()
-    if loc:
-        tokens.append(loc)
-        file_part = loc.split("#", 1)[0].split(":", 1)[0].strip()
-        if file_part and len(file_part) >= 3:
-            tokens.append(file_part)
-        if "#" in loc:
-            sym = loc.split("#", 1)[1].strip()
-            if sym and len(sym) >= 2:
-                tokens.append(sym)
-    return tuple(dict.fromkeys(tokens))
+    if not loc or not failure_blob:
+        return False
+    file_part = loc.split("#", 1)[0].split(":", 1)[0].strip()
+    sym = loc.split("#", 1)[1].strip() if "#" in loc else ""
+
+    loc_matched = len(loc) >= 3 and _match_path_token(loc, failure_blob)
+    file_matched = len(file_part) >= 3 and _match_path_token(file_part, failure_blob)
+    if loc_matched or file_matched:
+        return True
+    if sym:
+        if len(sym) >= 3:
+            return _match_symbol_token(sym, failure_blob)
+        return False
+    return False
 
 
 def _has_failed_check(execution: MissionExecutionRecord | None) -> bool:
     if execution is None:
         return False
-    for chk in execution.check_results:
-        if not isinstance(chk, dict):
-            continue
-        if chk.get("passed") is False:
-            return True
-        status = str(chk.get("status", "")).strip().lower()
-        if status in {"fail", "failed", "error"}:
-            return True
-    return False
+    return any(isinstance(chk, dict) and _is_failed_check_dict(chk) for chk in execution.check_results)
+
+
+def _has_concrete_validation_failure(
+    attempt: ProposalAttemptRecord,
+    execution: MissionExecutionRecord | None,
+) -> bool:
+    return (
+        _has_failed_check(execution)
+        or (execution is not None and execution.exit_code not in (None, 0))
+        or (attempt.exit_code not in (None, 0))
+        or attempt.proposal_valid is False
+    )
 
 
 def build_failure_delta(
@@ -120,9 +179,19 @@ def build_failure_delta(
     evidence_refs: Sequence[str] = (),
     provenance: str | None = None,
 ) -> FailureDeltaRecord:
-    """Classifica deterministicamente uma tentativa de proposta/execução em FailureDeltaRecord."""
+    """Classifica deterministicamente uma tentativa de proposta/execução em FailureDeltaRecord.
+
+    Nota: `FailureClass.CONTEXT_EXCESSIVE` permanece reservado no enum para telemetria
+    futura de saturação de orçamento e não é emitido por esta heurística.
+    """
     if not isinstance(created_at, str) or not created_at.strip():
         raise ValueError("created_at obrigatório e não pode ser vazio.")
+    if execution is not None and (
+        execution.mission_id != attempt.mission_id or execution.envelope_id != attempt.envelope_id
+    ):
+        raise ValueError(
+            "execution incompatível com attempt (mission_id/envelope_id divergentes)."
+        )
 
     eff_base_commit = (
         base_commit_sha
@@ -162,32 +231,47 @@ def build_failure_delta(
     # 1. Governança e segurança — prioridade máxima
     gov_action = str(attempt.governance_action or "").strip().lower()
     outcome_val = attempt.outcome_status.value.lower()
-    is_gov_block = (
+    err_code_norm = str(attempt.error_code or "").strip().lower()
+
+    has_gov_signal = (
         bool(policy_exceptions)
-        or gov_action == "block_effect"
+        or gov_action in {"block_effect", "stop_mission", "request_human_decision"}
         or outcome_val.startswith("blocked_")
         or outcome_val == "egress_denied"
+        or err_code_norm in _GOV_ERROR_CODES_HARD
+        or err_code_norm in _GOV_ERROR_CODES_HUMAN
         or (
             execution is not None
             and (
                 execution.self_modified_oracle
-                or execution.governance_verdict
-                in (GovernanceVerdict.DENY, GovernanceVerdict.ESCALATE)
                 or execution.scope_allowed is False
                 or bool(execution.violations)
+                or execution.governance_verdict == GovernanceVerdict.ESCALATE
+                or (
+                    execution.governance_verdict == GovernanceVerdict.DENY
+                    and not _has_failed_check(execution)
+                )
             )
         )
     )
-    if is_gov_block:
+    if has_gov_signal:
         hard_deny = (
-            gov_action == "block_effect"
+            bool(policy_exceptions)
+            or gov_action in {"block_effect", "stop_mission"}
             or outcome_val.startswith("blocked_")
             or outcome_val == "egress_denied"
+            or err_code_norm in _GOV_ERROR_CODES_HARD
             or (
                 execution is not None
                 and (
                     execution.self_modified_oracle
-                    or execution.governance_verdict == GovernanceVerdict.DENY
+                    or execution.scope_allowed is False
+                    or bool(execution.violations)
+                    or (
+                        execution.governance_verdict == GovernanceVerdict.DENY
+                        and gov_action != "request_human_decision"
+                        and err_code_norm not in _GOV_ERROR_CODES_HUMAN
+                    )
                 )
             )
         )
@@ -217,7 +301,6 @@ def build_failure_delta(
     recommended_action: RecommendedContextAction
     recommended_pointer_ids: tuple[str, ...] = ()
 
-    err_code_norm = str(attempt.error_code or "").strip().lower()
     stop_norm = str(attempt.stop_reason or "").strip().lower()
     term_norm = str(attempt.termination_state or "").strip().lower()
 
@@ -238,60 +321,74 @@ def build_failure_delta(
         failure_class = FailureClass.AGENT_TECHNICAL
         recommended_action = RecommendedContextAction.PRESERVE_AND_INVESTIGATE
     else:
+        failure_blob = _collect_failure_text(attempt, execution)
+        concrete_validation = _has_concrete_validation_failure(attempt, execution)
+        explicit_stale = [s.strip() for s in stale_entity_ids if isinstance(s, str) and s.strip()]
         stale_from_ptrs = [
-            p.entity_id for p in recoverable_pointers if p.validity_state == ValidityState.STALE
+            p.entity_id
+            for p in recoverable_pointers
+            if p.validity_state == ValidityState.STALE
+            and (not concrete_validation or _pointer_matches_failure(p, failure_blob))
         ]
-        stale_combined = sorted(
-            {
-                *stale_from_ptrs,
-                *[s.strip() for s in stale_entity_ids if isinstance(s, str) and s.strip()],
-            }
-        )
+        stale_combined = sorted({*stale_from_ptrs, *explicit_stale})
         if stale_combined:
             failure_class = FailureClass.CONTEXT_STALE
             recommended_action = RecommendedContextAction.REFRESH_STALE_CANDIDATE
             recommended_pointer_ids = tuple(stale_combined)
         else:
-            failure_blob = _collect_failure_text(attempt, execution)
             matched_ptrs = sorted(
                 {
                     p.entity_id
                     for p in recoverable_pointers
-                    if any(tok in failure_blob for tok in _pointer_match_tokens(p))
+                    if _pointer_matches_failure(p, failure_blob)
                 }
             )
             if matched_ptrs:
                 failure_class = FailureClass.CONTEXT_MISSING
                 recommended_action = RecommendedContextAction.RESOLVE_POINTER
                 recommended_pointer_ids = tuple(matched_ptrs)
-            elif (
-                _has_failed_check(execution)
-                or (execution is not None and execution.exit_code not in (None, 0))
-                or (attempt.exit_code not in (None, 0))
-                or attempt.proposal_valid is False
-            ):
+            elif concrete_validation:
                 failure_class = FailureClass.VALIDATION_OR_VERIFICATION
                 recommended_action = RecommendedContextAction.INSPECT_EVIDENCE
             else:
                 failure_class = FailureClass.UNKNOWN
                 recommended_action = RecommendedContextAction.PRESERVE_AND_INVESTIGATE
 
-    # 2. Proteção contra feedback loop (nunca rebaixa governança)
-    if compilation_fingerprint is not None:
-        repeated = [
-            d
-            for d in prior_deltas
-            if d.compilation_fingerprint == compilation_fingerprint
-            and d.failure_class == failure_class
-        ]
-        if repeated:
-            signals.append(f"feedback_loop_detected={len(repeated)}")
-            recommended_pointer_ids = ()
-            recommended_action = (
-                RecommendedContextAction.DO_NOT_RETRY
-                if len(repeated) >= 2
-                else RecommendedContextAction.REQUEST_HUMAN_INTERVENTION
-            )
+    # 2. Proteção robusta contra feedback loop (nunca rebaixa governança)
+    seen_prior_ids: set[str] = set()
+    unique_mission_priors: list[FailureDeltaRecord] = []
+    for d in prior_deltas:
+        if d.mission_id != attempt.mission_id or d.attempt_id == attempt.attempt_id:
+            continue
+        if d.attempt_id in seen_prior_ids:
+            continue
+        seen_prior_ids.add(d.attempt_id)
+        unique_mission_priors.append(d)
+
+    effective_loop_key = compilation_fingerprint or package_id or attempt.envelope_id
+    repeated_same_key_and_class = [
+        d
+        for d in unique_mission_priors
+        if (d.compilation_fingerprint or d.package_id or d.envelope_id) == effective_loop_key
+        and d.failure_class == failure_class
+    ]
+    total_mission_priors = len(unique_mission_priors)
+
+    loop_do_not_retry = len(repeated_same_key_and_class) >= 2 or total_mission_priors >= 4
+    loop_human_intervention = len(repeated_same_key_and_class) >= 1 or total_mission_priors >= 3
+
+    if loop_do_not_retry:
+        signals.append(
+            f"feedback_loop_detected=key:{len(repeated_same_key_and_class)},mission:{total_mission_priors}"
+        )
+        recommended_pointer_ids = ()
+        recommended_action = RecommendedContextAction.DO_NOT_RETRY
+    elif loop_human_intervention:
+        signals.append(
+            f"feedback_loop_detected=key:{len(repeated_same_key_and_class)},mission:{total_mission_priors}"
+        )
+        recommended_pointer_ids = ()
+        recommended_action = RecommendedContextAction.REQUEST_HUMAN_INTERVENTION
 
     return FailureDeltaRecord(
         attempt_id=attempt.attempt_id,
@@ -312,7 +409,12 @@ def build_failure_delta(
 
 
 def validate_prunable_candidates(candidates: Sequence[Any]) -> tuple[ExternalContextCandidate, ...]:
-    """Barreira de segurança fail-closed: rejeita qualquer tentativa de podar itens protegidos."""
+    """Barreira de segurança fail-closed: rejeita qualquer tentativa de podar itens protegidos.
+
+    Contrato fail-closed destinado a ser conectado diretamente na fatia do podador
+    automático (Onda 5), bloqueando qualquer candidato fora da allowlist positiva
+    ou com marcadores de origem/identidade de `FAILURE_DELTA`.
+    """
     if isinstance(candidates, (str, bytes)) or not isinstance(candidates, Sequence):
         raise ValueError("candidates deve ser uma sequência explícita de ExternalContextCandidate.")
 
@@ -344,6 +446,17 @@ def validate_prunable_candidates(candidates: Sequence[Any]) -> tuple[ExternalCon
             raise ValueError(
                 f"ExternalContextCandidate com entity_type={item.entity_type!r} não é elegível para poda."
             )
+        if item.origin.strip().lower() == "failure_delta":
+            raise ValueError("Proibido podar candidato com origin='failure_delta'.")
+        if item.locator.strip().lower().startswith("failure_delta:"):
+            raise ValueError("Proibido podar candidato com locator 'failure_delta:...'.")
+        if item.candidate_id.strip().lower().startswith("fdelta:"):
+            raise ValueError("Proibido podar candidato com candidate_id 'fdelta:...'.")
+        if any(
+            sig.strip().lower().startswith(("failure_class:", "recommended_action:"))
+            for sig in item.relevance_signals
+        ):
+            raise ValueError("Proibido podar candidato com sinais de relevance de FAILURE_DELTA.")
         validated.append(item)
 
     return tuple(validated)
@@ -352,6 +465,7 @@ def validate_prunable_candidates(candidates: Sequence[Any]) -> tuple[ExternalCon
 def to_external_candidate(
     record: FailureDeltaRecord,
     *,
+    current_commit_sha: str | None = None,
     max_bytes: int = 4096,
     max_tokens: int = 400,
 ) -> ExternalContextCandidate:
@@ -359,7 +473,22 @@ def to_external_candidate(
     eff_max_bytes = _require_bounded_int(max_bytes, "max_bytes", 1, HARD_MAX_DELTA_BYTES)
     eff_max_tokens = _require_bounded_int(max_tokens, "max_tokens", 1, HARD_MAX_DELTA_TOKENS)
 
-    raw_json = canonical_json(record.to_dict())
+    eff_current_commit: str | None = None
+    if current_commit_sha is not None:
+        if (
+            not isinstance(current_commit_sha, str)
+            or not current_commit_sha.strip()
+            or "\r" in current_commit_sha
+            or "\n" in current_commit_sha
+        ):
+            raise ValueError("current_commit_sha deve ser string não vazia sem quebras de linha.")
+        eff_current_commit = current_commit_sha.strip()
+
+    sanitized_dict = _sanitize_value_for_delta(
+        record.to_dict(),
+        f"failure_delta.{record.attempt_id}",
+    )
+    raw_json = canonical_json(sanitized_dict)
     redacted = redact_secrets(raw_json)
     safe_content = neutralize_untrusted_tag(
         neutralize_reserved_untrusted_tags(redacted) or "",
@@ -375,6 +504,16 @@ def to_external_candidate(
         raise ValueError(
             f"FailureDeltaRecord excede limites ({byte_size} bytes / {est_tokens} tokens)."
         )
+
+    validity_state = (
+        ValidityState.STALE
+        if (
+            record.base_commit_sha is not None
+            and eff_current_commit is not None
+            and record.base_commit_sha != eff_current_commit
+        )
+        else ValidityState.UNKNOWN
+    )
 
     content_hash = compute_content_hash(safe_content)
     cand_id = (
@@ -399,7 +538,7 @@ def to_external_candidate(
         untrusted=True,
         commit_sha=record.base_commit_sha,
         file_hash=None,
-        validity_state=ValidityState.UNKNOWN,
+        validity_state=validity_state,
         relevance_signals=(
             f"failure_class:{record.failure_class.value}",
             f"recommended_action:{record.recommended_action.value}",

@@ -1452,7 +1452,12 @@ class FailureDeltaRecord(BaseModel):
     @field_validator("attempt_id", "mission_id", "envelope_id", "provenance", "created_at", mode="before")
     @classmethod
     def _validate_required_non_empty(cls, v: Any, info: Any) -> str:
-        return _require_non_empty_str(v, info.field_name)
+        cleaned = _require_non_empty_str(v, info.field_name)
+        if info.field_name in {"attempt_id", "mission_id", "envelope_id"} and (
+            "\r" in cleaned or "\n" in cleaned
+        ):
+            raise ValueError(f"{info.field_name} não pode conter quebras de linha.")
+        return cleaned
 
     @field_validator(
         "package_id", "compilation_fingerprint", "base_commit_sha", "failure_code", mode="before"
@@ -1461,7 +1466,12 @@ class FailureDeltaRecord(BaseModel):
     def _validate_optional_non_empty(cls, v: Any, info: Any) -> str | None:
         if v is None:
             return None
-        return _require_non_empty_str(v, info.field_name)
+        cleaned = _require_non_empty_str(v, info.field_name)
+        if info.field_name in {"package_id", "compilation_fingerprint", "base_commit_sha"} and (
+            "\r" in cleaned or "\n" in cleaned
+        ):
+            raise ValueError(f"{info.field_name} não pode conter quebras de linha.")
+        return cleaned
 
     @field_validator(
         "evidence_refs", "observed_signals", "recommended_pointer_ids", mode="before"
