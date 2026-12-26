@@ -77,5 +77,30 @@ Para preservar `TRUSTED_TCB_PATHS` sem incorporar parser AST diretamente na TCB:
 
 ### 3.4 Pendências Pré-Onda 5 / Pré-H1 Registradas (Fora do Escopo de Schema da 4.1/4.2)
 
-1. **`opencode_adapter.py:804` (`step_count != 1`):** `parse_opencode_ndjson_metrics` atualmente retorna `NdjsonMetricsResult(ndjson_step_count=step_count)` com todos os tokens em `UNAVAILABLE` sempre que `step_count != 1`. Em execuções multi-passo com MCP (Onda 5 / H1), a telemetria real cairá em `UNAVAILABLE` se não for auditada e resolvida antes do H1.
+1. **`opencode_adapter.py:827` (`step_count != 1`):** `parse_opencode_ndjson_metrics` atualmente retorna `NdjsonMetricsResult(ndjson_step_count=step_count)` com todos os tokens em `UNAVAILABLE` sempre que `step_count != 1`. Em execuções multi-passo com MCP (Onda 5 / H1), a telemetria real cairá em `UNAVAILABLE` se não for auditada e resolvida antes do H1.
 2. **Semântica de `tokens_in` vs `tokens_cache_read`:** atualmente `NÃO DETERMINADO` apenas pelo código do parser (`_extract_tokens_block` lê `raw_tokens.get("input")` e `raw_cache.get("read")` sem normalização). Proibido derivar `input_uncached` por subtração antes de confirmar o comportamento real em captura do provedor/OpenCode.
+
+---
+
+## 4. Fechamento da Onda 4 com Lacunas Registradas (Fase 4.4)
+
+> **Status:** Onda 4 encerrada com lacunas registradas.
+
+### 4.1 Fatias entregues na Onda 4
+- **Fatia 4.2a (PR `#86`):** contratos imutáveis `ExternalContextCandidate`, `RecoverablePointer`, `ValidityState` e `ExternalCandidateType`.
+- **Fatia 4.2b (PR `#87`):** layout v2 em 3 blocos no `renderer.py` (prefixo estável, bloco dinâmico com `<untrusted_code_evidence>`, rodapé volátil e índice recuperável) preservando layout v1 byte-a-byte quando `external_candidates == ()`.
+- **Fatia 4.2c (PR `#88`):** `TaskSignals` e recuperador AST Python read-only (`src/cockpit/retrieval/ast_retriever.py`) fora de `TRUSTED_TCB_PATHS`, sob `RetrievalScope` e proteção contra symlinks/reparse points.
+- **Fatia 4.3a (PR `#89`):** `resolve_external_pointer` e ferramenta MCP `resolve_context_pointer` sob `GovernedAccessLayer` e injeção de dependência (recuperação de ponteiros ainda não funciona no fluxo real de aprovação/MCP; pendência unificada em R5).
+- **Fatia 4.3b (PR `#90`):** `FailureDeltaRecord`, classificador determinístico `build_failure_delta`, conversão sanitizada `to_external_candidate`, barreira anti-poda `validate_prunable_candidates` e preservação prioritária/fail-closed de `FAILURE_DELTA` na Passagem 6B do `ContextCompiler`.
+- **Fatia 4.4 (`feat/context-engine-v2-offline-validation`):** suíte de validação offline determinística em `src/cockpit/retrieval/offline_validation.py` e `tests/test_context_engine_v2_offline_validation.py`.
+
+### 4.2 Limite epistêmico
+A suíte offline da Fase 4.4 valida apenas invariantes estruturais e determinísticas em fixtures locais e SQLite temporário; **não comprova economia real de tokens, latência ou *prompt caching***, que permanecem condicionados ao protocolo controlado da **H1 (Onda 6)** e à integração vertical da Onda 5.
+
+### 4.3 Travas obrigatórias pré-Onda 5
+1. **R1 (PR TCB em `domain/security.py`):** endurecer `detect_secrets`/`redact_secrets` para JSON (`{"password": "..."}`), sequências ANSI, `\n` literal de dois caracteres e tokens prefixados (`TOKEN_ghp_...`) antes de conectar `failure_delta.py` a qualquer agente.
+2. **R2 e R4 (`failure_delta.py`):** corrigir casamento de ponteiros para caminhos Windows (`src\a.py`), `./src/a.py`, tracebacks absolutos e ponto final, além dos itens baixos aplicáveis (`U+2028` e `termination_state="termination_unconfirmed"`).
+3. **R3 (Critério de aceite da Onda 5):** o podador automático só pode operar após `validate_prunable_candidates`, com teste de integração obrigatório.
+4. **Telemetria (`opencode_adapter.py`, linha 827):** auditar e resolver `step_count != 1` e verificar `tokens_in` vs `tokens_cache_read` em um evento `step_finish` real.
+5. **R5 (Fiação v2 e recuperação de ponteiros no fluxo real — PR TCB própria):** adicionar opção explícita de formato v2 (e suporte a `external_candidates`) em `GovernanceService.approve_and_freeze_package` para que pacotes aprovados preservem `recoverable_pointers` (resolvendo a lacuna 3A de `institutional_pointer_count == 0`), compatibilizar o adaptador de `resolve_external_pointer` com `GovernedAccessLayer` e injetar `external_pointer_resolver` no servidor MCP, com teste ponta a ponta sem SQL manual.
+6. **v2.1 (Cross-Mission Memory / SWE Context Bench):** mantido fora do caminho crítico da Onda 5.
