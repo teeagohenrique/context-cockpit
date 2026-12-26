@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from cockpit.access.audit import AuditStore
@@ -35,10 +36,17 @@ from cockpit.access.models import (
     DisclosureDecision,
     GrantScope,
 )
-from cockpit.domain.models import LifecycleState, PackageStatus
-from cockpit.domain.security import detect_secrets, redact_secrets
-from cockpit.domain.text_guards import neutralize_reserved_untrusted_tags
+from cockpit.domain.enums import PointerResolutionStatus, ValidityState
+from cockpit.domain.models import (
+    LifecycleState,
+    PackageStatus,
+    RecoverablePointer,
+    compute_institutional_pointer_hash,
+)
+from cockpit.domain.security import canonical_json, detect_secrets, redact_secrets
+from cockpit.domain.text_guards import neutralize_reserved_untrusted_tags, neutralize_untrusted_tag
 from cockpit.export.renderer import (
+    CharDiv4Estimator,
     SnapshotHashStatus,
     render_package_markdown,
     verify_snapshot_integrity,
@@ -66,6 +74,7 @@ TOOL_PURPOSE_MAP: dict[str, str] = {
     "get_envelope_state": AccessPurpose.ENVELOPE_STATE_READ.value,
     "get_governed_knowledge": AccessPurpose.GOVERNED_KNOWLEDGE_READ.value,
     "get_compiled_context": AccessPurpose.COMPILED_CONTEXT_READ.value,
+    "resolve_context_pointer": AccessPurpose.CONTEXT_POINTER_RESOLVE.value,
 }
 
 # Constantes de validação para get_governed_knowledge (V1).
@@ -231,6 +240,7 @@ class GovernedAccessLayer:
         envelope_service: MissionEnvelopeService | None = None,
         egress_policy: EgressPolicy | None = None,
         require_execution_bound: bool = False,
+        external_pointer_resolver: Callable[..., Any] | None = None,
     ) -> None:
         self.repo = repo
         self.db = db
@@ -239,6 +249,7 @@ class GovernedAccessLayer:
         self.envelopes = envelope_service or MissionEnvelopeService(repo)
         self.egress_policy = egress_policy or DEFAULT_EGRESS_POLICY
         self.require_execution_bound = require_execution_bound
+        self.external_pointer_resolver = external_pointer_resolver
 
     # ------------------------------------------------------------------
     # Scrubbing explícito de credenciais (Ajuste B — D4)
@@ -436,6 +447,66 @@ class GovernedAccessLayer:
                 raw_token=raw_token,
                 project_id=project_id,
                 tool="get_compiled_context",
+                request_id=request_id,
+                declared_actor=declared_actor,
+                envelope_id=envelope_id,
+                pre_read_validator=_validate_params,
+                _read_callable=_read,
+            )
+        except AuditPersistenceError:
+            return DisclosureDecision(
+                allowed=False,
+                reason_code=INTERNAL_AUDIT_PERSISTENCE_FAILED,
+                policy=self.egress_policy.mode.value,
+            )
+
+    def resolve_context_pointer(
+        self,
+        *,
+        raw_token: str,
+        project_id: str,
+        package_id: str,
+        entity_id: str,
+        request_id: str,
+        envelope_id: str | None = None,
+        max_bytes: int = 32_768,
+        max_tokens: int = 1_200,
+        declared_actor: str | None = None,
+    ) -> DisclosureDecision:
+        """Resolve individualmente um RecoverablePointer autenticado no snapshot do pacote."""
+
+        def _validate_params() -> str | None:
+            if not isinstance(package_id, str) or not package_id.strip():
+                return INTERNAL_INVALID_REQUEST
+            if not isinstance(entity_id, str) or not entity_id.strip():
+                return INTERNAL_INVALID_REQUEST
+            if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 1 or max_bytes > 131_072:
+                return INTERNAL_INVALID_REQUEST
+            if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1 or max_tokens > 4_800:
+                return INTERNAL_INVALID_REQUEST
+            return None
+
+        def _read(
+            auth_ctx: AuthContext,
+            *,
+            project_id: str,
+            envelope_id: str | None = None,
+        ) -> tuple[Any, dict[str, Any]]:
+            return self._read_context_pointer(
+                auth_ctx,
+                project_id=project_id,
+                package_id=package_id,
+                entity_id=entity_id,
+                envelope_id=envelope_id,
+                max_bytes=max_bytes,
+                max_tokens=max_tokens,
+            )
+
+        try:
+            return self._execute_protected_operation(
+                raw_token=raw_token,
+                project_id=project_id,
+                tool="resolve_context_pointer",
                 request_id=request_id,
                 declared_actor=declared_actor,
                 envelope_id=envelope_id,
@@ -1830,6 +1901,308 @@ class GovernedAccessLayer:
         if snapshot.get("content_hash") != package.content_hash:
             return False
         return verify_snapshot_integrity(snapshot) == SnapshotHashStatus.VALID
+
+    def _read_context_pointer(
+        self,
+        auth_ctx: AuthContext,
+        *,
+        project_id: str,
+        package_id: str,
+        entity_id: str,
+        envelope_id: str | None,
+        max_bytes: int,
+        max_tokens: int,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Resolve ponteiro autenticado no snapshot do pacote aprovado com resposta anti-oráculo."""
+        denied = (
+            None,
+            {"denial_reason_code": PointerResolutionStatus.DENIED_OR_NOT_FOUND.value},
+        )
+        eff_package_id = package_id.strip()
+        eff_entity_id = entity_id.strip()
+        eff_envelope_id = envelope_id.strip() if isinstance(envelope_id, str) and envelope_id.strip() else None
+
+        if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND:
+            if eff_envelope_id is None:
+                eff_envelope_id = auth_ctx.envelope_id
+            elif eff_envelope_id != auth_ctx.envelope_id:
+                return denied
+
+        envelope = None
+        if eff_envelope_id is not None:
+            envelope = self.repo.get_mission_envelope(eff_envelope_id)
+            if envelope is None or envelope.project_id != project_id:
+                return denied
+            if not envelope.verify_integrity():
+                return denied
+            allowed_env_statuses = (
+                {MissionEnvelopeStatus.AUTHORIZED, MissionEnvelopeStatus.DISPATCHED}
+                if auth_ctx.grant_scope == GrantScope.EXECUTION_BOUND
+                else {MissionEnvelopeStatus.AUTHORIZED}
+            )
+            if envelope.status not in allowed_env_statuses:
+                return denied
+            if (envelope.package_id or "").strip() != eff_package_id:
+                return denied
+
+        package = self.repo.get_package_for_project(project_id, eff_package_id)
+        if package is None or package.status != PackageStatus.APPROVED:
+            return denied
+        if not self._is_package_integrity_valid(package):
+            return denied
+
+        raw_pointers = package.snapshot.get("recoverable_pointers")
+        if not isinstance(raw_pointers, list):
+            return denied
+        matched_raw = next(
+            (
+                item
+                for item in raw_pointers
+                if isinstance(item, dict) and item.get("entity_id") == eff_entity_id
+            ),
+            None,
+        )
+        if matched_raw is None:
+            return denied
+        try:
+            ptr = RecoverablePointer.model_validate(matched_raw)
+        except Exception:
+            return denied
+
+        if ptr.entity_type in ("context_item", "decision", "skill"):
+            return self._resolve_institutional_pointer(
+                project_id=project_id,
+                ptr=ptr,
+                max_bytes=max_bytes,
+                max_tokens=max_tokens,
+            )
+
+        if ptr.entity_type == "external_evidence":
+            if envelope is None or self.external_pointer_resolver is None:
+                return denied
+            project = self.repo.get_project(project_id)
+            if project is None or not isinstance(project.source_root, str) or not project.source_root.strip():
+                return denied
+            try:
+                ext_res = self.external_pointer_resolver(
+                    pointer=ptr,
+                    source_root=Path(project.source_root),
+                    allowed_read_paths=tuple(envelope.allowed_read_paths),
+                    forbidden_paths=tuple(envelope.forbidden_paths),
+                    max_bytes=max_bytes,
+                    max_tokens=max_tokens,
+                )
+            except Exception:
+                return denied
+            return self._sanitize_external_pointer_result(
+                ptr=ptr,
+                ext_res=ext_res,
+                max_bytes=max_bytes,
+                max_tokens=max_tokens,
+            )
+
+        return denied
+
+    def _resolve_institutional_pointer(
+        self,
+        *,
+        project_id: str,
+        ptr: RecoverablePointer,
+        max_bytes: int,
+        max_tokens: int,
+    ) -> tuple[Any, dict[str, Any]]:
+        denied = (
+            None,
+            {"denial_reason_code": PointerResolutionStatus.DENIED_OR_NOT_FOUND.value},
+        )
+        obj: Any = None
+        is_active = False
+        serialized_obj: dict[str, Any] = {}
+        if ptr.entity_type == "context_item":
+            obj = self.repo.get_context_item(ptr.entity_id)
+            if obj is None or obj.project_id != project_id:
+                return denied
+            is_active = obj.lifecycle_state == LifecycleState.APPROVED
+            serialized_obj = {
+                "id": obj.id,
+                "title": obj.title,
+                "item_type": obj.item_type.value,
+                "payload": obj.payload,
+                "lifecycle_state": obj.lifecycle_state.value,
+                "verification_state": obj.verification_state.value,
+                "version": obj.version,
+            }
+        elif ptr.entity_type == "decision":
+            obj = self.repo.get_decision(ptr.entity_id)
+            if obj is None or obj.project_id != project_id:
+                return denied
+            is_active = obj.lifecycle_state == LifecycleState.APPROVED
+            serialized_obj = {
+                "id": obj.id,
+                "statement": obj.statement,
+                "rationale": obj.rationale,
+                "scope": list(obj.scope),
+                "lifecycle_state": obj.lifecycle_state.value,
+                "verification_state": obj.verification_state.value,
+            }
+        elif ptr.entity_type == "skill":
+            skills_state = self.repo.list_project_skills_state(project_id)
+            entry = skills_state.get(ptr.entity_id)
+            if entry is None or not entry[1]:
+                return denied
+            obj = entry[0]
+            is_active = obj.review_state == LifecycleState.APPROVED
+            serialized_obj = {
+                "id": obj.id,
+                "name": obj.name,
+                "description": obj.description,
+                "body_markdown": obj.body_markdown,
+                "review_state": obj.review_state.value,
+                "commit_sha": obj.commit_sha,
+            }
+        else:
+            return denied
+
+        observed_hash = compute_institutional_pointer_hash(ptr.entity_type, obj)
+        if not is_active:
+            if ptr.expected_content_hash is not None:
+                return {
+                    "status": PointerResolutionStatus.RESOLVED_STALE.value,
+                    "entity_type": ptr.entity_type,
+                    "entity_id": ptr.entity_id,
+                    "locator": ptr.locator,
+                    "validity_state": ValidityState.STALE.value,
+                    "content": None,
+                    "content_hash": observed_hash,
+                    "expected_content_hash": ptr.expected_content_hash,
+                    "untrusted": True,
+                    "untrusted_content_not_authority": True,
+                }, {"enforce_max_egress_bytes": True}
+            return denied
+
+        if ptr.expected_content_hash is None:
+            res_status = PointerResolutionStatus.RESOLVED_UNKNOWN
+            validity = ValidityState.UNKNOWN
+        elif observed_hash != ptr.expected_content_hash:
+            return {
+                "status": PointerResolutionStatus.RESOLVED_STALE.value,
+                "entity_type": ptr.entity_type,
+                "entity_id": ptr.entity_id,
+                "locator": ptr.locator,
+                "validity_state": ValidityState.STALE.value,
+                "content": None,
+                "content_hash": observed_hash,
+                "expected_content_hash": ptr.expected_content_hash,
+                "untrusted": True,
+                "untrusted_content_not_authority": True,
+            }, {"enforce_max_egress_bytes": True}
+        else:
+            res_status = PointerResolutionStatus.RESOLVED_CURRENT
+            validity = ValidityState.CURRENT
+
+        raw_content = canonical_json(serialized_obj)
+        if detect_secrets(raw_content, f"resolve_context_pointer.{ptr.entity_id}"):
+            return None, {"denial_reason_code": PointerResolutionStatus.SECRET_BLOCKED.value}
+        safe_content = neutralize_untrusted_tag(
+            neutralize_reserved_untrusted_tags(raw_content) or "", "untrusted_code_evidence"
+        )
+        est_tokens = CharDiv4Estimator().count(safe_content)
+        if len(safe_content.encode("utf-8")) > max_bytes or est_tokens > max_tokens:
+            return None, {"denial_reason_code": PointerResolutionStatus.LIMIT_EXCEEDED.value}
+
+        return {
+            "status": res_status.value,
+            "entity_type": ptr.entity_type,
+            "entity_id": ptr.entity_id,
+            "locator": ptr.locator,
+            "validity_state": validity.value,
+            "content": safe_content,
+            "content_hash": observed_hash,
+            "expected_content_hash": ptr.expected_content_hash,
+            "estimated_tokens": est_tokens,
+            "untrusted": True,
+            "untrusted_content_not_authority": True,
+        }, {"enforce_max_egress_bytes": True}
+
+    @staticmethod
+    def _sanitize_external_pointer_result(
+        *,
+        ptr: RecoverablePointer,
+        ext_res: Any,
+        max_bytes: int,
+        max_tokens: int,
+    ) -> tuple[Any, dict[str, Any]]:
+        denied = (
+            None,
+            {"denial_reason_code": PointerResolutionStatus.DENIED_OR_NOT_FOUND.value},
+        )
+        if ext_res is None:
+            return denied
+        data = ext_res.model_dump(mode="json") if hasattr(ext_res, "model_dump") else dict(ext_res)
+        status_val = str(data.get("status", ""))
+        if status_val == PointerResolutionStatus.DENIED_OR_NOT_FOUND.value:
+            return denied
+        if status_val in (
+            PointerResolutionStatus.SECRET_BLOCKED.value,
+            PointerResolutionStatus.LIMIT_EXCEEDED.value,
+        ):
+            return None, {"denial_reason_code": status_val}
+        if status_val == PointerResolutionStatus.RESOLVED_STALE.value:
+            return {
+                "status": PointerResolutionStatus.RESOLVED_STALE.value,
+                "entity_type": ptr.entity_type,
+                "entity_id": ptr.entity_id,
+                "locator": ptr.locator,
+                "validity_state": ValidityState.STALE.value,
+                "content": None,
+                "content_hash": data.get("content_hash"),
+                "file_hash": data.get("file_hash"),
+                "expected_content_hash": ptr.expected_content_hash,
+                "expected_file_hash": ptr.expected_file_hash,
+                "expected_commit_sha": ptr.expected_commit_sha,
+                "observed_commit_sha": data.get("observed_commit_sha"),
+                "untrusted": True,
+                "untrusted_content_not_authority": True,
+            }, {"enforce_max_egress_bytes": True}
+        if status_val not in (
+            PointerResolutionStatus.RESOLVED_CURRENT.value,
+            PointerResolutionStatus.RESOLVED_UNKNOWN.value,
+        ):
+            return denied
+
+        raw_content = data.get("content")
+        if not isinstance(raw_content, str) or not raw_content:
+            return denied
+        if detect_secrets(raw_content, f"resolve_context_pointer.{ptr.entity_id}"):
+            return None, {"denial_reason_code": PointerResolutionStatus.SECRET_BLOCKED.value}
+        safe_content = neutralize_untrusted_tag(
+            neutralize_reserved_untrusted_tags(raw_content) or "", "untrusted_code_evidence"
+        )
+        est_tokens = CharDiv4Estimator().count(safe_content)
+        if len(safe_content.encode("utf-8")) > max_bytes or est_tokens > max_tokens:
+            return None, {"denial_reason_code": PointerResolutionStatus.LIMIT_EXCEEDED.value}
+
+        return {
+            "status": status_val,
+            "entity_type": ptr.entity_type,
+            "entity_id": ptr.entity_id,
+            "locator": ptr.locator,
+            "validity_state": (
+                ValidityState.CURRENT.value
+                if status_val == PointerResolutionStatus.RESOLVED_CURRENT.value
+                else ValidityState.UNKNOWN.value
+            ),
+            "content": safe_content,
+            "content_hash": data.get("content_hash"),
+            "file_hash": data.get("file_hash"),
+            "expected_content_hash": ptr.expected_content_hash,
+            "expected_file_hash": ptr.expected_file_hash,
+            "expected_commit_sha": ptr.expected_commit_sha,
+            "observed_commit_sha": data.get("observed_commit_sha"),
+            "estimated_tokens": est_tokens,
+            "untrusted": True,
+            "untrusted_content_not_authority": True,
+        }, {"enforce_max_egress_bytes": True}
 
     @staticmethod
     def _build_premise_manifest(snapshot: dict[str, Any]) -> dict[str, Any]:

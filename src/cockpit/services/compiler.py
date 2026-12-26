@@ -30,6 +30,7 @@ from cockpit.domain.models import (
     RecoverablePointer,
     Skill,
     Stage,
+    compute_institutional_pointer_hash,
 )
 from cockpit.domain.security import compute_content_hash, detect_secrets
 from cockpit.export.renderer import (
@@ -755,7 +756,7 @@ class ContextCompiler:
                             retrieval_ref=(
                                 f"external://{c.title}"
                                 if c.entity_type == "external_evidence"
-                                else f"mcp://get_governed_knowledge?entity_type={c.entity_type}&entity_id={c.entity_id}"
+                                else f"mcp://resolve_context_pointer?entity_type={c.entity_type}&entity_id={c.entity_id}"
                             ),
                             validity_state=(
                                 external_by_id[c.entity_id].validity_state
@@ -852,6 +853,9 @@ class ContextCompiler:
                         estimated_tokens=cand.estimated_tokens,
                         retrieval_ref=f"external://{ext.locator}",
                         validity_state=ext.validity_state,
+                        expected_content_hash=ext.content_hash,
+                        expected_file_hash=ext.file_hash,
+                        expected_commit_sha=ext.commit_sha,
                     )
                 )
             elif cand.reason_code == ReasonCode.EXCLUDED_BUDGET and cand.entity_type in (
@@ -859,6 +863,20 @@ class ContextCompiler:
                 "decision",
                 "skill",
             ):
+                inst_obj: Any = (
+                    eligible_items.get(cand.entity_id)
+                    if cand.entity_type == "context_item"
+                    else (
+                        eligible_decisions.get(cand.entity_id)
+                        if cand.entity_type == "decision"
+                        else eligible_skills.get(cand.entity_id)
+                    )
+                )
+                expected_inst_hash = (
+                    compute_institutional_pointer_hash(cand.entity_type, inst_obj)
+                    if inst_obj is not None
+                    else None
+                )
                 recoverable_pointers.append(
                     RecoverablePointer(
                         entity_type=cand.entity_type,
@@ -867,10 +885,11 @@ class ContextCompiler:
                         reason_code=cand.reason_code.value,
                         estimated_tokens=cand.estimated_tokens,
                         retrieval_ref=(
-                            f"mcp://get_governed_knowledge?entity_type={cand.entity_type}"
+                            f"mcp://resolve_context_pointer?entity_type={cand.entity_type}"
                             f"&entity_id={cand.entity_id}"
                         ),
                         validity_state=ValidityState.UNKNOWN,
+                        expected_content_hash=expected_inst_hash,
                     )
                 )
 

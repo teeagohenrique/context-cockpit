@@ -14,7 +14,9 @@ não acessem SQLite diretamente nem importem módulos de serviço proibidos.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
@@ -29,6 +31,7 @@ def create_governed_access_layer(
     db_path: str | Path,
     *,
     require_execution_bound: bool = False,
+    external_pointer_resolver: Callable[..., Any] | None = None,
 ) -> GovernedAccessLayer:
     """Cria uma Governed Access Layer com todas as dependências institucionais
     devidamente conectadas.
@@ -58,6 +61,7 @@ def create_governed_access_layer(
         audit_store=audit_store,
         envelope_service=envelope_service,
         require_execution_bound=require_execution_bound,
+        external_pointer_resolver=external_pointer_resolver,
     )
 
 

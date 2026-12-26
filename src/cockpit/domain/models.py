@@ -1334,6 +1334,9 @@ class RecoverablePointer(BaseModel):
     estimated_tokens: int
     retrieval_ref: str
     validity_state: ValidityState = ValidityState.UNKNOWN
+    expected_content_hash: str | None = None
+    expected_file_hash: str | None = None
+    expected_commit_sha: str | None = None
 
     @field_validator("estimated_tokens", mode="before")
     @classmethod
@@ -1347,9 +1350,23 @@ class RecoverablePointer(BaseModel):
     def _validate_required_non_empty(cls, v: Any, info: Any) -> str:
         return _require_non_empty_str(v, info.field_name)
 
+    @field_validator(
+        "expected_content_hash", "expected_file_hash", "expected_commit_sha", mode="before"
+    )
+    @classmethod
+    def _validate_optional_non_empty(cls, v: Any, info: Any) -> str | None:
+        if v is None:
+            return None
+        val = _require_non_empty_str(v, info.field_name)
+        if info.field_name in ("expected_content_hash", "expected_file_hash") and not val.startswith(
+            "sha256:"
+        ):
+            raise ValueError(f"{info.field_name} deve iniciar com 'sha256:'.")
+        return val
+
     def to_dict(self) -> dict[str, Any]:
         """Retorna representação determinística serializável do ponteiro recuperável."""
-        return {
+        data: dict[str, Any] = {
             "entity_type": self.entity_type,
             "entity_id": self.entity_id,
             "locator": self.locator,
@@ -1358,3 +1375,52 @@ class RecoverablePointer(BaseModel):
             "retrieval_ref": self.retrieval_ref,
             "validity_state": self.validity_state.value,
         }
+        if self.expected_content_hash is not None:
+            data["expected_content_hash"] = self.expected_content_hash
+        if self.expected_file_hash is not None:
+            data["expected_file_hash"] = self.expected_file_hash
+        if self.expected_commit_sha is not None:
+            data["expected_commit_sha"] = self.expected_commit_sha
+        return data
+
+
+def compute_institutional_pointer_hash(entity_type: str, entity: Any) -> str:
+    """Calcula hash canônico determinístico de entidade institucional para validação de ponteiro."""
+    if entity_type == "context_item":
+        payload: dict[str, Any] = {
+            "entity_type": "context_item",
+            "id": entity.id,
+            "project_id": entity.project_id,
+            "title": entity.title,
+            "payload": entity.payload,
+            "content_hash": entity.content_hash,
+            "lifecycle_state": entity.lifecycle_state.value,
+            "verification_state": entity.verification_state.value,
+            "version": entity.version,
+        }
+    elif entity_type == "decision":
+        payload = {
+            "entity_type": "decision",
+            "id": entity.id,
+            "project_id": entity.project_id,
+            "statement": entity.statement,
+            "rationale": entity.rationale,
+            "scope": list(entity.scope),
+            "lifecycle_state": entity.lifecycle_state.value,
+            "verification_state": entity.verification_state.value,
+            "approved_at": entity.approved_at,
+        }
+    elif entity_type == "skill":
+        payload = {
+            "entity_type": "skill",
+            "id": entity.id,
+            "name": entity.name,
+            "description": entity.description,
+            "body_markdown": entity.body_markdown,
+            "review_state": entity.review_state.value,
+            "commit_sha": entity.commit_sha,
+            "reviewed_at": entity.reviewed_at,
+        }
+    else:
+        raise ValueError(f"entity_type institucional não suportado: {entity_type!r}")
+    return compute_content_hash(payload)

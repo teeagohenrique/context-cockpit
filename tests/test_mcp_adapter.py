@@ -39,6 +39,7 @@ TOOL_NAMES = (
     "get_envelope_state",
     "get_governed_knowledge",
     "get_compiled_context",
+    "resolve_context_pointer",
 )
 EXTRA_KEYS = ("extra", "token", "raw_token")
 
@@ -57,12 +58,18 @@ EXPECTED_HINTS_BY_TOOL = {
         "destructiveHint": False,
         "openWorldHint": False,
     },
+    "resolve_context_pointer": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "openWorldHint": False,
+    },
 }
 EXPECTED_TITLES = {
     "get_project_brief": "Resumo do projeto",
     "get_envelope_state": "Estado do envelope de missão",
     "get_governed_knowledge": "Conhecimento institucional governado",
     "get_compiled_context": "Get Compiled Context",
+    "resolve_context_pointer": "Resolve Context Pointer",
 }
 
 
@@ -72,6 +79,9 @@ def _valid_args(tool_name: str) -> dict[str, Any]:
         base["kind"] = "decisions"
     elif tool_name == "get_compiled_context":
         base["package_id"] = "pkg_1"
+    elif tool_name == "resolve_context_pointer":
+        base["package_id"] = "pkg_1"
+        base["entity_id"] = "ent_1"
     return base
 
 
