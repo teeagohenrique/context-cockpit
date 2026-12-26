@@ -98,7 +98,7 @@ Para preservar `TRUSTED_TCB_PATHS` sem incorporar parser AST diretamente na TCB:
 A suíte offline da Fase 4.4 valida apenas invariantes estruturais e determinísticas em fixtures locais e SQLite temporário; **não comprova economia real de tokens, latência ou *prompt caching***, que permanecem condicionados ao protocolo controlado da **H1 (Onda 6)** e à integração vertical da Onda 5.
 
 ### 4.3 Travas obrigatórias pré-Onda 5
-1. **R1 (PR TCB em `domain/security.py`):** endurecer `detect_secrets`/`redact_secrets` para JSON (`{"password": "..."}`), sequências ANSI, `\n` literal de dois caracteres e tokens prefixados (`TOKEN_ghp_...`) antes de conectar `failure_delta.py` a qualquer agente.
+1. **R1 (PR TCB em `domain/security.py`) — RESOLVIDO:** `detect_secrets`/`redact_secrets` endurecidos para JSON (`{"password": "..."}`), JSON escapado, sequências ANSI (incluindo detecção fail-closed de ANSI split), escapes literais (`\n`, `\r`, `\t`, `\\n`), tokens prefixados (`TOKEN_ghp_...`) e sufixos (`_SUFFIX`/`-SUFFIX`), com idempotência e proteção linear contra ReDoS.
 2. **R2 e R4 (`failure_delta.py`):** corrigir casamento de ponteiros para caminhos Windows (`src\a.py`), `./src/a.py`, tracebacks absolutos e ponto final, além dos itens baixos aplicáveis (`U+2028` e `termination_state="termination_unconfirmed"`).
 3. **R3 (Critério de aceite da Onda 5):** o podador automático só pode operar após `validate_prunable_candidates`, com teste de integração obrigatório.
 4. **Telemetria (`opencode_adapter.py`, linha 827):** auditar e resolver `step_count != 1` e verificar `tokens_in` vs `tokens_cache_read` em um evento `step_finish` real.

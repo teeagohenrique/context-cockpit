@@ -108,10 +108,6 @@ def test_offline_validation_outside_tcb_and_not_imported_in_src() -> None:
                 assert "offline_validation" not in node.module
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="R1 (lacuna conhecida em domain/security.py): formatos ainda não detectados.",
-)
 @pytest.mark.parametrize(
     ("secret_text", "secret_needle"),
     [
@@ -121,7 +117,7 @@ def test_offline_validation_outside_tcb_and_not_imported_in_src() -> None:
         ("TOKEN_" + "ghp_" + ("E" * 36), "ghp_" + ("E" * 36)),
     ],
 )
-def test_known_gap_r1_secret_formats_xfail(secret_text: str, secret_needle: str) -> None:
+def test_r1_secret_formats_redacted(secret_text: str, secret_needle: str) -> None:
     rec = FailureDeltaRecord(
         attempt_id="prp_r1",
         mission_id="msn_r1",
