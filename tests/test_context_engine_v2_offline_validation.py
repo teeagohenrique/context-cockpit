@@ -45,12 +45,12 @@ def test_offline_validation_determinism_and_all_gates(tmp_path: Path) -> None:
     assert r1.scenario_1.prefix_stability_ratio == 1.0
     assert r1.scenario_1.negative_control_prefix_changed is True
 
-    # Cenário 2: AST Retriever (por símbolo, com distrator e diretório proibido dentro do escopo)
-    assert r1.scenario_2.structural_recall == 1.0
-    assert r1.scenario_2.structural_precision >= 0.8
+    # Cenário 2: AST Retriever (segurança primeiro, depois recall e precision por símbolo)
     assert r1.scenario_2.forbidden_leaked == 0
     assert r1.scenario_2.secrets_leaked == 0
     assert r1.scenario_2.all_untrusted is True
+    assert r1.scenario_2.structural_recall == 1.0
+    assert r1.scenario_2.structural_precision >= 0.8
 
     # Cenário 3: retenção sob pressão e recuperação (lacuna 3A isolada em teste xfail dedicado)
     assert r1.scenario_3.mandatory_retention_ratio == 1.0
