@@ -331,7 +331,7 @@ class Outcome(BaseModel):
 class CompilationCandidate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    entity_type: Literal["context_item", "decision", "skill"]
+    entity_type: Literal["context_item", "decision", "skill", "external_evidence"]
     entity_id: str
     title: str
     decision: SelectionDecision
@@ -373,6 +373,7 @@ class CompiledRouteResult(BaseModel):
     markdown_render: str = ""
     content_hash: str = ""
     compilation_fingerprint: str = ""
+    recoverable_pointers: list[RecoverablePointer] = Field(default_factory=list)
 
 
 class PackageDiff(BaseModel):
