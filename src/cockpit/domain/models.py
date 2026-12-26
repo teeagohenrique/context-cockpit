@@ -21,6 +21,7 @@ from cockpit.domain.enums import (
     EngineeringMemoryType,
     EvidenceRelationType,
     EvidenceSourceType,
+    ExternalCandidateType,
     GoalPlanStatus,
     GovernanceVerdict,
     IncludedLevel,
@@ -44,6 +45,7 @@ from cockpit.domain.enums import (
     SignalConfidence,
     SignalSeverity,
     StageStatus,
+    ValidityState,
     VerificationState,
 )
 from cockpit.domain.security import compute_content_hash
@@ -1232,3 +1234,126 @@ class ProjectSignalsReport(BaseModel):
     signals: list[OperationalSignal] = Field(default_factory=list)
     recommendations: list[OperationalRecommendation] = Field(default_factory=list)
     decision_history: list[RecommendationDecisionRecord] = Field(default_factory=list)
+
+
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} deve ser uma string não vazia.")
+    return value
+
+
+def _require_non_negative_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} deve ser um inteiro >= 0 (bool não é permitido).")
+    return value
+
+
+class ExternalContextCandidate(BaseModel):
+    """Candidato externo estruturado e não confiável para entrada no ContextCompiler (AUD-004)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    candidate_id: str
+    entity_type: ExternalCandidateType
+    locator: str
+    origin: str
+    content: str
+    estimated_tokens: int
+    content_hash: str
+    untrusted: Literal[True] = True
+    commit_sha: str | None = None
+    file_hash: str | None = None
+    validity_state: ValidityState = ValidityState.UNKNOWN
+    relevance_signals: tuple[str, ...] = ()
+
+    @field_validator("untrusted", mode="before")
+    @classmethod
+    def _validate_untrusted(cls, v: Any) -> Literal[True]:
+        if v is not True:
+            raise ValueError("ExternalContextCandidate exige untrusted=True.")
+        return True
+
+    @field_validator("estimated_tokens", mode="before")
+    @classmethod
+    def _validate_estimated_tokens(cls, v: Any) -> int:
+        return _require_non_negative_int(v, "estimated_tokens")
+
+    @field_validator("candidate_id", "locator", "origin", "content", "content_hash", mode="before")
+    @classmethod
+    def _validate_required_non_empty(cls, v: Any, info: Any) -> str:
+        return _require_non_empty_str(v, info.field_name)
+
+    @field_validator("commit_sha", "file_hash", mode="before")
+    @classmethod
+    def _validate_optional_non_empty(cls, v: Any, info: Any) -> str | None:
+        if v is None:
+            return None
+        return _require_non_empty_str(v, info.field_name)
+
+    @field_validator("relevance_signals", mode="before")
+    @classmethod
+    def _validate_relevance_signals(cls, v: Any) -> tuple[str, ...]:
+        if isinstance(v, (str, bytes)) or not isinstance(v, (tuple, list)):
+            raise ValueError("relevance_signals deve ser uma tupla ou lista de strings não vazias.")
+        return tuple(_require_non_empty_str(item, "relevance_signals[]") for item in v)
+
+    @model_validator(mode="after")
+    def _validate_content_hash_integrity(self) -> ExternalContextCandidate:
+        expected = compute_content_hash(self.content)
+        if self.content_hash != expected:
+            raise ValueError("content_hash deve corresponder a compute_content_hash(content).")
+        return self
+
+    def fingerprint_payload(self) -> dict[str, Any]:
+        """Retorna representação determinística para assinatura em compilation_fingerprint."""
+        return {
+            "candidate_id": self.candidate_id,
+            "entity_type": self.entity_type.value,
+            "locator": self.locator,
+            "origin": self.origin,
+            "content_hash": self.content_hash,
+            "file_hash": self.file_hash,
+            "commit_sha": self.commit_sha,
+            "validity_state": self.validity_state.value,
+            "estimated_tokens": self.estimated_tokens,
+            "untrusted": self.untrusted,
+            "relevance_signals": list(self.relevance_signals),
+        }
+
+
+class RecoverablePointer(BaseModel):
+    """Ponteiro compacto de item omitido para recuperação governada sob demanda (AUD-004)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    entity_type: str
+    entity_id: str
+    locator: str
+    reason_code: str
+    estimated_tokens: int
+    retrieval_ref: str
+    validity_state: ValidityState = ValidityState.UNKNOWN
+
+    @field_validator("estimated_tokens", mode="before")
+    @classmethod
+    def _validate_estimated_tokens(cls, v: Any) -> int:
+        return _require_non_negative_int(v, "estimated_tokens")
+
+    @field_validator(
+        "entity_type", "entity_id", "locator", "reason_code", "retrieval_ref", mode="before"
+    )
+    @classmethod
+    def _validate_required_non_empty(cls, v: Any, info: Any) -> str:
+        return _require_non_empty_str(v, info.field_name)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Retorna representação determinística serializável do ponteiro recuperável."""
+        return {
+            "entity_type": self.entity_type,
+            "entity_id": self.entity_id,
+            "locator": self.locator,
+            "reason_code": self.reason_code,
+            "estimated_tokens": self.estimated_tokens,
+            "retrieval_ref": self.retrieval_ref,
+            "validity_state": self.validity_state.value,
+        }
