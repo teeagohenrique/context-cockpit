@@ -277,3 +277,15 @@ class RecommendationDecisionType(StrEnum):
     MODIFIED_AND_ACCEPTED = "modified_and_accepted"
     REJECTED = "rejected"
     DEFERRED = "deferred"
+
+
+class ValidityState(StrEnum):
+    CURRENT = "CURRENT"
+    STALE = "STALE"
+    UNKNOWN = "UNKNOWN"
+
+
+class ExternalCandidateType(StrEnum):
+    CODE_SYMBOL = "CODE_SYMBOL"
+    CODE_EXCERPT = "CODE_EXCERPT"
+    FAILURE_DELTA = "FAILURE_DELTA"
