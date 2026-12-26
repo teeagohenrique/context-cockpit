@@ -6,10 +6,18 @@ import json
 from typing import Any
 
 from cockpit.domain.enums import IncludedLevel, RouteType
-from cockpit.domain.models import ContextItem, Decision, Project, Skill, Stage
+from cockpit.domain.models import (
+    ContextItem,
+    Decision,
+    ExternalContextCandidate,
+    Project,
+    Skill,
+    Stage,
+)
 from cockpit.export.renderer import (
     TokenEstimator,
     build_canonical_snapshot,
+    format_external_evidence_block,
     format_skill_block,
     format_skill_payload,
     render_package_markdown,
@@ -67,3 +75,11 @@ def estimate_skill(
 ) -> int:
     skl = format_skill_payload(skill, level, selected_resources)
     return estimator.count(format_skill_block(skl))
+
+
+def estimate_external_candidate(
+    estimator: TokenEstimator,
+    candidate: ExternalContextCandidate,
+) -> int:
+    ev_dict = {**candidate.fingerprint_payload(), "content": candidate.content}
+    return estimator.count(format_external_evidence_block(ev_dict))
