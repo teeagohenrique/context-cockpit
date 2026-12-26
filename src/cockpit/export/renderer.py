@@ -68,12 +68,28 @@ def format_package_metadata_lines(
     ]
 
 
+def _sanitize_markdown_inline_token(value: Any) -> str:
+    """Normaliza valor não confiável para uso seguro em span Markdown inline (`...`)."""
+    text = str(value if value is not None else "")
+    # Colapsa quebras de linha e tabs para impedir injeção de novos blocos/títulos Markdown
+    text = " ".join(text.replace("\r", " ").replace("\n", " ").replace("\t", " ").split())
+    # Impede fechamento prematuro de crase inline e quebra de colunas delimitadas por pipe
+    return text.replace("`", "'").replace("|", "/")
+
+
 def format_recoverable_pointer_line(ptr: dict[str, Any]) -> str:
     """Formata uma linha compacta do índice de itens omitidos recuperáveis."""
+    entity_type = _sanitize_markdown_inline_token(ptr.get("entity_type"))
+    entity_id = _sanitize_markdown_inline_token(ptr.get("entity_id"))
+    locator = _sanitize_markdown_inline_token(ptr.get("locator"))
+    reason_code = _sanitize_markdown_inline_token(ptr.get("reason_code"))
+    validity_state = _sanitize_markdown_inline_token(ptr.get("validity_state"))
+    retrieval_ref = _sanitize_markdown_inline_token(ptr.get("retrieval_ref"))
+    estimated_tokens = int(ptr.get("estimated_tokens") or 0)
     return (
-        f"- `{ptr['entity_type']}` (`{ptr['entity_id']}`) | `{ptr['locator']}` | "
-        f"motivo: `{ptr['reason_code']}` | tamanho estimado: ~{ptr['estimated_tokens']} tokens | "
-        f"validade: `{ptr['validity_state']}` | ref: `{ptr['retrieval_ref']}`"
+        f"- `{entity_type}` (`{entity_id}`) | `{locator}` | "
+        f"motivo: `{reason_code}` | tamanho estimado: ~{estimated_tokens} tokens | "
+        f"validade: `{validity_state}` | ref: `{retrieval_ref}`"
     )
 
 

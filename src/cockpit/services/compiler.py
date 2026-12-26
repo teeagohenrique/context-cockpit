@@ -239,6 +239,13 @@ class ContextCompiler:
             ],
         }
         if external_candidates:
+            seen_ext_ids: set[str] = set()
+            for ext in external_candidates:
+                if ext.candidate_id in seen_ext_ids:
+                    raise ValueError(
+                        f"candidate_id duplicado em external_candidates: {ext.candidate_id!r}"
+                    )
+                seen_ext_ids.add(ext.candidate_id)
             sorted_ext_for_fp = sorted(external_candidates, key=lambda c: c.candidate_id)
             fingerprint_payload["external_candidates"] = [
                 c.fingerprint_payload() for c in sorted_ext_for_fp

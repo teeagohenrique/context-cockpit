@@ -387,3 +387,55 @@ def test_footer_metadata_and_pointer_reservation_matches_rendered_footer(tmp_pat
     )
     assert rendered_footer == expected_footer
     assert est.count(rendered_footer) == est.count(expected_footer)
+
+
+def test_recoverable_pointer_index_sanitizes_markdown_injection(tmp_path: Path) -> None:
+    """Crases, quebras de linha, pipes e títulos Markdown em campos não confiáveis são neutralizados."""
+    _repo, compiler, _project, stage = _setup_stage(tmp_path)
+    malicious = _ext_cand(
+        "cand-`inj`\n# FakeHeading",
+        "stale body",
+        locator="src/a.py|b\r\n## Injected Heading\n`break`",
+        validity=ValidityState.STALE,
+    )
+    res = compiler.compile_route(
+        stage.id,
+        RouteType.FOCUS,
+        4000,
+        external_candidates=(malicious,),
+    )
+    idx_section = res.markdown_render.split("## Índice de Itens Omitidos Recuperáveis\n", 1)[1]
+    idx_lines = [line for line in idx_section.splitlines() if line.strip()]
+    assert len(idx_lines) == 1
+    assert "\n# FakeHeading" not in idx_section
+    assert "\n## Injected Heading" not in idx_section
+    assert idx_lines[0].startswith("- `external_evidence` (`cand-'inj' # FakeHeading`) | ")
+
+
+def test_duplicate_external_candidate_id_fails_closed_in_both_orders(tmp_path: Path) -> None:
+    """IDs duplicados em external_candidates devem falhar de forma fechada independente da ordem."""
+    import pytest
+
+    _repo, compiler, _project, stage = _setup_stage(tmp_path)
+    cand_stale = _ext_cand(
+        "dup-id",
+        "stale content",
+        locator="src/stale.py:1-5",
+        validity=ValidityState.STALE,
+    )
+    cand_current = _ext_cand(
+        "dup-id",
+        "current content",
+        locator="src/current.py:1-5",
+        validity=ValidityState.CURRENT,
+    )
+
+    with pytest.raises(ValueError, match="candidate_id duplicado"):
+        compiler.compile_route(
+            stage.id, RouteType.FOCUS, 4000, external_candidates=(cand_stale, cand_current)
+        )
+
+    with pytest.raises(ValueError, match="candidate_id duplicado"):
+        compiler.compile_route(
+            stage.id, RouteType.FOCUS, 4000, external_candidates=(cand_current, cand_stale)
+        )
