@@ -186,7 +186,7 @@ All four tools are **read-only over domain data** (`readOnlyHint=True`; `readOnl
 ### Requirements
 
 - Python compatible with `pyproject.toml` (3.11+; tested on `3.12` and `3.13` in Linux CI)
-- Node.js & npm (for building and testing the React frontend)
+- Node.js 24 LTS (>= 24.15.0, < 25) & npm (for building and testing the React frontend)
 - Git
 - Windows 10/11 (required only for Win32 AppContainer / Job Object execution; Control Plane, API, frontend, and domain tests run on both Linux and Windows)
 
