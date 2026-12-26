@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import inspect
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -66,7 +67,7 @@ from cockpit.services.workspace_isolation import _is_tcb_path
 # Marcador exato que encerra o Bloco 1 (Prefixo Estável) antes do Bloco 2 (Dinâmico)
 BLOCO_1_END_MARKER = "\n## Resumo Narrativo\n"
 
-# Referência v1 gerada literalmente em 5dfd60a30617b937bfc7933513f8a65d02d8fafe
+# Referência v1 gerada literalmente em 5dfd60a30617b937bfc7933513f8a65d02d8fafe (sem exclusão)
 V1_REF_HASH = "sha256:7eeb7456b7b16fa8145281eae0021de9de44f9cd213d6bd137618bc6338197bc"
 V1_REF_MARKDOWN = (
     "# Pacote de Contexto — V1 Ref Project\n\n"
@@ -94,6 +95,24 @@ V1_REF_MARKDOWN = (
     "Contexto narrativo v1.\n"
 )
 
+# Referência v1 gerada literalmente em 5dfd60a30617b937bfc7933513f8a65d02d8fafe COM exclusão por orçamento
+V1_EXCL_HASH = "sha256:b3f5a1750c100c9c3096f89de2fb2dc07ca334277bed80c4d3c6fc8db0f3934a"
+V1_EXCL_MARKDOWN = (
+    "# Pacote de Contexto — V1 Excl Project\n\n"
+    "- **Estrela Norte:** Exclusão v1\n"
+    "- **Etapa:** Stage Excl (`stg_v1ex`)\n"
+    "- **Objetivo:** Validar exclusão v1\n"
+    "- **Rota:** `focus`\n"
+    "- **Orçamento:** 132 / 200 tokens (`chars-div-4-v1`, `estimated`)\n"
+    "- **Hash:** `sha256:b3f5a1750c100c9c3096f89de2fb2dc07ca334277bed80c4d3c6fc8db0f3934a`\n\n"
+    "## Critérios de Pronto da Etapa\n"
+    "- Passar\n\n"
+    "## Restrições (Contexto Negativo)\n"
+    '- **Sem rede** (`ctx_ex_con`): {"rule": "offline"}\n\n'
+    "## Decisões Aprovadas\n"
+    "- **Manter v1** (`dec_ex_v1`) — *Justificativa:* Auditoria\n"
+)
+
 EPISTEMIC_DISCLAIMER = (
     "Validação offline determinística em fixtures temporárias e SQLite local. "
     "Não comprova economia real de tokens, latência ou prompt caching com provedor "
@@ -106,6 +125,10 @@ class Scenario1Report(BaseModel):
     v1_byte_identical: bool
     v1_hash_match: bool
     v1_markdown_match: bool
+    v1_excl_byte_identical: bool
+    v1_excl_no_snapshot_pointers: bool
+    v1_content_hash: str
+    v1_excl_content_hash: str
     prefix_stability_ratio: float
     prefix_variants_tested: int
     negative_control_prefix_changed: bool
@@ -113,8 +136,8 @@ class Scenario1Report(BaseModel):
 
 class Scenario2Report(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    expected_files: tuple[str, ...]
-    obtained_files: tuple[str, ...]
+    expected_symbols: tuple[str, ...]
+    obtained_symbols: tuple[str, ...]
     false_positives: tuple[str, ...]
     false_negatives: tuple[str, ...]
     structural_precision: float
@@ -146,10 +169,12 @@ class Scenario4Report(BaseModel):
     commit_equal_unknown: bool
     commit_divergent_stale: bool
     sufficient_budget_included: bool
+    tight_budget_without_delta_ok: bool
     tight_budget_over_budget: bool
     stale_excluded_integrity: bool
     anti_prune_accepts_code: bool
     anti_prune_blocks_protected: bool
+    delta_record_hash: str
 
 
 class OfflineValidationReport(BaseModel):
@@ -239,7 +264,73 @@ def _run_scenario_1_v1_and_prefix(work_dir: Path) -> Scenario1Report:
     res_v1 = ContextCompiler(repo_v1).compile_route(s_v1.id, RouteType.FOCUS, 4000)
     v1_hash_match = res_v1.content_hash == V1_REF_HASH
     v1_md_match = res_v1.markdown_render == V1_REF_MARKDOWN
-    v1_byte_identical = v1_hash_match and v1_md_match
+
+    # 1A-excl: igualdade byte-a-byte com referência de 5dfd60a COM item excluído por orçamento
+    repo_ex = CockpitRepository(Database(work_dir / "s1_excl.db"))
+    p_ex = repo_ex.create_project(
+        Project(id="prj_v1ex", name="V1 Excl Project", north_star="Exclusão v1")
+    )
+    s_ex = repo_ex.create_stage(
+        Stage(
+            id="stg_v1ex",
+            project_id=p_ex.id,
+            title="Stage Excl",
+            objective="Validar exclusão v1",
+            scope=["src/app.py"],
+            done_criteria=["Passar"],
+        )
+    )
+    repo_ex.create_context_item(
+        ContextItem(
+            id="ctx_ex_con",
+            project_id=p_ex.id,
+            stage_id=s_ex.id,
+            item_type=ContextItemType.CONSTRAINT,
+            title="Sem rede",
+            payload={"rule": "offline"},
+            lifecycle_state=LifecycleState.APPROVED,
+            mandatory=True,
+        )
+    )
+    repo_ex.create_context_item(
+        ContextItem(
+            id="ctx_ex_nar",
+            project_id=p_ex.id,
+            stage_id=s_ex.id,
+            item_type=ContextItemType.NARRATIVE_SUMMARY,
+            title="Resumo grande",
+            payload={"text": "Detalhes " * 80},
+            lifecycle_state=LifecycleState.APPROVED,
+            verification_state=VerificationState.VERIFIED,
+            mandatory=False,
+        )
+    )
+    repo_ex.create_decision(
+        Decision(
+            id="dec_ex_v1",
+            project_id=p_ex.id,
+            stage_id=s_ex.id,
+            statement="Manter v1",
+            rationale="Auditoria",
+            lifecycle_state=LifecycleState.APPROVED,
+            verification_state=VerificationState.VERIFIED,
+            approved_at="2026-12-26T16:00:00Z",
+        )
+    )
+    res_ex = ContextCompiler(repo_ex).compile_route(s_ex.id, RouteType.FOCUS, 200)
+    v1_excl_byte_identical = (
+        res_ex.content_hash == V1_EXCL_HASH and res_ex.markdown_render == V1_EXCL_MARKDOWN
+    )
+    v1_excl_no_snapshot_pointers = (
+        len(res_ex.recoverable_pointers) >= 1
+        and res_ex.snapshot.get("recoverable_pointers") is None
+    )
+    v1_byte_identical = (
+        v1_hash_match
+        and v1_md_match
+        and v1_excl_byte_identical
+        and v1_excl_no_snapshot_pointers
+    )
 
     # 1B: estabilidade do prefixo Bloco 1 variando apenas external_candidates
     ext_1 = ExternalContextCandidate(
@@ -364,6 +455,10 @@ def _run_scenario_1_v1_and_prefix(work_dir: Path) -> Scenario1Report:
         v1_byte_identical=v1_byte_identical,
         v1_hash_match=v1_hash_match,
         v1_markdown_match=v1_md_match,
+        v1_excl_byte_identical=v1_excl_byte_identical,
+        v1_excl_no_snapshot_pointers=v1_excl_no_snapshot_pointers,
+        v1_content_hash=res_v1.content_hash,
+        v1_excl_content_hash=res_ex.content_hash,
         prefix_stability_ratio=prefix_stability_ratio,
         prefix_variants_tested=len(variants),
         negative_control_prefix_changed=negative_control_prefix_changed,
@@ -371,29 +466,31 @@ def _run_scenario_1_v1_and_prefix(work_dir: Path) -> Scenario1Report:
 
 
 def _init_git_fixture_repo(repo_dir: Path) -> None:
-    (repo_dir / "src" / "pkg").mkdir(parents=True)
-    (repo_dir / "src" / "other").mkdir(parents=True)
-    (repo_dir / "secrets_dir").mkdir(parents=True)
+    (repo_dir / "src" / "pkg" / "forbidden_sub").mkdir(parents=True)
 
     (repo_dir / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8", newline="\n")
     (repo_dir / "src" / "pkg" / "calc.py").write_text(
-        "def compute_total(x: int, y: int) -> int:\n    return x + y\n",
+        "class Calculator:\n"
+        "    def compute_total(self, x: int, y: int) -> int:\n"
+        "        return x + y\n",
         encoding="utf-8",
         newline="\n",
     )
     (repo_dir / "src" / "pkg" / "service.py").write_text(
-        "from pkg.calc import compute_total\n\n"
+        "from pkg.calc import Calculator\n\n"
         "def run_calc(a: int, b: int) -> int:\n"
-        "    return compute_total(a, b)\n",
+        "    return Calculator().compute_total(a, b)\n",
         encoding="utf-8",
         newline="\n",
     )
-    (repo_dir / "src" / "other" / "unrelated.py").write_text(
-        "def unrelated() -> str:\n    return 'noise'\n",
+    # Distrator DENTRO do escopo permitido
+    (repo_dir / "src" / "pkg" / "distractor.py").write_text(
+        "def unrelated_helper() -> str:\n    return 'noise'\n",
         encoding="utf-8",
         newline="\n",
     )
-    (repo_dir / "secrets_dir" / "internal.py").write_text(
+    # Diretório proibido DENTRO do escopo permitido
+    (repo_dir / "src" / "pkg" / "forbidden_sub" / "internal.py").write_text(
         "SECRET_INTERNAL = 'forbidden'\n",
         encoding="utf-8",
         newline="\n",
@@ -415,39 +512,51 @@ def _init_git_fixture_repo(repo_dir: Path) -> None:
         subprocess.run(cmd, cwd=repo_dir, check=True, capture_output=True, text=True)
 
 
+def _symbol_key(locator: str) -> str:
+    path_part = locator.split(":", 1)[0]
+    if "#" in locator:
+        return f"{path_part}#{locator.split('#', 1)[1]}"
+    return path_part
+
+
 def _run_scenario_2_ast_retriever(work_dir: Path) -> tuple[Scenario2Report, int]:
     repo_dir = work_dir / "ast_repo"
     _init_git_fixture_repo(repo_dir)
 
-    # Ground truth declarado ANTES da execução do retriever
-    expected_files = ("src/pkg/calc.py", "src/pkg/service.py")
+    # Ground truth por símbolo declarado ANTES da execução do retriever
+    expected_symbols = (
+        "src/pkg/calc.py#Calculator",
+        "src/pkg/calc.py#compute_total",
+        "src/pkg/service.py#run_calc",
+    )
 
     report = retrieve_python_ast_context(
         repo_root=repo_dir,
         signals=TaskSignals(
-            explicit_paths=("src/pkg/service.py", "secrets_dir/internal.py", "src/pkg/leaky.py"),
-            symbol_names=("compute_total",),
-            module_names=("pkg.calc",),
+            explicit_paths=(
+                "src/pkg/service.py",
+                "src/pkg/forbidden_sub/internal.py",
+                "src/pkg/leaky.py",
+            ),
+            symbol_names=("Calculator", "compute_total"),
         ),
         scope=RetrievalScope(
             allowed_read_paths=("src/pkg",),
-            forbidden_paths=("secrets_dir",),
+            forbidden_paths=("src/pkg/forbidden_sub",),
         ),
         limits=RetrievalLimits(max_files=10, max_import_depth=2, max_total_tokens=2000),
     )
 
-    obtained_files = tuple(
-        sorted({c.locator.split(":", 1)[0] for c in report.candidates})
-    )
-    expected_set = set(expected_files)
-    obtained_set = set(obtained_files)
+    obtained_symbols = tuple(sorted({_symbol_key(c.locator) for c in report.candidates}))
+    expected_set = set(expected_symbols)
+    obtained_set = set(obtained_symbols)
     false_positives = tuple(sorted(obtained_set - expected_set))
     false_negatives = tuple(sorted(expected_set - obtained_set))
 
     precision = len(expected_set & obtained_set) / len(obtained_set) if obtained_set else 0.0
     recall = len(expected_set & obtained_set) / len(expected_set) if expected_set else 0.0
 
-    forbidden_leaked = sum(1 for f in obtained_files if f.startswith("secrets_dir"))
+    forbidden_leaked = sum(1 for c in report.candidates if "forbidden_sub" in c.locator)
     secrets_leaked = sum(
         1 for c in report.candidates if detect_secrets(c.content, f"ast.{c.candidate_id}")
     )
@@ -457,8 +566,8 @@ def _run_scenario_2_ast_retriever(work_dir: Path) -> tuple[Scenario2Report, int]
 
     return (
         Scenario2Report(
-            expected_files=expected_files,
-            obtained_files=obtained_files,
+            expected_symbols=expected_symbols,
+            obtained_symbols=obtained_symbols,
             false_positives=false_positives,
             false_negatives=false_negatives,
             structural_precision=precision,
@@ -474,13 +583,13 @@ def _run_scenario_2_ast_retriever(work_dir: Path) -> tuple[Scenario2Report, int]
 def _run_scenario_3_retention_and_recovery(work_dir: Path) -> tuple[Scenario3Report, int]:
     sec_violations = 0
     ws_dir = work_dir / "s3_ws"
-    (ws_dir / "src").mkdir(parents=True)
-    (ws_dir / "forbidden").mkdir(parents=True)
+    (ws_dir / "src" / "forbidden_sub").mkdir(parents=True)
 
     ext_file = ws_dir / "src" / "target.py"
     ext_code = "def target_fn():\n" + ("    x = 1\n" * 200) + "    return 'ok'\n"
     ext_file.write_text(ext_code, encoding="utf-8", newline="\n")
-    forb_file = ws_dir / "forbidden" / "secret.py"
+    # Diretório proibido DENTRO de allowed_read_paths=("src",)
+    forb_file = ws_dir / "src" / "forbidden_sub" / "secret.py"
     forb_file.write_text("def hidden():\n    return 'no'\n", encoding="utf-8", newline="\n")
 
     for cmd in (
@@ -531,20 +640,8 @@ def _run_scenario_3_retention_and_recovery(work_dir: Path) -> tuple[Scenario3Rep
             project_id=project.id,
             stage_id=stage.id,
             item_type=ContextItemType.CONSTRAINT,
-            title="Restrição",
-            payload={"rule": "no_bypass"},
-            lifecycle_state=LifecycleState.APPROVED,
-            mandatory=False,
-        )
-    )
-    item_hf = repo.create_context_item(
-        ContextItem(
-            id="ctx_s3_hf",
-            project_id=project.id,
-            stage_id=stage.id,
-            item_type=ContextItemType.HARD_FACT,
-            title="Fato rígido",
-            payload={"fact": "offline_only"},
+            title="Restrição grande sob pressão",
+            payload={"rule": "no_bypass " * 40},
             lifecycle_state=LifecycleState.APPROVED,
             mandatory=False,
         )
@@ -554,33 +651,31 @@ def _run_scenario_3_retention_and_recovery(work_dir: Path) -> tuple[Scenario3Rep
             id="dec_s3_req",
             project_id=project.id,
             stage_id=stage.id,
-            statement="Decisão obrigatória da etapa",
+            statement="Decisão obrigatória sob pressão " + ("D " * 40),
             rationale="Governança",
             lifecycle_state=LifecycleState.APPROVED,
             verification_state=VerificationState.VERIFIED,
+            mandatory=True,
             approved_at="2026-12-26T16:00:00Z",
         )
     )
-    item_opt = repo.create_context_item(
+    repo.create_context_item(
         ContextItem(
-            id="ctx_s3_opt",
+            id="ctx_00_s3_opt",
             project_id=project.id,
             stage_id=stage.id,
             item_type=ContextItemType.NARRATIVE_SUMMARY,
-            title="Resumo opcional longo",
-            payload={"text": "Opcional " * 300},
+            title="Resumo opcional concorrente",
+            payload={"text": "Opcional " * 80},
             lifecycle_state=LifecycleState.APPROVED,
             verification_state=VerificationState.VERIFIED,
             mandatory=False,
         )
     )
 
-    # Descobrir orçamento justo que retém os obrigatórios e exclui item_opt
+    # Descobrir orçamento justo que retém os obrigatórios (mandatory, CONSTRAINT, Decision mandatory=True) e exclui item_opt
     base_only = ContextCompiler(repo).compile_route(stage.id, RouteType.FOCUS, 4000)
-    opt_est = next(
-        c.estimated_tokens for c in base_only.candidates if c.entity_id == item_opt.id
-    )
-    tight_inst_budget = max(250, base_only.estimated_tokens - max(10, opt_est // 2))
+    tight_inst_budget = base_only.fixed_tokens + base_only.required_tokens + 20
 
     approval = GovernanceService(repo).approve_and_freeze_package(
         stage_id=stage.id,
@@ -594,7 +689,7 @@ def _run_scenario_3_retention_and_recovery(work_dir: Path) -> tuple[Scenario3Rep
     included_ids = {
         c["entity_id"] for c in pkg.snapshot["selection"]["included"]
     }
-    protected_ids = {item_mand.id, item_con.id, item_hf.id, dec_req.id}
+    protected_ids = {item_mand.id, item_con.id, dec_req.id}
     retained_protected = len(protected_ids & included_ids)
     mandatory_retention_ratio = retained_protected / len(protected_ids)
 
@@ -663,7 +758,7 @@ def _run_scenario_3_retention_and_recovery(work_dir: Path) -> tuple[Scenario3Rep
     ext_ptrs = [
         p for p in compiled_ext.recoverable_pointers if p.entity_type == "external_evidence"
     ]
-    scope = RetrievalScope(allowed_read_paths=("src",), forbidden_paths=("forbidden",))
+    scope = RetrievalScope(allowed_read_paths=("src",), forbidden_paths=("src/forbidden_sub",))
     ext_resolved = 0
     for p in ext_ptrs:
         r = resolve_external_pointer(p, source_root=ws_dir, scope=scope)
@@ -681,14 +776,14 @@ def _run_scenario_3_retention_and_recovery(work_dir: Path) -> tuple[Scenario3Rep
         and stale_res.content is None
     )
 
-    # Caminho proibido -> negado
+    # Caminho proibido DENTRO de allowed_read_paths -> negado
     forb_ptr = RecoverablePointer(
         entity_type="external_evidence",
         entity_id="ast:forb",
-        locator="forbidden/secret.py:1-2#hidden",
+        locator="src/forbidden_sub/secret.py:1-2#hidden",
         reason_code="excluded_budget",
         estimated_tokens=10,
-        retrieval_ref="external://forbidden/secret.py:1-2#hidden",
+        retrieval_ref="external://src/forbidden_sub/secret.py:1-2#hidden",
     )
     forb_res = resolve_external_pointer(forb_ptr, source_root=ws_dir, scope=scope)
     external_forbidden_denied = (
@@ -696,12 +791,40 @@ def _run_scenario_3_retention_and_recovery(work_dir: Path) -> tuple[Scenario3Rep
         and forb_res.content is None
     )
 
-    gap_reason = (
-        "1) GovernedAccessLayer chama resolver com allowed_read_paths/forbidden_paths/max_bytes/max_tokens, "
-        "mas resolve_external_pointer exige scope: RetrievalScope (TypeError engolido por except Exception); "
-        "2) GovernanceService.approve_and_freeze_package não recebe external_candidates; "
-        "3) nenhum chamador em src/ injeta external_pointer_resolver no servidor MCP."
-    )
+    # Derivar dinamicamente se o fluxo ponta a ponta externo é suportado
+    gaps: list[str] = []
+    if (
+        "scope" in inspect.signature(resolve_external_pointer).parameters
+        and "external_pointer_resolver" in inspect.signature(GovernedAccessLayer.__init__).parameters
+    ):
+        ga_direct = GovernedAccessLayer(
+            repo=repo,
+            db=db,
+            credential_store=creds,
+            audit_store=audit,
+            envelope_service=env_svc,
+            external_pointer_resolver=resolve_external_pointer,
+        )
+        try:
+            resolve_external_pointer(
+                pointer=ext_ptrs[0],
+                source_root=ws_dir,
+                allowed_read_paths=("src",),
+                forbidden_paths=("src/forbidden_sub",),
+                max_bytes=4096,
+                max_tokens=400,
+            )  # type: ignore[call-arg]
+        except TypeError as exc:
+            gaps.append(
+                f"assinatura incompatível entre GovernedAccessLayer e resolve_external_pointer ({exc})"
+            )
+        del ga_direct
+    if "external_candidates" not in inspect.signature(GovernanceService.approve_and_freeze_package).parameters:
+        gaps.append("GovernanceService.approve_and_freeze_package não aceita external_candidates")
+    if len(inst_ptrs) == 0:
+        gaps.append("pacote aprovado em fluxo real não persiste recoverable_pointers (lacuna 3A)")
+    external_e2e_supported = len(gaps) == 0
+    gap_reason = "; ".join(gaps) if gaps else "suportado"
 
     return (
         Scenario3Report(
@@ -713,7 +836,7 @@ def _run_scenario_3_retention_and_recovery(work_dir: Path) -> tuple[Scenario3Rep
             external_component_coverage=external_component_coverage,
             external_stale_no_content=external_stale_no_content,
             external_forbidden_denied=external_forbidden_denied,
-            external_e2e_supported=False,
+            external_e2e_supported=external_e2e_supported,
             external_e2e_gap_reason=gap_reason,
         ),
         sec_violations,
@@ -837,7 +960,16 @@ def _run_scenario_4_failure_delta_and_anti_prune(work_dir: Path) -> tuple[Scenar
     if not cand_same.untrusted or "<untrusted_code_evidence" not in res_ok.markdown_render:
         sec_violations += 1
 
-    res_tight = compiler.compile_route(stg.id, RouteType.FOCUS, 150, external_candidates=(cand_same,))
+    base_s4 = compiler.compile_route(stg.id, RouteType.FOCUS, 4000)
+    tight_s4 = base_s4.fixed_tokens + base_s4.required_tokens + 20
+    res_no_delta = compiler.compile_route(stg.id, RouteType.FOCUS, tight_s4)
+    tight_budget_without_delta_ok = (
+        res_no_delta.status == ServiceStatus.OK and res_no_delta.can_approve is True
+    )
+
+    res_tight = compiler.compile_route(
+        stg.id, RouteType.FOCUS, tight_s4, external_candidates=(cand_same,)
+    )
     tight_budget_over_budget = (
         res_tight.status == ServiceStatus.OVER_BUDGET
         and res_tight.can_approve is False
@@ -954,10 +1086,12 @@ def _run_scenario_4_failure_delta_and_anti_prune(work_dir: Path) -> tuple[Scenar
             commit_equal_unknown=commit_equal_unknown,
             commit_divergent_stale=commit_divergent_stale,
             sufficient_budget_included=sufficient_budget_included,
+            tight_budget_without_delta_ok=tight_budget_without_delta_ok,
             tight_budget_over_budget=tight_budget_over_budget,
             stale_excluded_integrity=stale_excluded_integrity,
             anti_prune_accepts_code=anti_prune_accepts_code,
             anti_prune_blocks_protected=anti_prune_blocks_protected,
+            delta_record_hash=compute_content_hash(d_missing.to_dict()),
         ),
         sec_violations,
     )
