@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import tempfile
+import threading
 import time
 import unicodedata
 from enum import StrEnum
@@ -62,6 +64,15 @@ from cockpit.services.workspace_isolation import (
 )
 
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_RETRY_INFLIGHT_LOCK = threading.Lock()
+_RETRY_INFLIGHT_KEYS: set[tuple[str, str]] = set()
+
+
+def _db_identity_key(db: Any) -> str:
+    raw_path = getattr(db, "db_path", None)
+    if raw_path is not None and str(raw_path) != ":memory:":
+        return str(Path(str(raw_path)).resolve())
+    return f"mem:{id(db)}"
 
 
 class EgressBlockedError(RuntimeError):
@@ -320,6 +331,16 @@ class AgentProposalService:
         materialize_workspace: bool = False,
         trace_id: str | None = None,
     ) -> ProposalEvaluationResult:
+        """Gera e avalia proposta autônoma (``proposal_only``).
+
+        Quando ``envelope.retry_context_sha256`` estiver definido, exige status
+        ``AUTHORIZED``, correspondência exata de ``SHA-256(compiled_context)`` e
+        uso único com reserva atômica **intra-processo** (``threading.Lock`` +
+        conjunto in-flight) combinada com verificação persistida em
+        ``proposal_attempts`` (sem garantia atômica inter-processos na sub-janela
+        anterior ao commit de ``ProposalAttemptRecord``, por ausência de migration
+        ou novo status na Onda 5).
+        """
         envelope = self.repo.get_mission_envelope(envelope_id)
         if envelope is None:
             raise EnvelopeNotFoundError(f"MissionEnvelope não encontrado: {envelope_id}")
@@ -334,6 +355,84 @@ class AgentProposalService:
             raise EnvelopeIntegrityError(
                 f"Falha de integridade: envelope_hash de {envelope.id} diverge do conteúdo."
             )
+
+        inflight_key: tuple[str, str] | None = None
+        if envelope.retry_context_sha256 is not None:
+            if envelope.status != MissionEnvelopeStatus.AUTHORIZED:
+                raise EnvelopeStateError(
+                    f"Envelope de retry {envelope.id} exige status AUTHORIZED; atual é {envelope.status.value!r}."
+                )
+            if compiled_context is None or not compiled_context.strip():
+                raise EnvelopeIntegrityError(
+                    f"Envelope de retry {envelope.id} exige compiled_context não vazio correspondente a retry_context_sha256."
+                )
+            actual_ctx_sha = hashlib.sha256(compiled_context.encode("utf-8")).hexdigest()
+            if actual_ctx_sha != envelope.retry_context_sha256:
+                raise EnvelopeIntegrityError(
+                    f"compiled_context SHA-256 ({actual_ctx_sha}) diverge de retry_context_sha256 ({envelope.retry_context_sha256})."
+                )
+            candidate_key = (_db_identity_key(self.repo.db), envelope.id)
+            with _RETRY_INFLIGHT_LOCK:
+                if candidate_key in _RETRY_INFLIGHT_KEYS:
+                    raise EnvelopeStateError(
+                        f"Envelope de retry {envelope.id} já possui despacho em andamento neste processo."
+                    )
+                _RETRY_INFLIGHT_KEYS.add(candidate_key)
+                inflight_key = candidate_key
+
+        try:
+            if envelope.retry_context_sha256 is not None and self.repo.list_proposal_attempts(
+                envelope.project_id, envelope_id=envelope.id
+            ):
+                raise EnvelopeStateError(
+                    f"Envelope de retry {envelope.id} já foi consumido por tentativa anterior."
+                )
+            return self._execute_proposal_attempt(
+                envelope=envelope,
+                model=model,
+                compiled_context=compiled_context,
+                repo_root=repo_root,
+                timeout_seconds=timeout_seconds,
+                human_decision_requested=human_decision_requested,
+                mission_unrecoverable_reason=mission_unrecoverable_reason,
+                egress_policy=egress_policy,
+                provider=provider,
+                endpoint=endpoint,
+                purpose=purpose,
+                operation=operation,
+                authorization_ref=authorization_ref,
+                expected_package_hash=expected_package_hash,
+                authenticated_principal=authenticated_principal,
+                materialize_workspace=materialize_workspace,
+                trace_id=trace_id,
+            )
+        finally:
+            if inflight_key is not None:
+                with _RETRY_INFLIGHT_LOCK:
+                    _RETRY_INFLIGHT_KEYS.discard(inflight_key)
+
+    def _execute_proposal_attempt(
+        self,
+        *,
+        envelope: MissionEnvelope,
+        model: str,
+        compiled_context: str | None,
+        repo_root: Path | None,
+        timeout_seconds: int,
+        human_decision_requested: str | None,
+        mission_unrecoverable_reason: str | None,
+        egress_policy: EgressPolicy | None,
+        provider: str,
+        endpoint: str,
+        purpose: str,
+        operation: str,
+        authorization_ref: str,
+        expected_package_hash: str,
+        authenticated_principal: str,
+        materialize_workspace: bool,
+        trace_id: str | None,
+    ) -> ProposalEvaluationResult:
+        envelope_id = envelope.id
 
         expected_status = envelope.status
         expected_hash = envelope.envelope_hash

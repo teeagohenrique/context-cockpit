@@ -431,6 +431,161 @@ class PlannerAndEnvelopesMixin:
             )
         return new_envelope
 
+    def create_followup_mission_envelope(
+        self,
+        *,
+        source_envelope_id: str,
+        expected_source_status: MissionEnvelopeStatus,
+        new_envelope: MissionEnvelope,
+        new_initial_transition: MissionEnvelopeTransition,
+    ) -> MissionEnvelope:
+        """Persiste envelope de follow-up pós-execução (``COMPLETED``/``INTERRUPTED``) sem mutar a origem."""
+        if expected_source_status not in (
+            MissionEnvelopeStatus.COMPLETED,
+            MissionEnvelopeStatus.INTERRUPTED,
+        ):
+            raise ValueError(
+                f"Status de origem inválido para follow-up: {expected_source_status.value!r}."
+            )
+
+        contract_json = self._serialize_envelope_contract(new_envelope)
+        with self.db.immediate_transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT status, mission_id, project_id, envelope_version
+                FROM mission_envelopes
+                WHERE id = ?
+                """,
+                (source_envelope_id,),
+            ).fetchone()
+            if row is None:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope de origem {source_envelope_id!r} não encontrado."
+                )
+            if row["status"] != expected_source_status.value or row["status"] not in (
+                MissionEnvelopeStatus.COMPLETED.value,
+                MissionEnvelopeStatus.INTERRUPTED.value,
+            ):
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {source_envelope_id!r} em status {row['status']!r} "
+                    f"diverge de {expected_source_status.value!r}."
+                )
+
+            if new_envelope.mission_id != row["mission_id"]:
+                raise ValueError("new_envelope.mission_id diverge do envelope de origem.")
+            if new_envelope.project_id != row["project_id"]:
+                raise ValueError("new_envelope.project_id diverge do envelope de origem.")
+            if new_envelope.envelope_version != int(row["envelope_version"]) + 1:
+                raise ValueError("new_envelope.envelope_version deve ser source.envelope_version + 1.")
+            if new_envelope.supersedes_envelope_id != source_envelope_id:
+                raise ValueError("new_envelope.supersedes_envelope_id deve apontar para a origem.")
+            if new_envelope.status != MissionEnvelopeStatus.DRAFT:
+                raise ValueError("new_envelope deve nascer em status DRAFT.")
+            if type(new_envelope.retry_budget) is not int or new_envelope.retry_budget != 0:
+                raise ValueError("new_envelope.retry_budget deve ser exatamente 0.")
+            if (
+                new_envelope.authorized_by is not None
+                or new_envelope.authorized_at is not None
+                or new_envelope.authorization_ref is not None
+            ):
+                raise ValueError("new_envelope não pode nascer com campos de autorização preenchidos.")
+            if (
+                not isinstance(new_envelope.prior_verification_ref, str)
+                or not new_envelope.prior_verification_ref.strip()
+            ):
+                raise ValueError("new_envelope.prior_verification_ref é obrigatório e não pode ser vazio.")
+            if not new_envelope.envelope_hash or new_envelope.envelope_hash != new_envelope.compute_envelope_hash():
+                raise ValueError("new_envelope.envelope_hash deve corresponder a new_envelope.compute_envelope_hash().")
+            if new_initial_transition.envelope_id != new_envelope.id:
+                raise ValueError("new_initial_transition.envelope_id deve corresponder a new_envelope.id.")
+            if new_initial_transition.from_status is not None:
+                raise ValueError("new_initial_transition.from_status deve ser None.")
+            if new_initial_transition.to_status != MissionEnvelopeStatus.DRAFT:
+                raise ValueError("new_initial_transition.to_status deve ser DRAFT.")
+            if (
+                not isinstance(new_initial_transition.actor, str)
+                or not new_initial_transition.actor.strip()
+            ):
+                raise ValueError("new_initial_transition.actor é obrigatório e não pode ser vazio.")
+
+            newer_exists = conn.execute(
+                """
+                SELECT 1 FROM mission_envelopes
+                WHERE mission_id = ? AND envelope_version > ?
+                LIMIT 1
+                """,
+                (row["mission_id"], int(row["envelope_version"])),
+            ).fetchone()
+            if newer_exists is not None:
+                raise ConcurrentModificationError(
+                    f"Já existe versão posterior para a missão {row['mission_id']!r}."
+                )
+
+            child_exists = conn.execute(
+                """
+                SELECT 1 FROM mission_envelopes
+                WHERE supersedes_envelope_id = ?
+                LIMIT 1
+                """,
+                (source_envelope_id,),
+            ).fetchone()
+            if child_exists is not None:
+                raise ConcurrentModificationError(
+                    f"MissionEnvelope {source_envelope_id!r} já possui follow-up registrado."
+                )
+
+            conn.execute(
+                """
+                INSERT INTO mission_envelopes (
+                    id, mission_id, envelope_version, supersedes_envelope_id,
+                    goal_id, project_id, base_ref, objective, contract_json,
+                    status, envelope_hash, authorized_by, authorized_at,
+                    authorization_ref, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_envelope.id,
+                    new_envelope.mission_id,
+                    new_envelope.envelope_version,
+                    new_envelope.supersedes_envelope_id,
+                    new_envelope.goal_id,
+                    new_envelope.project_id,
+                    new_envelope.base_ref,
+                    new_envelope.objective,
+                    contract_json,
+                    new_envelope.status.value,
+                    new_envelope.envelope_hash,
+                    new_envelope.authorized_by,
+                    new_envelope.authorized_at,
+                    new_envelope.authorization_ref,
+                    new_envelope.created_at,
+                    new_envelope.updated_at,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO mission_envelope_transitions (
+                    id, envelope_id, from_status, to_status, actor,
+                    decision_ref, reason, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_initial_transition.id,
+                    new_initial_transition.envelope_id,
+                    new_initial_transition.from_status.value
+                    if new_initial_transition.from_status is not None
+                    else None,
+                    new_initial_transition.to_status.value,
+                    new_initial_transition.actor,
+                    new_initial_transition.decision_ref,
+                    new_initial_transition.reason,
+                    new_initial_transition.recorded_at,
+                ),
+            )
+        return new_envelope
+
     def _insert_mission_envelope_in_tx(
         self,
         conn: sqlite3.Connection,

@@ -552,6 +552,7 @@ class MissionEnvelope(BaseModel):
 
     replan_rationale: str | None = None
     prior_verification_ref: str | None = None
+    retry_context_sha256: str | None = None
 
     status: MissionEnvelopeStatus = MissionEnvelopeStatus.DRAFT
     authorized_by: str | None = None
@@ -560,6 +561,17 @@ class MissionEnvelope(BaseModel):
     envelope_hash: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)
+
+    @field_validator("retry_context_sha256", mode="before")
+    @classmethod
+    def _validate_retry_context_sha256(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if type(value) is not str or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError(
+                "retry_context_sha256 deve ser SHA-256 hex minúsculo de 64 caracteres ou None."
+            )
+        return value
 
     @field_validator("resource_budget")
     @classmethod
@@ -592,7 +604,7 @@ class MissionEnvelope(BaseModel):
 
     def contract_payload(self) -> dict[str, Any]:
         """Retorna apenas os campos contratuais imutáveis para hash canônico."""
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "mission_id": self.mission_id,
             "envelope_version": self.envelope_version,
@@ -622,6 +634,9 @@ class MissionEnvelope(BaseModel):
             "replan_rationale": self.replan_rationale,
             "prior_verification_ref": self.prior_verification_ref,
         }
+        if self.retry_context_sha256 is not None:
+            payload["retry_context_sha256"] = self.retry_context_sha256
+        return payload
 
     def compute_envelope_hash(self) -> str:
         """Calcula SHA-256 canônico (sort_keys=True) sobre os campos contratuais."""
