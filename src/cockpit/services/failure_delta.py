@@ -118,8 +118,23 @@ def _collect_failure_text(
     return "\n".join(parts)
 
 
+def _normalize_failure_text(failure_blob: str, repo_root: str | None = None) -> str:
+    """Normaliza apenas o texto da falha (sem acessar filesystem) para casamento de ponteiros."""
+    normalized = re.sub(r"\\+", "/", failure_blob)
+    if isinstance(repo_root, str) and repo_root.strip():
+        norm_root = re.sub(r"\\+", "/", repo_root.strip()).rstrip("/")
+        if norm_root:
+            normalized = re.sub(
+                rf"(?<![A-Za-z0-9_./]){re.escape(norm_root)}/",
+                "",
+                normalized,
+            )
+    normalized = re.sub(r"(?<![A-Za-z0-9_./])\./", "", normalized)
+    return normalized
+
+
 def _match_path_token(token: str, failure_blob: str) -> bool:
-    pattern = rf"(?<![A-Za-z0-9_./\\]){re.escape(token)}(?![A-Za-z0-9_./\\])"
+    pattern = rf"(?<![A-Za-z0-9_./\\]){re.escape(token)}(?![A-Za-z0-9_/\\]|\.[A-Za-z0-9_])"
     return re.search(pattern, failure_blob) is not None
 
 
@@ -178,6 +193,7 @@ def build_failure_delta(
     policy_exceptions: Sequence[str] = (),
     evidence_refs: Sequence[str] = (),
     provenance: str | None = None,
+    repo_root: str | None = None,
 ) -> FailureDeltaRecord:
     """Classifica deterministicamente uma tentativa de proposta/execução em FailureDeltaRecord.
 
@@ -232,9 +248,20 @@ def build_failure_delta(
     gov_action = str(attempt.governance_action or "").strip().lower()
     outcome_val = attempt.outcome_status.value.lower()
     err_code_norm = str(attempt.error_code or "").strip().lower()
+    attempt_term_norm = str(attempt.termination_state or "").strip().lower()
+    exec_term_norm = (
+        str(execution.termination_state or "").strip().lower()
+        if execution is not None
+        else ""
+    )
+    unconfirmed = (
+        attempt_term_norm == "termination_unconfirmed"
+        or exec_term_norm == "termination_unconfirmed"
+    )
 
     has_gov_signal = (
         bool(policy_exceptions)
+        or unconfirmed
         or gov_action in {"block_effect", "stop_mission", "request_human_decision"}
         or outcome_val.startswith("blocked_")
         or outcome_val == "egress_denied"
@@ -321,7 +348,9 @@ def build_failure_delta(
         failure_class = FailureClass.AGENT_TECHNICAL
         recommended_action = RecommendedContextAction.PRESERVE_AND_INVESTIGATE
     else:
-        failure_blob = _collect_failure_text(attempt, execution)
+        failure_blob = _normalize_failure_text(
+            _collect_failure_text(attempt, execution), repo_root=repo_root
+        )
         concrete_validation = _has_concrete_validation_failure(attempt, execution)
         explicit_stale = [s.strip() for s in stale_entity_ids if isinstance(s, str) and s.strip()]
         stale_from_ptrs = [

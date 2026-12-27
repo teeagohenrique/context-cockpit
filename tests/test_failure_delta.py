@@ -81,6 +81,7 @@ def _execution(**overrides) -> MissionExecutionRecord:
         "envelope_id": "env_1",
         "base_commit_sha": "a" * 40,
         "scope_allowed": True,
+        "termination_state": "termination_confirmed",
         "final_status": MissionEnvelopeStatus.INTERRUPTED,
     }
     base.update(overrides)
@@ -950,3 +951,118 @@ def test_failure_delta_outside_tcb_and_not_imported_by_agent_proposal() -> None:
             assert all("failure_delta" not in a.name and "retrieval" not in a.name for a in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert "failure_delta" not in node.module and "retrieval" not in node.module
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "erro em vendor/src/a.py",
+        "erro em ../src/a.py",
+        "backup em src/a.py.bak",
+        'File "/home/u/repo/src/a.py", line 10',
+    ],
+)
+def test_r2_negative_path_formats_do_not_match_without_repo_root(error_text: str) -> None:
+    ptr = RecoverablePointer(
+        entity_type="external_evidence",
+        entity_id="ast:r2_neg",
+        locator="src/a.py:1-2#fn_a",
+        reason_code="excluded_budget",
+        estimated_tokens=5,
+        retrieval_ref="external://src/a.py:1-2#fn_a",
+    )
+    delta = build_failure_delta(
+        attempt=_attempt(
+            outcome_status=AttemptOutcomeStatus.PROPOSAL_INVALID,
+            sanitized_error=error_text,
+            proposal_valid=False,
+        ),
+        recoverable_pointers=(ptr,),
+        created_at="2026-12-26T16:00:00Z",
+    )
+    assert delta.failure_class == FailureClass.VALIDATION_OR_VERIFICATION
+    assert delta.recommended_pointer_ids == ()
+
+
+def test_r4_termination_unconfirmed_and_confirmed_not_started_semantics() -> None:
+    # Apenas na execution -> GOVERNANCE_OR_AUTH + REQUEST_HUMAN_INTERVENTION
+    d_exec = build_failure_delta(
+        attempt=_attempt(
+            outcome_status=AttemptOutcomeStatus.PROPOSAL_INVALID,
+            proposal_valid=False,
+        ),
+        execution=_execution(termination_state="termination_unconfirmed"),
+        created_at="2026-12-26T16:00:00Z",
+    )
+    assert d_exec.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+    assert d_exec.recommended_action == RecommendedContextAction.REQUEST_HUMAN_INTERVENTION
+
+    # Com stop_reason="timeout" -> governança vence timeout
+    d_timeout = build_failure_delta(
+        attempt=_attempt(
+            outcome_status=AttemptOutcomeStatus.PROPOSAL_INVALID,
+            stop_reason="timeout",
+            termination_state="termination_unconfirmed",
+            proposal_valid=False,
+        ),
+        created_at="2026-12-26T16:00:00Z",
+    )
+    assert d_timeout.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+    assert d_timeout.recommended_action == RecommendedContextAction.REQUEST_HUMAN_INTERVENTION
+
+    # termination_confirmed e not_started mantêm a classificação anterior
+    d_conf = build_failure_delta(
+        attempt=_attempt(
+            outcome_status=AttemptOutcomeStatus.PROPOSAL_INVALID,
+            termination_state="termination_confirmed",
+            proposal_valid=False,
+        ),
+        execution=_execution(termination_state="termination_confirmed"),
+        created_at="2026-12-26T16:00:00Z",
+    )
+    assert d_conf.failure_class == FailureClass.VALIDATION_OR_VERIFICATION
+
+    d_not_started = build_failure_delta(
+        attempt=_attempt(
+            outcome_status=AttemptOutcomeStatus.PROPOSAL_INVALID,
+            termination_state="not_started",
+            proposal_valid=False,
+        ),
+        execution=_execution(termination_state="not_started"),
+        created_at="2026-12-26T16:00:00Z",
+    )
+    assert d_not_started.failure_class == FailureClass.VALIDATION_OR_VERIFICATION
+
+
+@pytest.mark.parametrize(
+    ("error_text", "repo_root"),
+    [
+        (r'File "C:\Users\u\repo\src\a.py", line 10', r"C:\Users\u\repo"),
+        (r'File "C:\Users\u\repo\src\a.py", line 10', "C:\\Users\\u\\repo\\"),
+        ("falha em src/a.py\u2028detalhe", None),
+    ],
+)
+def test_r2_windows_repo_root_and_u2028_match_pointer(
+    error_text: str, repo_root: str | None
+) -> None:
+    ptr = RecoverablePointer(
+        entity_type="external_evidence",
+        entity_id="ast:r2_edge",
+        locator="src/a.py:1-2#fn_a",
+        reason_code="excluded_budget",
+        estimated_tokens=5,
+        retrieval_ref="external://src/a.py:1-2#fn_a",
+    )
+    delta = build_failure_delta(
+        attempt=_attempt(
+            outcome_status=AttemptOutcomeStatus.PROPOSAL_INVALID,
+            sanitized_error=error_text,
+            proposal_valid=False,
+        ),
+        recoverable_pointers=(ptr,),
+        repo_root=repo_root,
+        created_at="2026-12-26T16:00:00Z",
+    )
+    assert delta.failure_class == FailureClass.CONTEXT_MISSING
+    assert delta.recommended_action == RecommendedContextAction.RESOLVE_POINTER
+    assert delta.recommended_pointer_ids == ("ast:r2_edge",)
