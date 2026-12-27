@@ -100,6 +100,16 @@ class ObservabilitySummary(BaseModel):
     tokens_reasoning_total: int | None = None
     tokens_cache_read_total: int | None = None
     tokens_cache_write_total: int | None = None
+    tokens_in_reported_count: int = 0
+    tokens_out_reported_count: int = 0
+    tokens_reasoning_reported_count: int = 0
+    tokens_cache_read_reported_count: int = 0
+    tokens_cache_write_reported_count: int = 0
+    tokens_in_avg: float | None = None
+    tokens_out_avg: float | None = None
+    tokens_reasoning_avg: float | None = None
+    tokens_cache_read_avg: float | None = None
+    tokens_cache_write_avg: float | None = None
     tokens_reported_count: int = 0
     tokens_unavailable_count: int = 0
     cost_usd_total: float | None = None
@@ -127,6 +137,15 @@ def _sum_optional_ints(values: Sequence[int | None]) -> int | None:
     if not present:
         return None
     return sum(present)
+
+
+def _subfield_stats(values: Sequence[int | None]) -> tuple[int, int | None, float | None]:
+    present = [v for v in values if v is not None]
+    if not present:
+        return 0, None, None
+    total = sum(present)
+    count = len(present)
+    return count, total, total / count
 
 
 def _sum_optional_floats(values: Sequence[float | None]) -> float | None:
@@ -325,6 +344,22 @@ def compute_observability_summary(
         )
     ]
 
+    t_in_cnt, t_in_tot, t_in_avg = _subfield_stats(
+        [a.tokens_in for a in tokens_reported_attempts]
+    )
+    t_out_cnt, t_out_tot, t_out_avg = _subfield_stats(
+        [a.tokens_out for a in tokens_reported_attempts]
+    )
+    t_reas_cnt, t_reas_tot, t_reas_avg = _subfield_stats(
+        [a.tokens_reasoning for a in tokens_reported_attempts]
+    )
+    t_cr_cnt, t_cr_tot, t_cr_avg = _subfield_stats(
+        [a.tokens_cache_read for a in tokens_reported_attempts]
+    )
+    t_cw_cnt, t_cw_tot, t_cw_avg = _subfield_stats(
+        [a.tokens_cache_write for a in tokens_reported_attempts]
+    )
+
     corr = lineage_counts[ExecutionCorrelationClass.CORRELATED]
     uncorr = lineage_counts[ExecutionCorrelationClass.UNCORRELATED_DIRECT]
     legacy = lineage_counts[ExecutionCorrelationClass.LEGACY_PRE_020]
@@ -376,17 +411,21 @@ def compute_observability_summary(
         ndjson_invalid_or_multistep_count=ndjson_invalid_or_multistep,
         ndjson_clean_exec_reported_count=ndjson_clean_reported,
         ndjson_clean_exec_unavailable_count=ndjson_clean_unavailable,
-        tokens_in_total=_sum_optional_ints([a.tokens_in for a in tokens_reported_attempts]),
-        tokens_out_total=_sum_optional_ints([a.tokens_out for a in tokens_reported_attempts]),
-        tokens_reasoning_total=_sum_optional_ints(
-            [a.tokens_reasoning for a in tokens_reported_attempts]
-        ),
-        tokens_cache_read_total=_sum_optional_ints(
-            [a.tokens_cache_read for a in tokens_reported_attempts]
-        ),
-        tokens_cache_write_total=_sum_optional_ints(
-            [a.tokens_cache_write for a in tokens_reported_attempts]
-        ),
+        tokens_in_total=t_in_tot,
+        tokens_out_total=t_out_tot,
+        tokens_reasoning_total=t_reas_tot,
+        tokens_cache_read_total=t_cr_tot,
+        tokens_cache_write_total=t_cw_tot,
+        tokens_in_reported_count=t_in_cnt,
+        tokens_out_reported_count=t_out_cnt,
+        tokens_reasoning_reported_count=t_reas_cnt,
+        tokens_cache_read_reported_count=t_cr_cnt,
+        tokens_cache_write_reported_count=t_cw_cnt,
+        tokens_in_avg=t_in_avg,
+        tokens_out_avg=t_out_avg,
+        tokens_reasoning_avg=t_reas_avg,
+        tokens_cache_read_avg=t_cr_avg,
+        tokens_cache_write_avg=t_cw_avg,
         tokens_reported_count=len(tokens_reported_attempts),
         tokens_unavailable_count=tokens_unavailable_count,
         cost_usd_total=_sum_optional_floats([a.cost_usd for a in cost_reported_attempts]),

@@ -432,3 +432,60 @@ def test_ndjson_categories_tokens_cost_and_skills() -> None:
     assert summary.skill_usage_count == 2
     assert len(summary.skill_usages) == 1
     assert summary.skill_usages[0].count == 2
+
+
+def test_partial_token_subfields_expose_per_subfield_coverage_and_averages() -> None:
+    attempts = [
+        _attempt(
+            "s1",
+            trace_id="t1",
+            tokens_in=100,
+            tokens_out=20,
+            tokens_reasoning=None,
+            tokens_cache_read=40,
+            tokens_cache_write=None,
+            tokens_source=MetricSource.PROVIDER_REPORTED,
+            cost_usd=0.0,
+            cost_source=MetricSource.PROVIDER_REPORTED,
+        ),
+        _attempt(
+            "s2",
+            trace_id="t2",
+            tokens_in=200,
+            tokens_out=40,
+            tokens_reasoning=10,
+            tokens_cache_read=None,
+            tokens_cache_write=None,
+            tokens_source=MetricSource.PROVIDER_REPORTED,
+            cost_usd=0.0,
+            cost_source=MetricSource.PROVIDER_REPORTED,
+        ),
+        _attempt(
+            "s3",
+            trace_id="t3",
+            tokens_source=MetricSource.UNAVAILABLE,
+        ),
+    ]
+    summary = compute_observability_summary(
+        project_id="prj_1",
+        attempts=attempts,
+        egress_decisions=[],
+        executions=[],
+        integrations=[],
+        skill_usages=[],
+    )
+    assert summary.tokens_reported_count == 2
+    assert summary.tokens_unavailable_count == 1
+    assert summary.tokens_in_reported_count == 2
+    assert summary.tokens_out_reported_count == 2
+    assert summary.tokens_reasoning_reported_count == 1
+    assert summary.tokens_cache_read_reported_count == 1
+    assert summary.tokens_cache_write_reported_count == 0
+    assert summary.tokens_in_avg == 150.0
+    assert summary.tokens_out_avg == 30.0
+    assert summary.tokens_reasoning_avg == 10.0
+    assert summary.tokens_cache_read_avg == 40.0
+    assert summary.tokens_cache_write_avg is None
+    assert summary.tokens_cache_write_total is None
+    assert summary.cost_usd_total == 0.0
+    assert summary.cost_reported_count == 2

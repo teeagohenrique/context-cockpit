@@ -7,6 +7,8 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from cockpit.domain.enums import LifecycleState, StageStatus
 from cockpit.domain.models import Decision, Project, Stage
 from cockpit.repositories.database import Database
@@ -309,6 +311,7 @@ def test_end_to_end_opencode_to_proposal_attempts_persistence_and_evidence_order
             stderr_bytes=b"",
             output_truncated=False,
             termination_state="termination_confirmed",
+            stream_readers_finished=True,
         ),
     )
 
@@ -339,3 +342,421 @@ def test_end_to_end_opencode_to_proposal_attempts_persistence_and_evidence_order
     assert row["cost_usd"] == 0.0042
     assert row["cost_source"] == "PROVIDER_REPORTED"
     assert row["stop_reason"] == "stop"
+
+
+def test_stream_complete_rejects_cancelled_nonzero_exit_and_unfinished_readers() -> None:
+    ndjson_stdout = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "text",
+                    "sessionID": "ses_1",
+                    "part": {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "proposal_kind": "draft_plan",
+                                "proposed_plan": {"steps": ["a"]},
+                                "proposed_files": ["src/app.py"],
+                            }
+                        ),
+                    },
+                }
+            ),
+            _step_finish_line(cost=0.03, tokens={"input": 120, "output": 30}),
+        ]
+    )
+    req = AgentProposalRequest(
+        project_id="prj_1",
+        compiled_context="# ctx",
+        objective="obj",
+        model="claude-sonnet-4-5",
+    )
+
+    cases = [
+        {"exit_code": 0, "cancelled": True, "timed_out": False, "termination_state": "termination_confirmed", "stream_readers_finished": True},
+        {"exit_code": 1, "cancelled": False, "timed_out": False, "termination_state": "termination_confirmed", "stream_readers_finished": True},
+        {"exit_code": None, "cancelled": False, "timed_out": True, "termination_state": "termination_confirmed", "stream_readers_finished": True},
+        {"exit_code": 0, "cancelled": False, "timed_out": False, "termination_state": "termination_unconfirmed", "stream_readers_finished": True},
+        {"exit_code": 0, "cancelled": False, "timed_out": False, "termination_state": "termination_confirmed", "stream_readers_finished": False},
+    ]
+    for case in cases:
+        adapter = OpenCodeAdapter(
+            egress_verifier=lambda _r, _c: None,
+            opencode_exe="opencode",
+            env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+            runner=lambda _inv, c=case: OpenCodeRawProcessResult(
+                exit_code=c["exit_code"],  # type: ignore[arg-type]
+                stdout_bytes=ndjson_stdout.encode("utf-8"),
+                stderr_bytes=b"",
+                output_truncated=False,
+                timed_out=bool(c["timed_out"]),
+                cancelled=bool(c["cancelled"]),
+                termination_state=c["termination_state"],  # type: ignore[arg-type]
+                stream_readers_finished=bool(c["stream_readers_finished"]),
+            ),
+        )
+        res = adapter.generate_proposal(req)
+        assert res.ndjson_step_count == 1
+        assert res.tokens_source == "UNAVAILABLE"
+        assert res.tokens_in is None
+        assert res.cost_source == "UNAVAILABLE"
+        assert res.cost_usd is None
+
+
+def test_stop_reason_redacts_contextual_secrets_and_suppresses_on_secret_blocked(
+    tmp_path: Path,
+) -> None:
+    synth_secret = "ctx_synth_secret_token_9876543210"
+    line_with_secret = _step_finish_line(reason=f"leaked:{synth_secret}")
+    parsed = parse_opencode_ndjson_metrics(
+        line_with_secret,
+        stream_complete=True,
+        extra_secrets=(synth_secret,),
+    )
+    assert parsed.stop_reason is not None
+    assert synth_secret not in parsed.stop_reason
+    assert "[REDACTED" in parsed.stop_reason
+
+    # Fluxo completo com credencial real/contextual no OpenCodeAdapter + AgentProposalService
+    db = Database(tmp_path / "stop_reason_secret.db")
+    repo = CockpitRepository(db)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "ci@cockpit.local"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Cockpit CI"], cwd=repo_dir, check=True)
+    (repo_dir / "src").mkdir(exist_ok=True)
+    (repo_dir / "src" / "app.py").write_text("print('base')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    project = repo.create_project(Project(name="SecStop", north_star="Zero vazamento"))
+    stage = repo.create_stage(
+        Stage(
+            project_id=project.id,
+            title="S1",
+            objective="Testar stop_reason",
+            status=StageStatus.ACTIVE,
+        )
+    )
+    repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Ok",
+            rationale="Teste",
+            author="lead",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    env_svc = MissionEnvelopeService(repo)
+    env = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="goal_sec",
+        base_ref="HEAD",
+        objective="Gerar proposta",
+        allowed_write_paths=["src"],
+        acceptance_criteria=["pytest pass"],
+    )
+    env = env_svc.validate_envelope(env.id, actor="validator")
+
+    # Segredo sintético padrão (detectado por detect_secrets e/ou contextual)
+    synthetic_pat = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234"
+    ndjson_stdout = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "text",
+                    "sessionID": "ses_sec",
+                    "part": {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "proposal_kind": "draft_plan",
+                                "proposed_plan": {"steps": ["Editar src/app.py"]},
+                                "proposed_files": ["src/app.py"],
+                            }
+                        ),
+                    },
+                }
+            ),
+            _step_finish_line(
+                part_id="prt_sec",
+                session_id="ses_sec",
+                reason=f"err_{synthetic_pat}",
+                cost=0.001,
+                tokens={"input": 100, "output": 20},
+            ),
+        ]
+    )
+    adapter = OpenCodeAdapter(
+        egress_verifier=lambda _r, _c: None,
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        runner=lambda _inv: OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=ndjson_stdout.encode("utf-8"),
+            stderr_bytes=b"",
+            output_truncated=False,
+            termination_state="termination_confirmed",
+            stream_readers_finished=True,
+        ),
+    )
+    svc = AgentProposalService(repo, adapter, allow_unverified_test_adapter=True)
+    eval_res = svc.generate_and_evaluate_proposal(
+        env.id,
+        model="claude-sonnet-4-5",
+        repo_root=repo_dir,
+        trace_id="trc_sec_stop",
+    )
+    assert eval_res.adapter_result is not None
+    assert eval_res.adapter_result.status == AgentProposalStatus.SECRET_BLOCKED
+    assert eval_res.adapter_result.stop_reason is None
+    assert synthetic_pat not in eval_res.adapter_result.model_dump_json()
+
+    persisted = repo.list_proposal_attempts(project.id)
+    assert len(persisted) == 1
+    assert persisted[0].stop_reason is None
+    assert synthetic_pat not in persisted[0].model_dump_json()
+
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT stop_reason, sanitized_error FROM proposal_attempts WHERE attempt_id = ?;",
+            (eval_res.attempt_id,),
+        ).fetchone()
+    assert row is not None
+    assert row["stop_reason"] is None
+    assert synthetic_pat not in (row["sanitized_error"] or "")
+
+
+def test_post_validation_rejection_does_not_persist_error_code_proposal_ready(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "err_code_post_val.db")
+    repo = CockpitRepository(db)
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "ci@cockpit.local"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Cockpit CI"], cwd=repo_dir, check=True)
+    (repo_dir / "src").mkdir(exist_ok=True)
+    (repo_dir / "src" / "app.py").write_text("print('base')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    project = repo.create_project(Project(name="ErrCode", north_star="Coerência"))
+    stage = repo.create_stage(
+        Stage(
+            project_id=project.id,
+            title="E1",
+            objective="Testar error_code",
+            status=StageStatus.ACTIVE,
+        )
+    )
+    repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Ok",
+            rationale="Teste",
+            author="lead",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    env_svc = MissionEnvelopeService(repo)
+    env = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="goal_err",
+        base_ref="HEAD",
+        objective="Gerar proposta",
+        allowed_write_paths=["src"],
+        acceptance_criteria=["pytest pass"],
+    )
+    env = env_svc.validate_envelope(env.id, actor="validator")
+
+    # Proposta aponta arquivo fora do escopo permitido ("outside/secret.py")
+    ndjson_stdout = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "text",
+                    "sessionID": "ses_err",
+                    "part": {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "proposal_kind": "draft_plan",
+                                "proposed_plan": {"steps": ["Alterar fora do escopo"]},
+                                "proposed_files": ["outside/secret.py"],
+                            }
+                        ),
+                    },
+                }
+            ),
+            _step_finish_line(part_id="prt_err", session_id="ses_err"),
+        ]
+    )
+    adapter = OpenCodeAdapter(
+        egress_verifier=lambda _r, _c: None,
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        runner=lambda _inv: OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=ndjson_stdout.encode("utf-8"),
+            stderr_bytes=b"",
+            output_truncated=False,
+            termination_state="termination_confirmed",
+            stream_readers_finished=True,
+        ),
+    )
+    svc = AgentProposalService(repo, adapter, allow_unverified_test_adapter=True)
+    eval_res = svc.generate_and_evaluate_proposal(
+        env.id,
+        model="claude-sonnet-4-5",
+        repo_root=repo_dir,
+        trace_id="trc_err_post_val",
+    )
+    assert eval_res.adapter_result is not None
+    assert eval_res.adapter_result.status == AgentProposalStatus.PROPOSAL_READY
+
+    with db.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT outcome_status, proposal_valid, error_code, governance_action
+            FROM proposal_attempts
+            WHERE attempt_id = ?;
+            """,
+            (eval_res.attempt_id,),
+        ).fetchone()
+    assert row is not None
+    assert row["outcome_status"] == "PROPOSAL_INVALID"
+    assert row["proposal_valid"] == 0
+    assert row["error_code"] == "policy_violation"
+    assert row["error_code"] != "proposal_ready"
+    assert row["governance_action"] == "BLOCK_EFFECT"
+
+
+def test_stream_readers_finished_defaults_false_and_blocks_partial_proposal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import threading
+
+    import cockpit.services.opencode_adapter as mod
+    from cockpit.services.opencode_adapter import OpenCodeInvocation
+
+    # 1. Default explícito de OpenCodeRawProcessResult.stream_readers_finished é False
+    omitted = OpenCodeRawProcessResult(
+        exit_code=0,
+        stdout_bytes=b"{}",
+        stderr_bytes=b"",
+        output_truncated=False,
+    )
+    assert omitted.stream_readers_finished is False
+
+    # 2. Runner real com leitores encerrados informa True; com leitor vivo informa False
+    inv = OpenCodeInvocation(
+        cmd=[sys.executable, "-c", "print('ok')"],
+        cwd=tmp_path,
+        env={},
+        timeout_seconds=5,
+        max_output_bytes=4096,
+        context_file=tmp_path / "ctx.md",
+        opencode_config_path=tmp_path / "cfg.json",
+    )
+    real_res = mod._default_subprocess_runner(inv)
+    assert real_res.exit_code == 0
+    assert real_res.stream_readers_finished is True
+
+    # Simula leitor stdout ou stderr ainda ativo após join(timeout=2)
+    orig_join = threading.Thread.join
+    for alive_target_idx in (0, 1):
+        created_threads: list[threading.Thread] = []
+        orig_init = threading.Thread.__init__
+
+        def _capture_init(
+            self,
+            *args,
+            _orig_init=orig_init,
+            _threads=created_threads,
+            **kwargs,
+        ):
+            _orig_init(self, *args, **kwargs)
+            _threads.append(self)
+
+        monkeypatch.setattr(threading.Thread, "__init__", _capture_init)
+        monkeypatch.setattr(
+            threading.Thread,
+            "is_alive",
+            lambda self, idx=alive_target_idx, _threads=created_threads: (
+                len(_threads) > idx and self is _threads[idx]
+            ),
+        )
+        monkeypatch.setattr(threading.Thread, "join", lambda self, timeout=None: orig_join(self, timeout=timeout))
+        stuck_res = mod._default_subprocess_runner(inv)
+        assert stuck_res.stream_readers_finished is False
+        monkeypatch.undo()
+
+    # 3. Proposta JSON válida em stdout com stream_readers_finished=False NÃO pode ser PROPOSAL_READY
+    valid_json_stdout = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "text",
+                    "sessionID": "ses_inc",
+                    "part": {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "proposal_kind": "draft_plan",
+                                "proposed_plan": {"steps": ["Editar src/app.py"]},
+                                "proposed_files": ["src/app.py"],
+                            }
+                        ),
+                    },
+                }
+            ),
+            _step_finish_line(part_id="prt_inc", session_id="ses_inc", cost=0.01, tokens={"input": 50, "output": 10}),
+        ]
+    )
+
+    # Caso A: campo omitido (default False); Caso B: explicitamente False
+    for pass_explicit in (False, True):
+        adapter = OpenCodeAdapter(
+            egress_verifier=lambda _r, _c: None,
+            opencode_exe="opencode",
+            env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+            runner=lambda _inv, exp=pass_explicit: (
+                OpenCodeRawProcessResult(
+                    exit_code=0,
+                    stdout_bytes=valid_json_stdout.encode("utf-8"),
+                    stderr_bytes=b"",
+                    output_truncated=False,
+                    termination_state="termination_confirmed",
+                    stream_readers_finished=False,
+                )
+                if exp
+                else OpenCodeRawProcessResult(
+                    exit_code=0,
+                    stdout_bytes=valid_json_stdout.encode("utf-8"),
+                    stderr_bytes=b"",
+                    output_truncated=False,
+                    termination_state="termination_confirmed",
+                )
+            ),
+        )
+        res = adapter.generate_proposal(
+            AgentProposalRequest(
+                project_id="prj_1",
+                compiled_context="# ctx",
+                objective="obj",
+                model="claude-sonnet-4-5",
+            )
+        )
+        assert res.status == AgentProposalStatus.INVALID_OUTPUT
+        assert res.tokens_source == "UNAVAILABLE"
+        assert res.tokens_in is None
+        assert res.cost_source == "UNAVAILABLE"
+        assert res.cost_usd is None
