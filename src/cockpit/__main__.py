@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import sys
 import threading
@@ -83,9 +84,24 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    from cockpit.api.app import create_app
+    enable_mcp = os.environ.get("COCKPIT_MCP_ENABLED", "").strip().lower() in {"1", "true"}
+    if enable_mcp and importlib.util.find_spec("mcp") is None:
+        print(
+            "Erro: COCKPIT_MCP_ENABLED está ativo, mas o pacote 'mcp' não está instalado. "
+            "Instale o extra opcional com: pip install -e .[mcp]",
+            file=sys.stderr,
+        )
+        return 1
 
-    app_instance = create_app(port=args.port)
+    from cockpit.api.app import create_app
+    from cockpit.mcp_entrypoint import launch_wired_execution_mcp_server
+
+    app_instance = create_app(
+        port=args.port,
+        mcp_server_launcher=launch_wired_execution_mcp_server,
+        mcp_wired=enable_mcp,
+        enable_mcp=enable_mcp,
+    )
     code = app_instance.state.session_manager.initial_bootstrap_code
     bootstrap_url = f"{url}/?bootstrap={code}" if code else url
     print(f"URL de bootstrap único da sessão local: {bootstrap_url}")

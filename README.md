@@ -148,6 +148,7 @@ All four tools are **read-only over domain data** (`readOnlyHint=True`; `readOnl
 3. **Local threat model:** `38/38` mutable/executable HTTP routes enforce `require_session`, whereas local `GET` routes remain unauthenticated at this stage. Local session auth does not protect against direct access to the SQLite file by processes under the same OS user account, and authentication does not equal mandate-based authorization.
 4. **Path and command enforcement:** `allowed_write_paths`, `forbidden_paths`, positive `allowed_read_paths` materialization, and structured `allowed_commands` matching are enforced in Flow 2 (`H0.2a`), alongside pre-hashed verification snapshots in a second AppContainer (`H0.2b`). See [H0 Guarantees & Limitations](docs/H0_GARANTIAS_E_LIMITACOES.md) for the exact boundaries and residual risks.
 5. **Local harness:** `POST /api/harness/execute-python` (1) requires a valid local session (`require_session`), (2) remains disabled by default via `COCKPIT_HARNESS_ENABLED`, (3) uses AppContainer on Windows (not an absolute isolation guarantee on its own), and (4) does not yet have mandate-based autonomy governance.
+6. **Execution MCP server:** Disabled by default in the local entrypoint; enabled only when `COCKPIT_MCP_ENABLED` is `"1"` or `"true"`. Requires the optional `.[mcp]` extra (`pip install -e .[mcp]`); if `COCKPIT_MCP_ENABLED` is set without `mcp` installed, startup fails fast before serving requests.
 
 ---
 
