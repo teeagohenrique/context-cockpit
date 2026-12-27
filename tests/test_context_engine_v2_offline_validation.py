@@ -128,10 +128,6 @@ def test_r1_secret_formats_redacted(secret_text: str, secret_needle: str) -> Non
     assert secret_needle not in cand.content
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="R2 (lacuna conhecida em failure_delta.py): formatos de caminho ainda não casam.",
-)
 @pytest.mark.parametrize(
     "error_text",
     [
@@ -141,7 +137,7 @@ def test_r1_secret_formats_redacted(secret_text: str, secret_needle: str) -> Non
         "erro em ./src/a.py",
     ],
 )
-def test_known_gap_r2_pointer_path_formats_xfail(error_text: str) -> None:
+def test_r2_pointer_path_formats_match(error_text: str) -> None:
     ptr = RecoverablePointer(
         entity_type="external_evidence",
         entity_id="ast:r2",
@@ -162,18 +158,14 @@ def test_known_gap_r2_pointer_path_formats_xfail(error_text: str) -> None:
             proposal_valid=False,
         ),
         recoverable_pointers=(ptr,),
+        repo_root="/home/u/repo",
         created_at="2026-12-26T16:00:00Z",
     )
     assert delta.failure_class == FailureClass.CONTEXT_MISSING
     assert delta.recommended_action == RecommendedContextAction.RESOLVE_POINTER
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="R4 (lacuna conhecida em failure_delta.py): termination_state='termination_unconfirmed' sem error_code cai em validação.",
-)
-def test_known_gap_r4_termination_unconfirmed_without_error_code_xfail() -> None:
+def test_r4_termination_unconfirmed_without_error_code_is_governed() -> None:
     delta = build_failure_delta(
         attempt=ProposalAttemptRecord(
             attempt_id="prp_r4",
