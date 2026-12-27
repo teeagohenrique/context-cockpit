@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -452,4 +452,52 @@ def resolve_external_pointers_batch(
         total_bytes=total_bytes,
         total_tokens=total_tokens,
         stopped_by_budget=stopped_by_budget,
+    )
+
+
+def resolve_external_pointer_for_access(
+    *,
+    pointer: RecoverablePointer | Mapping[str, Any],
+    source_root: Path | str,
+    allowed_read_paths: Sequence[str],
+    forbidden_paths: Sequence[str] = (),
+    max_bytes: int | None = None,
+    max_tokens: int | None = None,
+) -> PointerResolutionResult:
+    """Adaptador stateless entre GovernedAccessLayer._read_context_pointer e resolve_external_pointer."""
+    if isinstance(pointer, RecoverablePointer):
+        validated_pointer = pointer
+    elif isinstance(pointer, Mapping):
+        validated_pointer = RecoverablePointer.model_validate(pointer)
+    else:
+        raise TypeError("pointer deve ser RecoverablePointer ou Mapping.")
+
+    if isinstance(source_root, Path):
+        resolved_root = source_root
+    elif isinstance(source_root, str) and source_root.strip():
+        resolved_root = Path(source_root)
+    else:
+        raise ValueError("source_root deve ser Path ou string não vazia.")
+
+    scope = RetrievalScope(
+        allowed_read_paths=tuple(allowed_read_paths),
+        forbidden_paths=tuple(forbidden_paths),
+    )
+
+    limits_kwargs: dict[str, int] = {}
+    if max_bytes is not None:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
+            raise ValueError("max_bytes deve ser inteiro (bool não permitido).")
+        limits_kwargs["max_bytes"] = max_bytes
+    if max_tokens is not None:
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int):
+            raise ValueError("max_tokens deve ser inteiro (bool não permitido).")
+        limits_kwargs["max_tokens"] = max_tokens
+
+    limits = PointerResolutionLimits(**limits_kwargs) if limits_kwargs else None
+    return resolve_external_pointer(
+        validated_pointer,
+        source_root=resolved_root,
+        scope=scope,
+        limits=limits,
     )

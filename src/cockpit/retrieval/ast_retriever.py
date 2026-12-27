@@ -140,9 +140,16 @@ def resolve_head_commit_sha(repo_root: Path) -> str | None:
 
 def _is_sensitive_relpath(rel_path: str) -> bool:
     parts = rel_path.split("/")
-    if any(part.casefold() in _SENSITIVE_DIR_SEGMENTS for part in parts):
-        return True
-    filename = parts[-1].casefold()
+    for part in parts:
+        folded = part.rstrip(" .").casefold()
+        if (
+            not folded
+            or folded in _SENSITIVE_DIR_SEGMENTS
+            or folded == ".env"
+            or folded.startswith(".env.")
+        ):
+            return True
+    filename = parts[-1].rstrip(" .").casefold()
     return any(fnmatch.fnmatch(filename, pat) for pat in _SENSITIVE_FILE_PATTERNS)
 
 

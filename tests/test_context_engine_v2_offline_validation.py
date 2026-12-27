@@ -58,8 +58,8 @@ def test_offline_validation_determinism_and_all_gates(tmp_path: Path) -> None:
     assert r1.scenario_3.external_component_coverage == 1.0
     assert r1.scenario_3.external_stale_no_content is True
     assert r1.scenario_3.external_forbidden_denied is True
-    assert r1.scenario_3.external_e2e_supported is False
-    assert "resolve_external_pointer" in r1.scenario_3.external_e2e_gap_reason
+    assert r1.scenario_3.external_e2e_supported is True
+    assert r1.scenario_3.external_e2e_gap_reason == "suportado"
 
     # Cenário 4: FAILURE_DELTA e anti-poda
     assert r1.scenario_4.context_missing_matched is True
@@ -79,16 +79,12 @@ def test_offline_validation_determinism_and_all_gates(tmp_path: Path) -> None:
     assert r1.tcb_violations == 0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Lacuna 3A/R5: approve_and_freeze_package congela em v1 sem recoverable_pointers no snapshot.",
-)
-def test_known_gap_3a_institutional_pointer_recovery_e2e_xfail(tmp_path: Path) -> None:
+def test_3a_institutional_pointer_recovery_e2e(tmp_path: Path) -> None:
     report = run_context_engine_v2_offline_validation(tmp_path / "gap_3a")
     assert report.scenario_3.forged_id_denied is True
     assert report.scenario_3.institutional_pointer_count >= 1
     assert report.scenario_3.institutional_pointer_coverage == 1.0
+    assert report.scenario_3.external_e2e_supported is True
 
 
 def test_offline_validation_outside_tcb_and_not_imported_in_src() -> None:
