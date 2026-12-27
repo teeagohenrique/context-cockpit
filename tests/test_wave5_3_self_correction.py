@@ -21,6 +21,7 @@ from cockpit.domain.enums import (
     LifecycleState,
     MissionEnvelopeStatus,
     PackageFormat,
+    PackageStatus,
     ReasonCode,
     RecommendedContextAction,
     RouteType,
@@ -1291,3 +1292,761 @@ def test_c3_empty_context_hash_with_package_id_raises_value_error(tmp_path: Path
             budget_limit=2000,
             created_at="2026-12-27T10:20:00+00:00",
         )
+
+
+def test_b1_older_mission_attempt_cannot_bypass_loop_even_across_envelopes(
+    tmp_path: Path,
+) -> None:
+    _repo_root, db, repo, project, stage, _pkg, env1, base_sha, _cands = _setup_approved_v2_env(
+        tmp_path
+    )
+    env_svc = MissionEnvelopeService(repo)
+    env2 = env_svc.replan_envelope(
+        env1.id,
+        actor="planner",
+        replan_rationale="Replan B1",
+        prior_verification_ref="ver_b1",
+    )
+    env2 = env_svc.validate_envelope(env2.id, actor="val")
+    env2 = env_svc.authorize_envelope(
+        env2.id, authorized_by="lead", authorization_ref=env1.authorization_ref
+    )
+
+    attempts = []
+    for idx in range(1, 6):
+        target_env = env1 if idx <= 2 else env2
+        attempts.append(
+            _record_attempt(
+                db,
+                project_id=project.id,
+                mission_id=env1.mission_id,
+                envelope_id=target_env.id,
+                attempt_id=f"prp_b1_{idx}",
+                outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+                proposal_valid=None,
+                exit_code=1,
+                sanitized_error=f"adapter fail {idx}",
+                started_at=f"2026-12-27T11:0{idx}:00+00:00",
+                finished_at=f"2026-12-27T11:0{idx}:05+00:00",
+            )
+        )
+
+    svc = SelfCorrectionService(repo)
+    latest_plan = svc.prepare_retry_compilation(
+        project_id=project.id,
+        envelope_id=env2.id,
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-27T11:10:00+00:00",
+        current_commit_sha=base_sha,
+    )
+    assert latest_plan.retry_allowed is False
+    assert latest_plan.failure_delta.recommended_action == RecommendedContextAction.DO_NOT_RETRY
+
+    # Tentar com attempt_id da 1ª tentativa (em env1) não pode contornar o loop
+    old_plan = svc.prepare_retry_compilation(
+        project_id=project.id,
+        envelope_id=env1.id,
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-27T11:11:00+00:00",
+        attempt_id=attempts[0].attempt_id,
+        current_commit_sha=base_sha,
+    )
+    assert old_plan.retry_allowed is False
+    assert old_plan.compiled_route is None
+
+
+def test_b2_prior_governance_or_do_not_retry_keeps_retry_blocked_after_replan(
+    tmp_path: Path,
+) -> None:
+    _repo_root, db, repo, project, stage, _pkg, env1, base_sha, _cands = _setup_approved_v2_env(
+        tmp_path
+    )
+    att1 = _record_attempt(
+        db,
+        project_id=project.id,
+        mission_id=env1.mission_id,
+        envelope_id=env1.id,
+        attempt_id="prp_b2_1",
+        outcome_status=AttemptOutcomeStatus.PROPOSAL_VALID,
+        proposal_valid=True,
+        started_at="2026-12-27T12:00:00+00:00",
+        finished_at="2026-12-27T12:00:05+00:00",
+    )
+    _persist_execution(
+        repo,
+        exec_id="exe_b2_1",
+        project_id=project.id,
+        mission_id=env1.mission_id,
+        envelope_id=env1.id,
+        base_commit_sha=base_sha,
+        proposal_attempt_id=att1.attempt_id,
+        final_status=MissionEnvelopeStatus.INTERRUPTED,
+        exit_code=1,
+        scope_allowed=False,
+        governance_verdict=GovernanceVerdict.DENY,
+        started_at="2026-12-27T12:00:06+00:00",
+    )
+
+    env_svc = MissionEnvelopeService(repo)
+    env2 = env_svc.replan_envelope(
+        env1.id,
+        actor="planner",
+        replan_rationale="Replan após scope_allowed=False",
+        prior_verification_ref="ver_b2",
+    )
+    env2 = env_svc.validate_envelope(env2.id, actor="val")
+    env2 = env_svc.authorize_envelope(
+        env2.id, authorized_by="lead", authorization_ref=env1.authorization_ref
+    )
+    _record_attempt(
+        db,
+        project_id=project.id,
+        mission_id=env2.mission_id,
+        envelope_id=env2.id,
+        attempt_id="prp_b2_2",
+        outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+        proposal_valid=None,
+        exit_code=1,
+        sanitized_error="transient error",
+        started_at="2026-12-27T12:05:00+00:00",
+        finished_at="2026-12-27T12:05:05+00:00",
+    )
+
+    svc = SelfCorrectionService(repo)
+    plan2 = svc.prepare_retry_compilation(
+        project_id=project.id,
+        envelope_id=env2.id,
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-27T12:06:00+00:00",
+        attempt_id="prp_b2_2",
+        current_commit_sha=base_sha,
+    )
+    assert plan2.retry_allowed is False
+    assert plan2.compiled_route is None
+
+
+def test_b3_stale_entity_ids_never_unblocks_otherwise_blocked_retry(tmp_path: Path) -> None:
+    _repo_root, db, repo, project, stage, _pkg, env, base_sha, _cands = _setup_approved_v2_env(
+        tmp_path
+    )
+    _record_attempt(
+        db,
+        project_id=project.id,
+        mission_id=env.mission_id,
+        envelope_id=env.id,
+        attempt_id="prp_b3_1",
+        outcome_status=AttemptOutcomeStatus.PROPOSAL_INVALID,
+        proposal_valid=False,
+        exit_code=1,
+        started_at="2026-12-27T13:00:00+00:00",
+        finished_at="2026-12-27T13:00:05+00:00",
+    )
+    _record_attempt(
+        db,
+        project_id=project.id,
+        mission_id=env.mission_id,
+        envelope_id=env.id,
+        attempt_id="prp_b3_2",
+        outcome_status=AttemptOutcomeStatus.PROPOSAL_INVALID,
+        proposal_valid=False,
+        exit_code=1,
+        started_at="2026-12-27T13:05:00+00:00",
+        finished_at="2026-12-27T13:05:05+00:00",
+    )
+
+    svc = SelfCorrectionService(repo)
+    blocked_plan = svc.prepare_retry_compilation(
+        project_id=project.id,
+        envelope_id=env.id,
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-27T13:06:00+00:00",
+        current_commit_sha=base_sha,
+    )
+    assert blocked_plan.retry_allowed is False
+    assert blocked_plan.compiled_route is None
+
+    # Informar stale_entity_ids nunca pode liberar o retry que seria bloqueado sem ele
+    plan_with_stale = svc.prepare_retry_compilation(
+        project_id=project.id,
+        envelope_id=env.id,
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-27T13:06:00+00:00",
+        stale_entity_ids=("ent_x",),
+        current_commit_sha=base_sha,
+    )
+    assert plan_with_stale.retry_allowed is False
+    assert plan_with_stale.compiled_route is None
+
+
+def test_b4_has_proven_failure_individual_signals(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from cockpit.services.self_correction import _has_proven_failure
+
+    clean_attempt = ProposalAttemptRecord(
+        attempt_id="prp_b4_clean",
+        trace_id="trc_b4",
+        project_id="prj_1",
+        mission_id="msn_1",
+        envelope_id="env_1",
+        outcome_status=AttemptOutcomeStatus.PROPOSAL_VALID,
+        proposal_valid=True,
+        exit_code=0,
+        termination_state="termination_confirmed",
+        duration_ms=10,
+        duration_source=DurationSource.MEASURED,
+    )
+
+    def _clean_exec(**overrides: Any) -> Any:
+        base: dict[str, Any] = {
+            "exit_code": 0,
+            "timed_out": False,
+            "check_results": [],
+            "final_status": MissionEnvelopeStatus.COMPLETED,
+            "termination_state": "termination_confirmed",
+            "self_modified_oracle": False,
+            "scope_allowed": True,
+            "violations": [],
+            "governance_verdict": GovernanceVerdict.ALLOW,
+        }
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    assert _has_proven_failure(clean_attempt, _clean_exec(), ()) is False
+    assert _has_proven_failure(clean_attempt, _clean_exec(), ("   ",)) is False
+    assert _has_proven_failure(clean_attempt, _clean_exec(), ("forbidden_path",)) is True
+    assert _has_proven_failure(clean_attempt, _clean_exec(timed_out=True), ()) is True
+    assert (
+        _has_proven_failure(
+            clean_attempt, _clean_exec(final_status=MissionEnvelopeStatus.INTERRUPTED), ()
+        )
+        is True
+    )
+    assert (
+        _has_proven_failure(
+            clean_attempt, _clean_exec(termination_state="termination_unconfirmed"), ()
+        )
+        is True
+    )
+    assert _has_proven_failure(clean_attempt, _clean_exec(self_modified_oracle=True), ()) is True
+    assert _has_proven_failure(clean_attempt, _clean_exec(scope_allowed=False), ()) is True
+    assert (
+        _has_proven_failure(clean_attempt, _clean_exec(violations=[{"code": "v"}]), ()) is True
+    )
+    assert (
+        _has_proven_failure(
+            clean_attempt, _clean_exec(governance_verdict=GovernanceVerdict.ESCALATE), ()
+        )
+        is True
+    )
+    assert (
+        _has_proven_failure(
+            clean_attempt, _clean_exec(governance_verdict=GovernanceVerdict.DENY), ()
+        )
+        is True
+    )
+
+
+def test_b4_unlinked_execution_owner_filters_mission_and_envelope() -> None:
+    from types import SimpleNamespace
+
+    from cockpit.services.self_correction import _resolve_unlinked_execution_owner
+
+    att = ProposalAttemptRecord(
+        attempt_id="prp_own",
+        trace_id="trc_own",
+        project_id="prj_1",
+        mission_id="msn_1",
+        envelope_id="env_1",
+        outcome_status=AttemptOutcomeStatus.PROPOSAL_VALID,
+        proposal_valid=True,
+        started_at="2026-12-27T10:00:00+00:00",
+        finished_at="2026-12-27T10:00:05+00:00",
+        duration_ms=10,
+        duration_source=DurationSource.MEASURED,
+    )
+    ex_diff_msn = SimpleNamespace(
+        mission_id="msn_other",
+        envelope_id="env_1",
+        started_at="2026-12-27T10:01:00+00:00",
+    )
+    ex_diff_env = SimpleNamespace(
+        mission_id="msn_1",
+        envelope_id="env_other",
+        started_at="2026-12-27T10:01:00+00:00",
+    )
+    assert _resolve_unlinked_execution_owner(ex_diff_msn, [att]) is None
+    assert _resolve_unlinked_execution_owner(ex_diff_env, [att]) is None
+
+
+def test_b4_explicit_execution_checks_project_mission_envelope(tmp_path: Path) -> None:
+    _repo_root, db, repo, project, stage, _pkg, env, base_sha, _cands = _setup_approved_v2_env(
+        tmp_path
+    )
+    att = _record_attempt(
+        db,
+        project_id=project.id,
+        mission_id=env.mission_id,
+        envelope_id=env.id,
+        attempt_id="prp_b4_exp",
+        outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+        proposal_valid=None,
+        exit_code=1,
+    )
+
+    other_proj = repo.create_project(Project(name="OtherB4", north_star="Other"))
+    other_stage = repo.create_stage(
+        Stage(project_id=other_proj.id, title="S", objective="O", status=StageStatus.ACTIVE)
+    )
+    other_dec = repo.create_decision(
+        Decision(
+            project_id=other_proj.id,
+            stage_id=other_stage.id,
+            statement="OK",
+            rationale="OK",
+            author="lead",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    env_svc = MissionEnvelopeService(repo)
+    env_other_proj = env_svc.create_envelope(
+        project_id=other_proj.id,
+        goal_id="g_op",
+        mission_id="msn_other_proj_b4",
+        base_ref=base_sha,
+        objective="Outro projeto",
+        decision_ids=[other_dec.id],
+        allowed_read_paths=["src"],
+        allowed_write_paths=["src"],
+        allowed_commands=[CommandSpec(executable=Path(sys.executable).name, argv=["-c", "pass"])],
+        acceptance_criteria=["ok"],
+        execution_policy_id="local_only",
+    )
+    env_other_proj = env_svc.validate_envelope(env_other_proj.id, actor="val")
+    env_other_proj = env_svc.authorize_envelope(
+        env_other_proj.id, authorized_by="lead", authorization_ref=other_dec.id
+    )
+    ex_other_proj = _persist_execution(
+        repo,
+        exec_id="exe_other_proj",
+        project_id=other_proj.id,
+        mission_id=env_other_proj.mission_id,
+        envelope_id=env_other_proj.id,
+        base_commit_sha=base_sha,
+        proposal_attempt_id=att.attempt_id,
+    )
+
+    dec1 = repo.list_decisions(project.id)[0]
+    env_other_msn = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="g_om",
+        mission_id="msn_other_b4",
+        base_ref=base_sha,
+        objective="Outra missão",
+        decision_ids=[dec1.id],
+        allowed_read_paths=["src"],
+        allowed_write_paths=["src"],
+        allowed_commands=[CommandSpec(executable=Path(sys.executable).name, argv=["-c", "pass"])],
+        acceptance_criteria=["ok"],
+        execution_policy_id="local_only",
+    )
+    env_other_msn = env_svc.validate_envelope(env_other_msn.id, actor="val")
+    env_other_msn = env_svc.authorize_envelope(
+        env_other_msn.id, authorized_by="lead", authorization_ref=dec1.id
+    )
+    ex_other_msn = _persist_execution(
+        repo,
+        exec_id="exe_other_msn",
+        project_id=project.id,
+        mission_id=env_other_msn.mission_id,
+        envelope_id=env_other_msn.id,
+        base_commit_sha=base_sha,
+        proposal_attempt_id=att.attempt_id,
+    )
+
+    env_other_env = env_svc.replan_envelope(
+        env.id,
+        actor="planner",
+        replan_rationale="Outro envelope na mesma missão",
+        prior_verification_ref="ver_oe",
+    )
+    env_other_env = env_svc.validate_envelope(env_other_env.id, actor="val")
+    env_other_env = env_svc.authorize_envelope(
+        env_other_env.id, authorized_by="lead", authorization_ref=dec1.id
+    )
+    ex_other_env = _persist_execution(
+        repo,
+        exec_id="exe_other_env",
+        project_id=project.id,
+        mission_id=env.mission_id,
+        envelope_id=env_other_env.id,
+        base_commit_sha=base_sha,
+        proposal_attempt_id=att.attempt_id,
+    )
+
+    from cockpit.services.self_correction import _select_execution_for_attempt
+
+    svc = SelfCorrectionService(repo)
+    for bad_exec in (ex_other_proj, ex_other_msn, ex_other_env):
+        with pytest.raises(ValueError):
+            _select_execution_for_attempt(
+                repo,
+                project_id=project.id,
+                envelope=env,
+                attempt=att,
+                envelope_attempts=[att],
+                execution_id=bad_exec.id,
+            )
+        with pytest.raises(ValueError):
+            svc.derive_failure_delta_for_envelope(
+                project_id=project.id,
+                envelope_id=env.id,
+                created_at="2026-12-27T14:00:00+00:00",
+                attempt_id=att.attempt_id,
+                execution_id=bad_exec.id,
+            )
+
+
+def test_b4_derive_checks_envelope_project_and_prepare_checks_stage_project(
+    tmp_path: Path,
+) -> None:
+    _repo_root, db, repo, project, stage, _pkg, env, base_sha, _cands = _setup_approved_v2_env(
+        tmp_path
+    )
+    other_proj = repo.create_project(Project(name="P2", north_star="P2"))
+    other_stage = repo.create_stage(
+        Stage(project_id=other_proj.id, title="S2", objective="O2", status=StageStatus.ACTIVE)
+    )
+    other_dec = repo.create_decision(
+        Decision(
+            project_id=other_proj.id,
+            stage_id=other_stage.id,
+            statement="OK",
+            rationale="OK",
+            author="lead",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    env_svc = MissionEnvelopeService(repo)
+    env_p2 = env_svc.create_envelope(
+        project_id=other_proj.id,
+        goal_id="g_p2",
+        mission_id="msn_p2",
+        base_ref=base_sha,
+        objective="P2",
+        decision_ids=[other_dec.id],
+        allowed_read_paths=["src"],
+        allowed_write_paths=["src"],
+        allowed_commands=[CommandSpec(executable=Path(sys.executable).name, argv=["-c", "pass"])],
+        acceptance_criteria=["ok"],
+        execution_policy_id="local_only",
+    )
+    env_p2 = env_svc.validate_envelope(env_p2.id, actor="val")
+    env_p2 = env_svc.authorize_envelope(
+        env_p2.id, authorized_by="lead", authorization_ref=other_dec.id
+    )
+    _record_attempt(
+        db,
+        project_id=other_proj.id,
+        mission_id=env_p2.mission_id,
+        envelope_id=env_p2.id,
+        attempt_id="prp_p2",
+        outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+        proposal_valid=None,
+        exit_code=1,
+    )
+
+    dec1 = repo.list_decisions(project.id)[0]
+    env_p1_no_pkg = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="g_p1_nopkg",
+        mission_id="msn_p1_nopkg",
+        base_ref=base_sha,
+        objective="P1 sem pacote",
+        decision_ids=[dec1.id],
+        allowed_read_paths=["src"],
+        allowed_write_paths=["src"],
+        allowed_commands=[CommandSpec(executable=Path(sys.executable).name, argv=["-c", "pass"])],
+        acceptance_criteria=["ok"],
+        execution_policy_id="local_only",
+    )
+    env_p1_no_pkg = env_svc.validate_envelope(env_p1_no_pkg.id, actor="val")
+    env_p1_no_pkg = env_svc.authorize_envelope(
+        env_p1_no_pkg.id, authorized_by="lead", authorization_ref=dec1.id
+    )
+    _record_attempt(
+        db,
+        project_id=other_proj.id,
+        mission_id=env_p1_no_pkg.mission_id,
+        envelope_id=env_p1_no_pkg.id,
+        attempt_id="prp_p1_in_p2",
+        outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+        proposal_valid=None,
+        exit_code=1,
+    )
+
+    svc = SelfCorrectionService(repo)
+    with pytest.raises(ValueError):
+        svc.derive_failure_delta_for_envelope(
+            project_id=other_proj.id,
+            envelope_id=env_p1_no_pkg.id,
+            created_at="2026-12-27T14:05:00+00:00",
+        )
+    with pytest.raises(ValueError):
+        svc.prepare_retry_compilation(
+            project_id=other_proj.id,
+            envelope_id=env_p2.id,
+            stage_id=stage.id,
+            route=RouteType.FOCUS,
+            budget_limit=2000,
+            created_at="2026-12-27T14:05:00+00:00",
+        )
+
+
+def test_b4_package_requires_approved_status_and_same_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _repo_root, db, repo, project, _stage, pkg, env_dp, base_sha, _cands = _setup_approved_v2_env(
+        tmp_path
+    )
+    env_svc = MissionEnvelopeService(repo)
+
+    # 1) Pacote em status != APPROVED -> ValueError
+    _record_attempt(
+        db,
+        project_id=project.id,
+        mission_id=env_dp.mission_id,
+        envelope_id=env_dp.id,
+        attempt_id="prp_dp",
+        outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+        proposal_valid=None,
+        exit_code=1,
+    )
+    svc = SelfCorrectionService(repo)
+    orig_get_pkg = repo.get_package_for_project
+    monkeypatch.setattr(
+        repo,
+        "get_package_for_project",
+        lambda _p, _id: pkg.model_copy(update={"status": PackageStatus.DRAFT}),
+    )
+    with pytest.raises(ValueError, match="APPROVED"):
+        svc.derive_failure_delta_for_envelope(
+            project_id=project.id,
+            envelope_id=env_dp.id,
+            created_at="2026-12-27T14:10:00+00:00",
+        )
+    monkeypatch.setattr(repo, "get_package_for_project", orig_get_pkg)
+
+    # 2) Pacote APPROVED de outro projeto -> ValueError
+    other_proj = repo.create_project(Project(name="OtherPkg", north_star="OtherPkg"))
+    other_stage = repo.create_stage(
+        Stage(project_id=other_proj.id, title="S", objective="O", status=StageStatus.ACTIVE)
+    )
+    other_dec = repo.create_decision(
+        Decision(
+            project_id=other_proj.id,
+            stage_id=other_stage.id,
+            statement="OK",
+            rationale="OK",
+            author="lead",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    env_cross_pkg = env_svc.create_envelope(
+        project_id=other_proj.id,
+        goal_id="g_cp",
+        mission_id="msn_cp",
+        base_ref=base_sha,
+        objective="Pacote de outro projeto",
+        package_id=pkg.id,
+        context_hash=pkg.content_hash,
+        decision_ids=[other_dec.id],
+        allowed_read_paths=["src"],
+        allowed_write_paths=["src"],
+        allowed_commands=[CommandSpec(executable=Path(sys.executable).name, argv=["-c", "pass"])],
+        acceptance_criteria=["ok"],
+        execution_policy_id="local_only",
+    )
+    env_cross_pkg = env_svc.validate_envelope(env_cross_pkg.id, actor="val")
+    env_cross_pkg = env_svc.authorize_envelope(
+        env_cross_pkg.id, authorized_by="lead", authorization_ref=other_dec.id
+    )
+    _record_attempt(
+        db,
+        project_id=other_proj.id,
+        mission_id=env_cross_pkg.mission_id,
+        envelope_id=env_cross_pkg.id,
+        attempt_id="prp_cp",
+        outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+        proposal_valid=None,
+        exit_code=1,
+    )
+    with pytest.raises(ValueError, match="não encontrado no projeto"):
+        svc.derive_failure_delta_for_envelope(
+            project_id=other_proj.id,
+            envelope_id=env_cross_pkg.id,
+            created_at="2026-12-27T14:11:00+00:00",
+        )
+
+
+def test_b4_history_reconstruction_filters_mission_excludes_future_and_requires_proven_failure(
+    tmp_path: Path,
+) -> None:
+    _repo_root, db, repo, project, stage, _pkg, env1, base_sha, _cands = _setup_approved_v2_env(
+        tmp_path
+    )
+    dec = repo.list_decisions(project.id)[0]
+    env_svc = MissionEnvelopeService(repo)
+    env_other_msn = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="g_om_hist",
+        mission_id="msn_other_hist",
+        base_ref=base_sha,
+        objective="Outra missão no mesmo projeto",
+        decision_ids=[dec.id],
+        allowed_read_paths=["src"],
+        allowed_write_paths=["src"],
+        allowed_commands=[CommandSpec(executable=Path(sys.executable).name, argv=["-c", "pass"])],
+        acceptance_criteria=["ok"],
+        execution_policy_id="local_only",
+    )
+    env_other_msn = env_svc.validate_envelope(env_other_msn.id, actor="val")
+    env_other_msn = env_svc.authorize_envelope(
+        env_other_msn.id, authorized_by="lead", authorization_ref=dec.id
+    )
+
+    # 3 falhas em outra missão do mesmo projeto não podem contaminar env1
+    for i in range(1, 4):
+        _record_attempt(
+            db,
+            project_id=project.id,
+            mission_id=env_other_msn.mission_id,
+            envelope_id=env_other_msn.id,
+            attempt_id=f"prp_other_msn_{i}",
+            outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+            proposal_valid=None,
+            exit_code=1,
+            started_at=f"2026-12-27T08:0{i}:00+00:00",
+            finished_at=f"2026-12-27T08:0{i}:05+00:00",
+        )
+
+    # Discriminação individual da Camada 1 (att.mission_id == mission_id):
+    # 4 falhas com mission_id divergente apontando para envelope_id=env1.id
+    for i in range(1, 5):
+        _record_attempt(
+            db,
+            project_id=project.id,
+            mission_id=env_other_msn.mission_id,
+            envelope_id=env1.id,
+            attempt_id=f"prp_mismatch_c1_{i}",
+            outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+            proposal_valid=None,
+            exit_code=1,
+            started_at=f"2026-12-27T08:1{i}:00+00:00",
+            finished_at=f"2026-12-27T08:1{i}:05+00:00",
+        )
+
+    # Discriminação individual da Camada 2 (prev_env.mission_id == mission_id):
+    # 4 falhas com mission_id=env1.mission_id apontando para envelope_id=env_other_msn.id
+    for i in range(1, 5):
+        _record_attempt(
+            db,
+            project_id=project.id,
+            mission_id=env1.mission_id,
+            envelope_id=env_other_msn.id,
+            attempt_id=f"prp_mismatch_c2_{i}",
+            outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+            proposal_valid=None,
+            exit_code=1,
+            started_at=f"2026-12-27T08:2{i}:00+00:00",
+            finished_at=f"2026-12-27T08:2{i}:05+00:00",
+        )
+
+    # 4 tentativas bem-sucedidas em env1 não podem contar como falhas prévias
+    for i in range(1, 5):
+        ok_att = _record_attempt(
+            db,
+            project_id=project.id,
+            mission_id=env1.mission_id,
+            envelope_id=env1.id,
+            attempt_id=f"prp_hist_ok_{i}",
+            outcome_status=AttemptOutcomeStatus.PROPOSAL_VALID,
+            proposal_valid=True,
+            exit_code=0,
+            started_at=f"2026-12-27T09:0{i}:00+00:00",
+            finished_at=f"2026-12-27T09:0{i}:05+00:00",
+        )
+        _persist_execution(
+            repo,
+            exec_id=f"exe_hist_ok_{i}",
+            project_id=project.id,
+            mission_id=env1.mission_id,
+            envelope_id=env1.id,
+            base_commit_sha=base_sha,
+            proposal_attempt_id=ok_att.attempt_id,
+            final_status=MissionEnvelopeStatus.COMPLETED,
+            exit_code=0,
+            scope_allowed=True,
+            patch_discarded=False,
+            governance_verdict=GovernanceVerdict.ALLOW,
+            started_at=f"2026-12-27T09:0{i}:06+00:00",
+        )
+
+    # 5ª tentativa falha em env1 -> 1ª falha real (retry_allowed=True)
+    _record_attempt(
+        db,
+        project_id=project.id,
+        mission_id=env1.mission_id,
+        envelope_id=env1.id,
+        attempt_id="prp_hist_fail_5",
+        outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+        proposal_valid=None,
+        exit_code=1,
+        started_at="2026-12-27T09:10:00+00:00",
+        finished_at="2026-12-27T09:10:05+00:00",
+    )
+
+    svc = SelfCorrectionService(repo)
+    plan5 = svc.prepare_retry_compilation(
+        project_id=project.id,
+        envelope_id=env1.id,
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-27T09:11:00+00:00",
+        current_commit_sha=base_sha,
+    )
+    assert plan5.retry_allowed is True
+    assert plan5.failure_delta.recommended_action == RecommendedContextAction.PRESERVE_AND_INVESTIGATE
+
+    # Tentativa futura (6ª) não pode afetar derivação da 5ª tentativa
+    _record_attempt(
+        db,
+        project_id=project.id,
+        mission_id=env1.mission_id,
+        envelope_id=env1.id,
+        attempt_id="prp_hist_fail_6",
+        outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
+        proposal_valid=None,
+        exit_code=1,
+        started_at="2026-12-27T09:20:00+00:00",
+        finished_at="2026-12-27T09:20:05+00:00",
+    )
+    delta5 = svc.derive_failure_delta_for_envelope(
+        project_id=project.id,
+        envelope_id=env1.id,
+        created_at="2026-12-27T09:25:00+00:00",
+        attempt_id="prp_hist_fail_5",
+    )
+    assert delta5.recommended_action == RecommendedContextAction.PRESERVE_AND_INVESTIGATE

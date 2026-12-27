@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from cockpit.domain.enums import (
+    FailureClass,
     GovernanceVerdict,
     MissionEnvelopeStatus,
     PackageFormat,
@@ -569,6 +570,89 @@ class SelfCorrectionService:
                 prune_result=None,
                 compiled_route=None,
             )
+
+        # B1: prepare_retry_compilation exige que o alvo seja a tentativa mais recente da MISSÃO (todos os envelopes)
+        mission_attempts = [
+            att
+            for att in self.repo.list_proposal_attempts(project_id)
+            if att.mission_id == envelope.mission_id
+        ]
+        if mission_attempts:
+            latest_mission_attempt = max(
+                mission_attempts,
+                key=lambda a: (a.started_at, a.attempt_number or 0, a.attempt_id),
+            )
+            if failure_delta.attempt_id != latest_mission_attempt.attempt_id:
+                return RetryCompilationPlan(
+                    retry_allowed=False,
+                    blocked_reason=(
+                        f"Tentativa alvo {failure_delta.attempt_id!r} não é a mais recente da missão "
+                        f"({latest_mission_attempt.attempt_id!r})."
+                    ),
+                    failure_delta=failure_delta,
+                    delta_candidate=None,
+                    prune_result=None,
+                    compiled_route=None,
+                )
+
+        # B2: delta anterior GOVERNANCE_OR_AUTH ou DO_NOT_RETRY mantém retry_allowed=False
+        target_attempt_obj = next(
+            (att for att in mission_attempts if att.attempt_id == failure_delta.attempt_id),
+            None,
+        )
+        if target_attempt_obj is not None:
+            prior_mission_deltas = self._reconstruct_mission_prior_deltas(
+                project_id=project_id,
+                mission_id=envelope.mission_id,
+                target_attempt=target_attempt_obj,
+                repo_root=None,
+                caller_prior_deltas=prior_deltas,
+            )
+            if any(
+                d.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+                or d.recommended_action == RecommendedContextAction.DO_NOT_RETRY
+                for d in prior_mission_deltas
+            ):
+                return RetryCompilationPlan(
+                    retry_allowed=False,
+                    blocked_reason=(
+                        "Retry bloqueado por delta anterior com GOVERNANCE_OR_AUTH ou DO_NOT_RETRY."
+                    ),
+                    failure_delta=failure_delta,
+                    delta_candidate=None,
+                    prune_result=None,
+                    compiled_route=None,
+                )
+
+        # B3: stale_entity_ids nunca pode liberar o que seria bloqueado sem ele
+        if stale_entity_ids:
+            baseline_delta = self.derive_failure_delta_for_envelope(
+                project_id=project_id,
+                envelope_id=envelope_id,
+                created_at=created_at,
+                attempt_id=attempt_id,
+                execution_id=execution_id,
+                stale_entity_ids=(),
+                prior_deltas=prior_deltas,
+                policy_exceptions=policy_exceptions,
+                evidence_refs=evidence_refs,
+                provenance=provenance,
+            )
+            if baseline_delta.recommended_action in (
+                RecommendedContextAction.DO_NOT_RETRY,
+                RecommendedContextAction.REQUEST_HUMAN_INTERVENTION,
+            ):
+                return RetryCompilationPlan(
+                    retry_allowed=False,
+                    blocked_reason=(
+                        f"Retry bloqueado sem stale_entity_ids: "
+                        f"{baseline_delta.failure_class.value}/{baseline_delta.recommended_action.value}"
+                    ),
+                    failure_delta=failure_delta,
+                    delta_candidate=None,
+                    prune_result=None,
+                    compiled_route=None,
+                )
 
         delta_candidate = to_external_candidate(
             failure_delta,
