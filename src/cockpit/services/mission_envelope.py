@@ -57,6 +57,10 @@ REPLAN_SOURCE_STATUSES: frozenset[MissionEnvelopeStatus] = frozenset(
     {MissionEnvelopeStatus.VALIDATED, MissionEnvelopeStatus.AUTHORIZED}
 )
 
+POST_EXECUTION_FOLLOWUP_STATUSES: frozenset[MissionEnvelopeStatus] = frozenset(
+    {MissionEnvelopeStatus.COMPLETED, MissionEnvelopeStatus.INTERRUPTED}
+)
+
 
 class MissionEnvelopeError(ValueError):
     """Erro base para violações de contrato do MissionEnvelope."""
@@ -563,6 +567,7 @@ class MissionEnvelopeService:
         stop_conditions: Sequence[str] | None = None,
         resource_budget: dict[str, Any] | None = None,
         retry_budget: int | None = None,
+        retry_context_sha256: str | None = None,
     ) -> MissionEnvelope:
         """Emite nova versão em ``DRAFT`` e marca a anterior como ``SUPERSEDED`` atomicamente."""
         if not actor.strip():
@@ -649,6 +654,7 @@ class MissionEnvelopeService:
             execution_policy_id=current.execution_policy_id,
             replan_rationale=replan_rationale,
             prior_verification_ref=prior_verification_ref,
+            retry_context_sha256=retry_context_sha256,
             status=MissionEnvelopeStatus.DRAFT,
             authorized_by=None,
             authorized_at=None,
@@ -683,6 +689,143 @@ class MissionEnvelopeService:
             new_envelope=new_env,
             new_initial_transition=new_initial_transition,
             updated_at=now,
+        )
+
+    def create_followup_envelope(
+        self,
+        envelope_id: str,
+        *,
+        actor: str,
+        replan_rationale: str,
+        prior_verification_ref: str,
+        retry_context_sha256: str | None = None,
+        objective: str | None = None,
+        base_ref: str | None = None,
+        allowed_read_paths: Sequence[str] | None = None,
+        allowed_write_paths: Sequence[str] | None = None,
+        forbidden_paths: Sequence[str] | None = None,
+        allowed_commands: Sequence[CommandSpec] | None = None,
+        acceptance_criteria: Sequence[str] | None = None,
+        required_checks: Sequence[str] | None = None,
+        expected_evidence: Sequence[str] | None = None,
+        stop_conditions: Sequence[str] | None = None,
+        resource_budget: dict[str, Any] | None = None,
+        retry_budget: int = 0,
+    ) -> MissionEnvelope:
+        """Emite novo envelope em ``DRAFT`` pós-execução (``COMPLETED``/``INTERRUPTED``) sem mutar a origem."""
+        if not isinstance(actor, str) or not actor.strip():
+            raise EnvelopeValidationError("actor não pode ser vazio.")
+        if not isinstance(replan_rationale, str) or not replan_rationale.strip():
+            raise EnvelopeValidationError("replan_rationale é obrigatório no follow-up.")
+        if not isinstance(prior_verification_ref, str) or not prior_verification_ref.strip():
+            raise EnvelopeValidationError("prior_verification_ref é obrigatório no follow-up.")
+        if type(retry_budget) is not int or retry_budget != 0:
+            raise EnvelopeValidationError("retry_budget deve ser exatamente 0 (int, não bool).")
+
+        current = self._require_envelope(envelope_id)
+        if current.status not in POST_EXECUTION_FOLLOWUP_STATUSES:
+            raise EnvelopeStateError(
+                f"Follow-up permitido apenas a partir de {sorted(s.value for s in POST_EXECUTION_FOLLOWUP_STATUSES)}; "
+                f"status atual é {current.status.value}."
+            )
+        if not current.verify_integrity():
+            raise EnvelopeIntegrityError(
+                f"Falha de integridade no envelope {current.id} antes do follow-up."
+            )
+
+        now = utc_now_iso()
+        clean_rationale = replan_rationale.strip()
+        clean_prior_ref = prior_verification_ref.strip()
+        new_env = MissionEnvelope(
+            mission_id=current.mission_id,
+            envelope_version=current.envelope_version + 1,
+            supersedes_envelope_id=current.id,
+            goal_id=current.goal_id,
+            project_id=current.project_id,
+            base_ref=base_ref if base_ref is not None else current.base_ref,
+            objective=objective if objective is not None else current.objective,
+            package_id=current.package_id,
+            context_hash=current.context_hash,
+            decision_ids=list(current.decision_ids),
+            check_rule_refs=list(current.check_rule_refs),
+            assumptions=list(current.assumptions),
+            planning_verdict=current.planning_verdict,
+            knowledge_refs=list(current.knowledge_refs),
+            allowed_read_paths=(
+                _normalize_path_list(allowed_read_paths)
+                if allowed_read_paths is not None
+                else list(current.allowed_read_paths)
+            ),
+            allowed_write_paths=(
+                _normalize_path_list(allowed_write_paths, forbid_git_write=True)
+                if allowed_write_paths is not None
+                else list(current.allowed_write_paths)
+            ),
+            forbidden_paths=(
+                _normalize_path_list(forbidden_paths)
+                if forbidden_paths is not None
+                else list(current.forbidden_paths)
+            ),
+            allowed_commands=(
+                [
+                    cmd.model_copy(update={"cwd_rel": normalize_workspace_relpath(cmd.cwd_rel)})
+                    for cmd in allowed_commands
+                ]
+                if allowed_commands is not None
+                else list(current.allowed_commands)
+            ),
+            resource_budget=(
+                dict(resource_budget)
+                if resource_budget is not None
+                else dict(current.resource_budget)
+            ),
+            retry_budget=0,
+            acceptance_criteria=(
+                list(acceptance_criteria)
+                if acceptance_criteria is not None
+                else list(current.acceptance_criteria)
+            ),
+            required_checks=(
+                list(required_checks)
+                if required_checks is not None
+                else list(current.required_checks)
+            ),
+            expected_evidence=(
+                list(expected_evidence)
+                if expected_evidence is not None
+                else list(current.expected_evidence)
+            ),
+            stop_conditions=(
+                list(stop_conditions)
+                if stop_conditions is not None
+                else list(current.stop_conditions)
+            ),
+            execution_policy_id=current.execution_policy_id,
+            replan_rationale=clean_rationale,
+            prior_verification_ref=clean_prior_ref,
+            retry_context_sha256=retry_context_sha256,
+            status=MissionEnvelopeStatus.DRAFT,
+            authorized_by=None,
+            authorized_at=None,
+            authorization_ref=None,
+            created_at=now,
+            updated_at=now,
+        )
+        new_env = new_env.model_copy(update={"envelope_hash": new_env.compute_envelope_hash()})
+        new_initial_transition = MissionEnvelopeTransition(
+            envelope_id=new_env.id,
+            from_status=None,
+            to_status=MissionEnvelopeStatus.DRAFT,
+            actor=actor.strip(),
+            decision_ref=clean_prior_ref,
+            reason=f"Follow-up a partir de v{current.envelope_version} ({current.id}): {clean_rationale}",
+            recorded_at=now,
+        )
+        return self.repo.create_followup_mission_envelope(
+            source_envelope_id=current.id,
+            expected_source_status=current.status,
+            new_envelope=new_env,
+            new_initial_transition=new_initial_transition,
         )
 
     def get_envelope_verified(self, envelope_id: str) -> MissionEnvelope:
