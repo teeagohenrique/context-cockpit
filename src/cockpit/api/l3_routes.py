@@ -218,6 +218,7 @@ def create_l3_router(
     harness_acquire_timeout_seconds: float = 0.5,
     harness_acquire_poll_seconds: float = 0.05,
     session_manager: LocalSessionManager,
+    default_enable_mcp: bool = False,
 ) -> APIRouter:
     """Cria APIRouter dedicado à L3 (autorização, execução e reconciliação)."""
     router = APIRouter()
@@ -493,6 +494,7 @@ def create_l3_router(
                 auth_audit=session_ctx.to_audit_dict(body.actor),
                 proposal_attempt_id=body.proposal_attempt_id,
                 trace_id=body.trace_id,
+                enable_mcp=default_enable_mcp,
             )
             cf_future.add_done_callback(_on_done)
             scheduled = True

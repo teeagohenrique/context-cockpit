@@ -11,25 +11,31 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from cockpit.access.credentials import CredentialStore
-from cockpit.access.models import AccessPurpose, GrantScope
+from cockpit.access.governed_access import TOOL_PURPOSE_MAP
+from cockpit.access.models import GrantScope
 from cockpit.domain.enums import (
     EvidenceSourceType,
     GovernanceVerdict,
     MissionEnvelopeStatus,
+    PackageStatus,
+    SnapshotHashStatus,
 )
 from cockpit.domain.models import (
     CommandSpec,
+    Decision,
     Evidence,
     MissionEnvelope,
     MissionEnvelopeTransition,
     MissionExecutionRecord,
+    RecoverablePointer,
     classify_interrupted_verdict,
     utc_now_iso,
 )
 from cockpit.domain.security import redact_secrets
+from cockpit.export.renderer import verify_snapshot_integrity
 from cockpit.harness.win_appcontainer import (
     AppContainerConfig,
     AppContainerResult,
@@ -121,6 +127,100 @@ HarnessRunner = Callable[..., AppContainerResult]
 CheckRunner = Callable[[Path, CommandSpec, AppContainerConfig], CheckCommandResult]
 
 
+class McpServerLauncher(Protocol):
+    """Contrato tipado para lançamento do servidor MCP stdio pelo executor."""
+
+    def __call__(
+        self,
+        mcp_env: Mapping[str, str],
+        *,
+        cwd: Path | None = None,
+    ) -> subprocess.Popen[bytes]: ...
+
+
+EXTERNAL_RETRIEVAL_SCOPE_CAPABILITY = "context.external_retrieval"
+
+
+def _has_express_external_retrieval_authorization(
+    validated_decisions: Sequence[Decision],
+    *,
+    envelope: MissionEnvelope,
+) -> bool:
+    """Exige decisão aprovada, referenciada e vinculada a missão, envelope e projeto.
+
+    Usa exclusivamente campos estruturados (``scope``, ``package_id``, ``project_id``),
+    nunca texto livre de ``statement`` ou ``rationale``.
+    """
+    expected_mission = f"mission:{envelope.mission_id}"
+    expected_envelope = f"envelope:{envelope.id}"
+    expected_pkg = (envelope.package_id or "").strip() or None
+    referenced_ids = {
+        ref.strip()
+        for ref in (envelope.authorization_ref, *envelope.decision_ids)
+        if isinstance(ref, str) and ref.strip()
+    }
+
+    for decision in validated_decisions:
+        if decision.id not in referenced_ids:
+            continue
+        if decision.project_id != envelope.project_id:
+            continue
+        if EXTERNAL_RETRIEVAL_SCOPE_CAPABILITY not in decision.scope:
+            continue
+        mission_scopes = [s for s in decision.scope if s.startswith("mission:")]
+        envelope_scopes = [s for s in decision.scope if s.startswith("envelope:")]
+        if mission_scopes != [expected_mission] or envelope_scopes != [expected_envelope]:
+            continue
+        dec_pkg = (decision.package_id or "").strip() or None
+        pkg_scopes = [s for s in decision.scope if s.startswith("package:")]
+        if expected_pkg is not None:
+            if dec_pkg is not None:
+                if dec_pkg != expected_pkg:
+                    continue
+                if pkg_scopes and pkg_scopes != [f"package:{expected_pkg}"]:
+                    continue
+            elif pkg_scopes != [f"package:{expected_pkg}"]:
+                continue
+        else:
+            if dec_pkg is not None or pkg_scopes:
+                continue
+        return True
+    return False
+
+
+def _has_verified_v2_recoverable_pointers(
+    repo: CockpitRepository,
+    envelope: MissionEnvelope,
+) -> bool:
+    """Comprova que o envelope aponta para um pacote v2 aprovado e íntegro com ponteiros válidos."""
+    pkg_id = (envelope.package_id or "").strip()
+    if not pkg_id:
+        return False
+    bound_pkg = repo.get_package_for_project(envelope.project_id, pkg_id)
+    if bound_pkg is None or bound_pkg.status != PackageStatus.APPROVED:
+        return False
+    if not isinstance(bound_pkg.snapshot, dict):
+        return False
+    if verify_snapshot_integrity(bound_pkg.snapshot) != SnapshotHashStatus.VALID:
+        return False
+    if bound_pkg.content_hash != bound_pkg.snapshot.get("content_hash"):
+        return False
+    expected_hash = (envelope.context_hash or "").strip()
+    if expected_hash and bound_pkg.content_hash != expected_hash:
+        return False
+    raw_pointers = bound_pkg.snapshot.get("recoverable_pointers")
+    if not isinstance(raw_pointers, list) or not raw_pointers:
+        return False
+    try:
+        for item in raw_pointers:
+            if not isinstance(item, dict):
+                return False
+            RecoverablePointer.model_validate(item)
+    except Exception:
+        return False
+    return True
+
+
 def sanitize_non_mcp_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Retorna cópia do ambiente sem credenciais MCP para subprocessos não-MCP."""
     source = os.environ if base_env is None else base_env
@@ -131,6 +231,36 @@ def sanitize_non_mcp_env(base_env: Mapping[str, str] | None = None) -> dict[str,
     }
 
 
+def _build_safe_mcp_pythonpath(
+    src_dir: Path,
+    inherited_pp: str,
+    *,
+    cwd: Path | None = None,
+) -> str:
+    """Constrói PYTHONPATH seguro com ``src_dir`` absoluto e sem entradas relativas ou do ``cwd``."""
+    resolved_src = src_dir.resolve()
+    resolved_cwd = cwd.resolve() if cwd is not None else None
+    entries: list[str] = [str(resolved_src)]
+    seen: set[str] = {str(resolved_src).lower()}
+    for raw_entry in inherited_pp.split(os.pathsep):
+        cleaned = raw_entry.strip()
+        if not cleaned:
+            continue
+        candidate = Path(cleaned)
+        if not candidate.is_absolute():
+            continue
+        resolved_entry = candidate.resolve()
+        if resolved_cwd is not None and (
+            resolved_entry == resolved_cwd or resolved_cwd in resolved_entry.parents
+        ):
+            continue
+        key = str(resolved_entry).lower()
+        if key not in seen:
+            seen.add(key)
+            entries.append(str(resolved_entry))
+    return os.pathsep.join(entries)
+
+
 def launch_execution_mcp_server(
     mcp_env: Mapping[str, str],
     *,
@@ -139,14 +269,14 @@ def launch_execution_mcp_server(
     """Inicia o servidor MCP stdio de produção com ambiente dedicado sem mutar ``os.environ``."""
     child_env = sanitize_non_mcp_env()
     child_env.update({str(k): str(v) for k, v in mcp_env.items()})
-    src_dir = str(Path(__file__).resolve().parents[2])
-    existing_pp = child_env.get("PYTHONPATH", "").strip()
-    if not existing_pp:
-        child_env["PYTHONPATH"] = src_dir
-    elif src_dir not in existing_pp.split(os.pathsep):
-        child_env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}"
+    src_dir = Path(__file__).resolve().parents[2]
+    child_env["PYTHONPATH"] = _build_safe_mcp_pythonpath(
+        src_dir,
+        child_env.get("PYTHONPATH", ""),
+        cwd=cwd,
+    )
     return subprocess.Popen(
-        [sys.executable, "-m", "cockpit.mcp.server"],
+        [sys.executable, "-P", "-m", "cockpit.mcp.server"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -372,11 +502,15 @@ class MissionExecutorService:
         *,
         harness_runner: HarnessRunner = run_python_in_appcontainer,
         check_runner: CheckRunner = _default_isolated_check_runner,
+        mcp_server_launcher: McpServerLauncher | None = None,
+        mcp_wired: bool = False,
     ) -> None:
         self.repo = repo
         self.envelope_svc = MissionEnvelopeService(repo)
         self.harness_runner = harness_runner
         self.check_runner = check_runner
+        self.mcp_server_launcher = mcp_server_launcher
+        self.mcp_wired = bool(mcp_wired)
 
     def execute_envelope(
         self,
@@ -398,7 +532,9 @@ class MissionExecutorService:
         if not actor.strip():
             raise ExecutionPreconditionError("actor não pode ser vazio.")
 
-        envelope, base_commit_sha = self._validate_preconditions(envelope_id, repo_root)
+        envelope, base_commit_sha, mandate_decisions = self._validate_preconditions(
+            envelope_id, repo_root
+        )
 
         clean_attempt_id = (
             proposal_attempt_id.strip() if isinstance(proposal_attempt_id, str) else None
@@ -547,6 +683,13 @@ class MissionExecutorService:
             extra_sec = (mcp_token_secret,) if mcp_token_secret else ()
 
             if mcp_process is not None:
+                if hasattr(mcp_process, "poll"):
+                    early_rc = mcp_process.poll()
+                    if early_rc is not None:
+                        mcp_cleanup_failed = True
+                        mcp_cleanup_errors.append(
+                            f"Servidor MCP encerrou prematuramente por conta própria (exit_code={early_rc})."
+                        )
                 stdin_pipe = getattr(mcp_process, "stdin", None)
                 if stdin_pipe is not None and not getattr(stdin_pipe, "closed", False):
                     try:
@@ -710,17 +853,41 @@ class MissionExecutorService:
                 datetime.now(UTC)
                 + timedelta(seconds=max(60, int(clamped_cfg.timeout_seconds) + 60))
             ).isoformat()
+            has_express_external_auth = _has_express_external_retrieval_authorization(
+                mandate_decisions,
+                envelope=dispatched_env,
+            )
+            has_wired_mcp_launcher = (
+                bool(self.mcp_wired)
+                and self.mcp_server_launcher is not None
+                and self.mcp_server_launcher is not launch_execution_mcp_server
+            )
+            has_applicable_read_context = (
+                any(p.strip() for p in dispatched_env.allowed_read_paths)
+                or _has_verified_v2_recoverable_pointers(self.repo, dispatched_env)
+            )
+
+            allowed_tools = [
+                "get_project_brief",
+                "get_envelope_state",
+                "get_governed_knowledge",
+                "get_compiled_context",
+            ]
+            if (
+                has_express_external_auth
+                and has_wired_mcp_launcher
+                and has_applicable_read_context
+            ):
+                allowed_tools.append("resolve_context_pointer")
+
+            allowed_purposes = [TOOL_PURPOSE_MAP[t] for t in allowed_tools]
+
             _, mcp_cred = cred_store.issue_credential(
                 raw_token=mcp_token_secret,
                 client_id_institutional=f"mcp_exec:{record.id}",
-                allowed_purposes=[p.value for p in AccessPurpose],
+                allowed_purposes=allowed_purposes,
                 allowed_projects=[dispatched_env.project_id],
-                allowed_tools=[
-                    "get_project_brief",
-                    "get_envelope_state",
-                    "get_governed_knowledge",
-                    "get_compiled_context",
-                ],
+                allowed_tools=allowed_tools,
                 expires_at=mcp_expires_at,
                 grant_scope=GrantScope.EXECUTION_BOUND,
                 mission_id=dispatched_env.mission_id,
@@ -736,7 +903,18 @@ class MissionExecutorService:
             if mcp_session_runner is not None:
                 mcp_process = mcp_session_runner(dict(mcp_dedicated_env))
             elif enable_mcp:
-                mcp_process = launch_execution_mcp_server(dict(mcp_dedicated_env), cwd=repo_root)
+                launcher = (
+                    self.mcp_server_launcher
+                    if self.mcp_server_launcher is not None
+                    else launch_execution_mcp_server
+                )
+                mcp_process = launcher(dict(mcp_dedicated_env), cwd=repo_root)
+                if mcp_process is not None and hasattr(mcp_process, "poll"):
+                    early_rc = mcp_process.poll()
+                    if early_rc is not None:
+                        raise RuntimeError(
+                            f"Servidor MCP encerrou prematuramente antes da execução (exit_code={early_rc})."
+                        )
             runner_res = self.harness_runner(
                 clamped_cfg,
                 list(python_args),
@@ -1323,7 +1501,7 @@ class MissionExecutorService:
 
     def _validate_preconditions(
         self, envelope_id: str, repo_root: Path
-    ) -> tuple[MissionEnvelope, str]:
+    ) -> tuple[MissionEnvelope, str, list[Decision]]:
         envelope = self.repo.get_mission_envelope(envelope_id)
         if envelope is None:
             raise ExecutionPreconditionError(f"MissionEnvelope {envelope_id!r} não encontrado.")
@@ -1346,7 +1524,7 @@ class MissionExecutorService:
 
         auth_ref = (envelope.authorization_ref or "").strip()
         try:
-            validate_mandate_decisions(
+            validated_decisions = validate_mandate_decisions(
                 self.repo,
                 project_id=envelope.project_id,
                 authorization_ref=auth_ref,
@@ -1361,7 +1539,7 @@ class MissionExecutorService:
             .decode("utf-8")
             .strip()
         )
-        return envelope, base_commit_sha
+        return envelope, base_commit_sha, validated_decisions
 
     @staticmethod
     def _build_failure_reason(

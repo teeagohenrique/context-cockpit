@@ -55,6 +55,7 @@ from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
 from cockpit.services.compiler import ContextCompiler
 from cockpit.services.governance import GovernanceService
+from cockpit.services.mission_executor import McpServerLauncher, MissionExecutorService
 
 __all__ = [
     "ApproveRequest", "CandidateDismissRequest", "CandidatePromoteRequest", "CompileRequest",
@@ -87,6 +88,9 @@ def create_app(
     bootstrap_ttl_seconds: float = 300.0,
     session_ttl_seconds: float = 3600.0,
     clock: Callable[[], float] = time.monotonic,
+    mcp_server_launcher: McpServerLauncher | None = None,
+    mcp_wired: bool = False,
+    enable_mcp: bool = False,
 ) -> FastAPI:
     resolved_db = resolve_db_path(db_path)
     resolved_port = port if port is not None else int(os.environ.get("COCKPIT_PORT", "8000"))
@@ -130,6 +134,12 @@ def create_app(
         clock=clock,
     )
     app.state.session_manager = session_manager
+    if mcp_server_launcher is not None:
+        app.state.l3_executor = MissionExecutorService(
+            repo,
+            mcp_server_launcher=mcp_server_launcher,
+            mcp_wired=mcp_wired,
+        )
 
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
     app.add_middleware(
@@ -180,6 +190,7 @@ def create_app(
             harness_acquire_timeout_seconds=harness_acquire_timeout_seconds,
             harness_acquire_poll_seconds=harness_acquire_poll_seconds,
             session_manager=session_manager,
+            default_enable_mcp=enable_mcp,
         )
     )
     app.include_router(create_evolution_router(repo, session_manager=session_manager))
