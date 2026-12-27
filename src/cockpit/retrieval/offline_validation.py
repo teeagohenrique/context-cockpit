@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-import inspect
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,7 @@ from cockpit.domain.enums import (
     ExternalCandidateType,
     FailureClass,
     LifecycleState,
+    PackageFormat,
     PointerResolutionStatus,
     ReasonCode,
     RecommendedContextAction,
@@ -39,6 +40,7 @@ from cockpit.domain.models import (
     Stage,
 )
 from cockpit.domain.security import compute_content_hash, detect_secrets
+from cockpit.mcp_entrypoint import create_wired_mcp_server
 from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
 from cockpit.retrieval.ast_retriever import (
@@ -47,7 +49,10 @@ from cockpit.retrieval.ast_retriever import (
     resolve_head_commit_sha,
     retrieve_python_ast_context,
 )
-from cockpit.retrieval.pointer_resolver import resolve_external_pointer
+from cockpit.retrieval.pointer_resolver import (
+    resolve_external_pointer,
+    resolve_external_pointer_for_access,
+)
 from cockpit.retrieval.task_signals import TaskSignals
 from cockpit.services.agent_proposal import ResolutionKind
 from cockpit.services.compiler import ContextCompiler
@@ -684,6 +689,7 @@ def _run_scenario_3_retention_and_recovery(work_dir: Path) -> tuple[Scenario3Rep
         route=RouteType.FOCUS,
         budget_limit=tight_inst_budget,
         rationale="Aprovação real 3A",
+        package_format=PackageFormat.V2,
     )
     pkg = approval.data
     assert pkg is not None
@@ -793,38 +799,60 @@ def _run_scenario_3_retention_and_recovery(work_dir: Path) -> tuple[Scenario3Rep
         and forb_res.content is None
     )
 
-    # Derivar dinamicamente se o fluxo ponta a ponta externo é suportado
+    # Derivar dinamicamente se o fluxo ponta a ponta externo é suportado exercitando o caminho real
     gaps: list[str] = []
-    if (
-        "scope" in inspect.signature(resolve_external_pointer).parameters
-        and "external_pointer_resolver" in inspect.signature(GovernedAccessLayer.__init__).parameters
-    ):
-        ga_direct = GovernedAccessLayer(
-            repo=repo,
-            db=db,
-            credential_store=creds,
-            audit_store=audit,
-            envelope_service=env_svc,
-            external_pointer_resolver=resolve_external_pointer,
-        )
-        try:
-            resolve_external_pointer(
-                pointer=ext_ptrs[0],
-                source_root=ws_dir,
-                allowed_read_paths=("src",),
-                forbidden_paths=("src/forbidden_sub",),
-                max_bytes=4096,
-                max_tokens=400,
-            )  # type: ignore[call-arg]
-        except TypeError as exc:
-            gaps.append(
-                f"assinatura incompatível entre GovernedAccessLayer e resolve_external_pointer ({exc})"
-            )
-        del ga_direct
-    if "external_candidates" not in inspect.signature(GovernanceService.approve_and_freeze_package).parameters:
-        gaps.append("GovernanceService.approve_and_freeze_package não aceita external_candidates")
     if len(inst_ptrs) == 0:
         gaps.append("pacote aprovado em fluxo real não persiste recoverable_pointers (lacuna 3A)")
+    try:
+        ext_file.write_text(ext_code, encoding="utf-8", newline="\n")
+        e2e_approval = GovernanceService(repo).approve_and_freeze_package(
+            stage_id=stage.id,
+            route=RouteType.FOCUS,
+            budget_limit=tight_inst_budget + 150,
+            rationale="Verificação E2E real R5",
+            external_candidates=(ext_cand,),
+            package_format=PackageFormat.V2,
+        )
+        if e2e_approval.status != ServiceStatus.OK or e2e_approval.data is None:
+            gaps.append(f"aprovação v2 com external_candidates falhou: {e2e_approval.status.value}")
+        else:
+            e2e_ptrs = [
+                p
+                for p in e2e_approval.data.snapshot.get("recoverable_pointers", [])
+                if p.get("entity_type") == "external_evidence"
+            ]
+            if not e2e_ptrs:
+                gaps.append("aprovação v2 não persistiu ponteiro external_evidence no snapshot")
+            else:
+                wired_res = resolve_external_pointer_for_access(
+                    pointer=e2e_ptrs[0],
+                    source_root=ws_dir,
+                    allowed_read_paths=("src",),
+                    forbidden_paths=("src/forbidden_sub",),
+                    max_bytes=8192,
+                    max_tokens=1200,
+                )
+                if wired_res.status != PointerResolutionStatus.RESOLVED_CURRENT:
+                    gaps.append(f"adaptador retornou status inesperado: {wired_res.status.value}")
+        prev_db_env = os.environ.get("COCKPIT_DB_PATH")
+        prev_tok_env = os.environ.get("COCKPIT_MCP_TOKEN")
+        try:
+            os.environ["COCKPIT_DB_PATH"] = str(work_dir / "s3_inst.db")
+            os.environ["COCKPIT_MCP_TOKEN"] = raw_token
+            wired_server = create_wired_mcp_server()
+            if wired_server is None:
+                gaps.append("create_wired_mcp_server retornou None")
+        finally:
+            if prev_db_env is None:
+                os.environ.pop("COCKPIT_DB_PATH", None)
+            else:
+                os.environ["COCKPIT_DB_PATH"] = prev_db_env
+            if prev_tok_env is None:
+                os.environ.pop("COCKPIT_MCP_TOKEN", None)
+            else:
+                os.environ["COCKPIT_MCP_TOKEN"] = prev_tok_env
+    except Exception as exc:
+        gaps.append(f"falha no fluxo E2E externo real ({exc})")
     external_e2e_supported = len(gaps) == 0
     gap_reason = "; ".join(gaps) if gaps else "suportado"
 

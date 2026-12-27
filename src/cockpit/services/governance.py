@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import re
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,9 @@ from cockpit.domain.enums import (
     ContextSufficiency,
     EvidenceRelationType,
     EvidenceSourceType,
+    ExternalCandidateType,
     LifecycleState,
+    PackageFormat,
     PackageStatus,
     RouteType,
     SelectionDecision,
@@ -29,6 +33,7 @@ from cockpit.domain.models import (
     Decision,
     DiscoveredCandidate,
     Evidence,
+    ExternalContextCandidate,
     Outcome,
     Package,
     PackageDiff,
@@ -56,6 +61,182 @@ from cockpit.services.repo_root_guard import (
 )
 
 MAX_EVIDENCE_FILE_BYTES = 10_485_760  # 10 MiB para leitura de evidência local completa
+MAX_EXTERNAL_CANDIDATE_FILE_BYTES = 131_072
+_EXTERNAL_LOCATOR_RE = re.compile(
+    r"^(?P<path>.+?):(?P<start>\d+)-(?P<end>\d+)(?:#(?P<symbol>.+))?$"
+)
+_ALLOWED_EXTERNAL_CANDIDATE_TYPES: frozenset[ExternalCandidateType] = frozenset(
+    {
+        ExternalCandidateType.CODE_SYMBOL,
+        ExternalCandidateType.CODE_EXCERPT,
+    }
+)
+_SENSITIVE_DIR_SEGMENTS: frozenset[str] = frozenset(
+    {".git", "node_modules", ".venv", "venv", "__pycache__"}
+)
+_SENSITIVE_FILE_EXTENSIONS: tuple[str, ...] = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+)
+
+
+def _is_sensitive_path_parts(parts: Sequence[str]) -> bool:
+    """Bloqueia diretórios reservados, .env/.env.* em qualquer segmento e extensões sensíveis."""
+    if not parts:
+        return True
+    for part in parts:
+        folded = part.rstrip(" .").casefold()
+        if (
+            not folded
+            or folded in _SENSITIVE_DIR_SEGMENTS
+            or folded == ".env"
+            or folded.startswith(".env.")
+        ):
+            return True
+    filename = parts[-1].rstrip(" .").casefold()
+    return any(filename.endswith(ext) for ext in _SENSITIVE_FILE_EXTENSIONS)
+
+
+def _scan_external_payload_fail_closed(
+    value: Any,
+    field_path: str,
+    *,
+    error_message: str = "Possível segredo detectado em candidato externo; aprovação bloqueada.",
+) -> None:
+    """Executa detect_secrets em modo fail-closed com mensagem fixa e sem encadear exceção."""
+    try:
+        findings = detect_secrets(value, field_path)
+    except Exception:
+        raise ValueError(error_message) from None
+    if not isinstance(findings, (list, tuple)) or findings:
+        raise ValueError(error_message) from None
+
+
+def _scan_external_text_fail_closed(text: str, field_path: str, candidate_id: str) -> None:
+    """Executa detect_secrets em modo fail-closed sem expor segredos no erro."""
+    del candidate_id
+    _scan_external_payload_fail_closed(text, field_path)
+
+
+def _validate_external_candidates_provenance(
+    project: Project,
+    external_candidates: Sequence[ExternalContextCandidate],
+) -> None:
+    """Valida tipo, política sensível, contenção, hashes, trecho e ausência de segredos.
+
+    Nota arquitetural (M4/M5):
+    - ``origin`` é tratado apenas como metadado declarativo, nunca como autorização.
+    - ``stage.scope`` representa rótulos semânticos de relevância, não escopo de arquivos;
+      a restrição por ``MissionEnvelope`` (``allowed_read_paths``/``forbidden_paths``)
+      ocorre após a geração do pacote (ADR-021 / resolução MCP).
+    """
+    if not isinstance(project.source_root, str) or not project.source_root.strip():
+        raise ValueError("project.source_root ausente para aprovar external_candidates.")
+    try:
+        root = Path(project.source_root).resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"project.source_root inválido: {exc}") from exc
+    if not root.is_dir():
+        raise ValueError("project.source_root não é diretório válido.")
+
+    for cand in external_candidates:
+        if not isinstance(cand, ExternalContextCandidate) or cand.untrusted is not True:
+            raise ValueError("external_candidates exige ExternalContextCandidate com untrusted=True.")
+        _scan_external_payload_fail_closed(
+            cand.fingerprint_payload(),
+            "approval_metadata",
+            error_message="Possível segredo em metadados de candidato externo; aprovação bloqueada.",
+        )
+        _scan_external_payload_fail_closed(
+            cand.model_dump(mode="json"),
+            "approval_metadata",
+            error_message="Possível segredo em metadados de candidato externo; aprovação bloqueada.",
+        )
+        if cand.entity_type not in _ALLOWED_EXTERNAL_CANDIDATE_TYPES:
+            raise ValueError(
+                f"entity_type não permitido para aprovação externa: {cand.entity_type!r}."
+            )
+        if cand.content_hash != compute_content_hash(cand.content):
+            raise ValueError(
+                f"content_hash divergente em external_candidate {cand.candidate_id!r}."
+            )
+        if any(ord(ch) < 32 for ch in cand.locator):
+            raise ValueError(f"locator inválido (caracteres de controle): {cand.locator!r}")
+
+        match = _EXTERNAL_LOCATOR_RE.match(cand.locator.strip())
+        if match is None:
+            raise ValueError(f"locator externo inválido: {cand.locator!r}")
+        rel_raw = match.group("path")
+        if (
+            not rel_raw
+            or "\\" in rel_raw
+            or rel_raw.startswith("/")
+            or ":" in rel_raw
+        ):
+            raise ValueError(f"caminho inválido no locator externo: {cand.locator!r}")
+        parts = rel_raw.split("/")
+        if any(part in ("", ".", "..") or part.endswith((" ", ".")) for part in parts):
+            raise ValueError(f"path traversal ou segmento inválido no locator: {cand.locator!r}")
+        if _is_sensitive_path_parts(parts):
+            raise ValueError(f"caminho sensível bloqueado na aprovação: {cand.locator!r}")
+        rel_path = "/".join(parts)
+
+        start = int(match.group("start"))
+        end = int(match.group("end"))
+        if start < 1 or end < start:
+            raise ValueError(f"intervalo de linhas inválido em {cand.locator!r}")
+        symbol = match.group("symbol")
+        if symbol is not None and not symbol.strip():
+            raise ValueError(f"símbolo vazio em {cand.locator!r}")
+
+        try:
+            contained = resolve_contained_path(root, rel_path)
+            target = contained.resolve(strict=True)
+        except (RepoRootValidationError, OSError, ValueError) as exc:
+            raise ValueError(f"caminho externo não resolvido em source_root: {exc}") from exc
+        if not target.is_relative_to(root) or not target.is_file():
+            raise ValueError(f"alvo externo inválido ou fora de source_root: {rel_path!r}")
+        if _is_sensitive_path_parts(target.relative_to(root).parts):
+            raise ValueError(f"destino físico sensível bloqueado na aprovação: {rel_path!r}")
+
+        try:
+            raw_bytes = read_regular_file_secure(
+                root, rel_path, max_bytes=MAX_EXTERNAL_CANDIDATE_FILE_BYTES
+            )
+        except Exception as exc:
+            raise ValueError(f"falha ao ler arquivo externo '{rel_path}': {exc}") from exc
+
+        try:
+            file_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"arquivo externo não UTF-8 '{rel_path}': {exc}") from exc
+
+        observed_file_hash = compute_content_hash(file_text)
+        if cand.file_hash is None or cand.file_hash != observed_file_hash:
+            raise ValueError(
+                f"file_hash ausente ou divergente do disco em {cand.candidate_id!r}."
+            )
+
+        lines = file_text.splitlines()
+        if end > len(lines):
+            raise ValueError(
+                f"intervalo {start}-{end} fora do arquivo '{rel_path}' ({len(lines)} linhas)."
+            )
+        observed_excerpt = "\n".join(lines[start - 1 : end])
+        if observed_excerpt != cand.content:
+            raise ValueError(
+                f"conteúdo de {cand.candidate_id!r} diverge das linhas {start}-{end} de '{rel_path}'."
+            )
+
+        _scan_external_text_fail_closed(file_text, f"approval_file.{rel_path}", cand.candidate_id)
+        _scan_external_text_fail_closed(
+            observed_excerpt, f"approval_excerpt.{cand.candidate_id}", cand.candidate_id
+        )
 
 
 class GovernanceService:
@@ -670,33 +851,67 @@ class GovernanceService:
         expected_compilation_fingerprint: str | None = None,
         idempotency_key: str | None = None,
         auth_audit: dict[str, str | None] | None = None,
+        external_candidates: Sequence[ExternalContextCandidate] = (),
+        package_format: PackageFormat | None = None,
     ) -> ServiceResult[Package]:
         """Revalida fontes, confere fingerprint/idempotência e congela snapshot + mini-ADR atomicamente."""
+        if package_format is not None and not isinstance(package_format, PackageFormat):
+            raise ValueError(f"package_format inválido: {package_format!r}")
+        if package_format == PackageFormat.V1 and external_candidates:
+            raise ValueError("package_format='v1' não aceita external_candidates não vazio.")
+
+        validated_external_candidates: tuple[ExternalContextCandidate, ...] = ()
+        if external_candidates:
+            revalidated: list[ExternalContextCandidate] = []
+            for cand in external_candidates:
+                if not isinstance(cand, ExternalContextCandidate):
+                    raise ValueError(
+                        "external_candidates exige instâncias de ExternalContextCandidate."
+                    )
+                try:
+                    revalidated.append(ExternalContextCandidate.model_validate(cand.model_dump()))
+                except Exception:
+                    raise ValueError(
+                        "Candidato externo inválido na revalidação estrita."
+                    ) from None
+            validated_external_candidates = tuple(revalidated)
+
         if not rationale.strip():
             return ServiceResult(
                 status=ServiceStatus.INVALID_INPUT,
                 message="Justificativa curta (rationale) é obrigatória para aprovação.",
             )
 
-        request_fingerprint = compute_content_hash(
-            {
-                "stage_id": stage_id,
-                "route": route.value,
-                "budget_limit": budget_limit,
-                "rationale": rationale.strip(),
-                "actor": actor,
-                "target_harness": target_harness,
-                "optional_overrides": {
-                    k: v.value for k, v in sorted((optional_overrides or {}).items())
-                },
-                "resource_selections": resource_selections or {},
-                "resource_overrides": {
-                    skill_id: {path: decision.value for path, decision in overrides.items()}
-                    for skill_id, overrides in sorted((resource_overrides or {}).items())
-                },
-                "expected_compilation_fingerprint": expected_compilation_fingerprint,
-            }
-        )
+        fingerprint_payload: dict[str, Any] = {
+            "stage_id": stage_id,
+            "route": route.value,
+            "budget_limit": budget_limit,
+            "rationale": rationale.strip(),
+            "actor": actor,
+            "target_harness": target_harness,
+            "optional_overrides": {
+                k: v.value for k, v in sorted((optional_overrides or {}).items())
+            },
+            "resource_selections": resource_selections or {},
+            "resource_overrides": {
+                skill_id: {path: decision.value for path, decision in overrides.items()}
+                for skill_id, overrides in sorted((resource_overrides or {}).items())
+            },
+            "expected_compilation_fingerprint": expected_compilation_fingerprint,
+        }
+        if package_format is not None or validated_external_candidates:
+            effective_format = (
+                PackageFormat.V2
+                if (package_format == PackageFormat.V2 or bool(validated_external_candidates))
+                else PackageFormat.V1
+            )
+            fingerprint_payload["package_format"] = effective_format.value
+            fingerprint_payload["external_candidates"] = [
+                c.fingerprint_payload()
+                for c in sorted(validated_external_candidates, key=lambda c: c.candidate_id)
+            ]
+
+        request_fingerprint = compute_content_hash(fingerprint_payload)
 
         # Verificação de idempotência antes de criar novo pacote
         if idempotency_key:
@@ -728,6 +943,12 @@ class GovernanceService:
         # Revalida fontes locais imediatamente antes da recompilação final
         self.verify_local_sources(stage.project_id)
 
+        if validated_external_candidates:
+            project = self.repo.get_project(stage.project_id)
+            if project is None:
+                raise ValueError(f"Projeto não encontrado para stage '{stage_id}'.")
+            _validate_external_candidates_provenance(project, validated_external_candidates)
+
         compiled = self.compiler.compile_route(
             stage_id,
             route,
@@ -736,6 +957,8 @@ class GovernanceService:
             optional_overrides=optional_overrides,
             resource_selections=resource_selections,
             resource_overrides=resource_overrides,
+            external_candidates=validated_external_candidates,
+            package_format=package_format,
         )
 
         if (
@@ -823,6 +1046,7 @@ class GovernanceService:
                 estimated_tokens=c.estimated_tokens,
             )
             for c in compiled.candidates
+            if c.entity_type in ("context_item", "decision", "skill")
         ]
         mini_adr = Decision(
             project_id=stage.project_id,

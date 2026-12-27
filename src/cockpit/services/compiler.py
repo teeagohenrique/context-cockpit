@@ -13,6 +13,7 @@ from cockpit.domain.enums import (
     ExternalCandidateType,
     IncludedLevel,
     LifecycleState,
+    PackageFormat,
     ReasonCode,
     RouteType,
     SelectionDecision,
@@ -124,7 +125,17 @@ class ContextCompiler:
         resource_selections: dict[str, list[dict[str, Any]]] | None = None,
         resource_overrides: dict[str, dict[str, SelectionDecision]] | None = None,
         external_candidates: Sequence[ExternalContextCandidate] = (),
+        package_format: PackageFormat | None = None,
     ) -> CompiledRouteResult:
+        if package_format is not None and not isinstance(package_format, PackageFormat):
+            raise ValueError(f"package_format inválido: {package_format!r}")
+        if package_format == PackageFormat.V1 and external_candidates:
+            raise ValueError("package_format='v1' não aceita external_candidates não vazio.")
+        effective_format = (
+            PackageFormat.V2
+            if (package_format == PackageFormat.V2 or bool(external_candidates))
+            else PackageFormat.V1
+        )
         overrides = optional_overrides or {}
         stage = self.repo.get_stage(stage_id)
         if not stage:
@@ -240,6 +251,8 @@ class ContextCompiler:
                 for s in enabled_skills
             ],
         }
+        if package_format is not None or external_candidates:
+            fingerprint_payload["package_format"] = effective_format.value
         if external_candidates:
             seen_ext_ids: set[str] = set()
             for ext in external_candidates:
@@ -958,7 +971,7 @@ class ContextCompiler:
             candidates=candidates,
             included_skill_resources=included_skill_resources,
             included_external_candidates=included_external_candidates,
-            recoverable_pointers=recoverable_pointers if external_candidates else None,
+            recoverable_pointers=recoverable_pointers if effective_format == PackageFormat.V2 else None,
         )
         preliminary_markdown = render_package_markdown(preliminary_snapshot)
         rendered_tokens = self.estimator.count(preliminary_markdown)
@@ -976,7 +989,7 @@ class ContextCompiler:
             candidates=candidates,
             included_skill_resources=included_skill_resources,
             included_external_candidates=included_external_candidates,
-            recoverable_pointers=recoverable_pointers if external_candidates else None,
+            recoverable_pointers=recoverable_pointers if effective_format == PackageFormat.V2 else None,
         )
         markdown_render = render_package_markdown(snapshot)
         estimated_total = self.estimator.count(markdown_render)

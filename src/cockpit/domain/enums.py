@@ -77,6 +77,11 @@ class RouteType(StrEnum):
     COVERAGE = "coverage"
 
 
+class PackageFormat(StrEnum):
+    V1 = "v1"
+    V2 = "v2"
+
+
 class PackageStatus(StrEnum):
     DRAFT = "draft"
     APPROVED = "approved"

@@ -682,7 +682,7 @@ def create_mcp_server(
     return server
 
 
-def main() -> None:
+def main(*, external_pointer_resolver: Any = None) -> None:
     """Ponto de entrada do servidor MCP stdio.
 
     Inicializa o servidor, lê a credencial de startup e roda o loop stdio.
@@ -693,7 +693,7 @@ def main() -> None:
     from mcp.server.stdio import stdio_server
     from mcp.types import ServerCapabilities
 
-    server = create_mcp_server()
+    server = create_mcp_server(external_pointer_resolver=external_pointer_resolver)
 
     async def _run() -> None:
         async with stdio_server() as (read_stream, write_stream):
