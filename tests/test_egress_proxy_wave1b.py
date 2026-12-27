@@ -464,6 +464,7 @@ def test_opencode_adapter_local_only_never_starts_proxy_and_blocks_leaked_placeh
             ).encode("utf-8"),
             stderr_bytes=b"",
             output_truncated=False,
+            stream_readers_finished=True,
         )
 
     adapter = OpenCodeAdapter(
@@ -498,6 +499,7 @@ def test_opencode_adapter_local_only_never_starts_proxy_and_blocks_leaked_placeh
             stdout_bytes=f"leaked placeholder {ph}".encode(),
             stderr_bytes=b"",
             output_truncated=False,
+            stream_readers_finished=True,
         )
 
     adapter_cloud = OpenCodeAdapter(
@@ -893,6 +895,7 @@ def test_opencode_adapter_propagates_proxy_close_failure_to_cleanup_verified(
             ).encode("utf-8"),
             stderr_bytes=b"",
             output_truncated=False,
+            stream_readers_finished=True,
         )
 
     adapter = OpenCodeAdapter(

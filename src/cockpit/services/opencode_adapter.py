@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -103,6 +103,7 @@ class OpenCodeRawProcessResult:
         "termination_confirmed", "termination_unconfirmed", "not_started"
     ] = "termination_confirmed"
     cli_version: str = ""
+    stream_readers_finished: bool = False
 
 
 RunnerFn = Callable[[OpenCodeInvocation], OpenCodeRawProcessResult]
@@ -600,6 +601,7 @@ def _default_subprocess_runner(invocation: OpenCodeInvocation) -> OpenCodeRawPro
 
         t_out.join(timeout=2)
         t_err.join(timeout=2)
+        readers_finished = (not t_out.is_alive()) and (not t_err.is_alive())
         return OpenCodeRawProcessResult(
             exit_code=exit_code,
             stdout_bytes=bytes(stdout_buf),
@@ -607,6 +609,7 @@ def _default_subprocess_runner(invocation: OpenCodeInvocation) -> OpenCodeRawPro
             output_truncated=truncated[0],
             timed_out=timed_out,
             termination_state=termination_state,
+            stream_readers_finished=readers_finished,
         )
     finally:
         if proc is not None and proc.poll() is None:
@@ -657,6 +660,7 @@ def _posix_subprocess_runner(invocation: OpenCodeInvocation) -> OpenCodeRawProce
             termination_state = "termination_unconfirmed"
     t_out.join(timeout=2)
     t_err.join(timeout=2)
+    readers_finished = (not t_out.is_alive()) and (not t_err.is_alive())
     return OpenCodeRawProcessResult(
         exit_code=exit_code,
         stdout_bytes=bytes(stdout_buf),
@@ -664,6 +668,7 @@ def _posix_subprocess_runner(invocation: OpenCodeInvocation) -> OpenCodeRawProce
         output_truncated=truncated[0],
         timed_out=timed_out,
         termination_state=termination_state,
+        stream_readers_finished=readers_finished,
     )
 
 
@@ -759,6 +764,7 @@ def parse_opencode_ndjson_metrics(
     raw_stdout: str,
     *,
     stream_complete: bool,
+    extra_secrets: Sequence[str] = (),
 ) -> NdjsonMetricsResult:
     """Extrai métricas reais de ``step_finish`` em NDJSON de forma estritamente fail-closed."""
     lines = [line.strip() for line in raw_stdout.splitlines() if line.strip()]
@@ -847,7 +853,7 @@ def parse_opencode_ndjson_metrics(
 
     raw_reason = part0.get("reason")
     stop_reason = (
-        redact_secrets(raw_reason.strip())[:128]
+        redact_secrets(raw_reason.strip(), extra_secrets=extra_secrets)[:128]
         if isinstance(raw_reason, str) and raw_reason.strip()
         else None
     )
@@ -1166,11 +1172,15 @@ class OpenCodeAdapter:
         stream_complete = (
             raw_res.output_truncated is False
             and raw_res.timed_out is False
+            and raw_res.cancelled is False
             and raw_res.termination_state == "termination_confirmed"
+            and raw_res.exit_code == 0
+            and raw_res.stream_readers_finished is True
         )
         ndjson_metrics = parse_opencode_ndjson_metrics(
             raw_stdout,
             stream_complete=stream_complete,
+            extra_secrets=contextual_secrets,
         )
 
         def _make_result(
@@ -1217,7 +1227,11 @@ class OpenCodeAdapter:
                 cost_usd=ndjson_metrics.cost_usd,
                 cost_source=ndjson_metrics.cost_source,
                 ndjson_step_count=ndjson_metrics.ndjson_step_count,
-                stop_reason=ndjson_metrics.stop_reason,
+                stop_reason=(
+                    None
+                    if status == AgentProposalStatus.SECRET_BLOCKED
+                    else ndjson_metrics.stop_reason
+                ),
             )
 
         # 3. Snapshot Git observável pós-execução e verificação de término (fail-closed)
@@ -1270,6 +1284,12 @@ class OpenCodeAdapter:
         if raw_res.exit_code != 0:
             return _make_result(
                 status=AgentProposalStatus.AGENT_FAILED,
+                integrity=integrity_verified,
+            )
+
+        if not raw_res.stream_readers_finished:
+            return _make_result(
+                status=AgentProposalStatus.INVALID_OUTPUT,
                 integrity=integrity_verified,
             )
 

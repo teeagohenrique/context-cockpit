@@ -95,6 +95,7 @@ def test_proposal_ready_isolated_env_restrictive_config_and_cleanup(tmp_path: Pa
             stderr_bytes=b"",
             output_truncated=False,
             cli_version="opencode v2.3.0",
+            stream_readers_finished=True,
         )
 
     adapter = OpenCodeAdapter(
@@ -170,6 +171,7 @@ def test_repo_integrity_false_when_repo_root_none() -> None:
             stdout_bytes=json.dumps(payload).encode("utf-8"),
             stderr_bytes=b"",
             output_truncated=False,
+            stream_readers_finished=True,
         ),
     )
     res = adapter.generate_proposal(_base_request(repo_root=None))
@@ -350,6 +352,7 @@ def test_cleanup_retry_succeeds_after_transient_win32_lock(
             stdout_bytes=json.dumps(payload).encode("utf-8"),
             stderr_bytes=b"",
             output_truncated=False,
+            stream_readers_finished=True,
         ),
     )
     res = adapter.generate_proposal(_base_request())
@@ -384,6 +387,7 @@ def test_cleanup_persistent_failure_preserves_result_with_cleanup_verified_false
             stdout_bytes=json.dumps(payload).encode("utf-8"),
             stderr_bytes=b"",
             output_truncated=False,
+            stream_readers_finished=True,
         ),
     )
     res = adapter.generate_proposal(_base_request())
@@ -456,6 +460,7 @@ def test_ndjson_v230_real_fixture_returns_proposal_ready() -> None:
             stdout_bytes=ndjson_stdout.encode("utf-8"),
             stderr_bytes=b"",
             output_truncated=False,
+            stream_readers_finished=True,
         ),
     )
     res = adapter.generate_proposal(_base_request())

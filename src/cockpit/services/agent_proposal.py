@@ -753,9 +753,21 @@ class AgentProposalService:
             ),
             stop_reason=(adapter_result.stop_reason if adapter_result is not None else None),
             error_code=(
-                adapter_result.status.value
-                if adapter_result is not None and not proposal_valid
-                else ("timed_out" if timed_out else None)
+                "timed_out"
+                if timed_out
+                else (
+                    (
+                        adapter_result.status.value
+                        if adapter_result.status != AgentProposalStatus.PROPOSAL_READY
+                        else (
+                            "policy_violation"
+                            if policy_exceptions or mission_unrecoverable_reason or human_decision_requested
+                            else "invalid_output"
+                        )
+                    )
+                    if adapter_result is not None and not proposal_valid
+                    else None
+                )
             ),
             sanitized_error=redact_secrets(raw_err) if raw_err else None,
             started_at=started_at,
