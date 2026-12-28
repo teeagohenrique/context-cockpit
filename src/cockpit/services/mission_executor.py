@@ -30,6 +30,7 @@ from cockpit.domain.models import (
     MissionEnvelope,
     MissionEnvelopeTransition,
     MissionExecutionRecord,
+    Package,
     RecoverablePointer,
     classify_interrupted_verdict,
     utc_now_iso,
@@ -43,7 +44,11 @@ from cockpit.harness.win_appcontainer import (
     TerminationState,
     run_python_in_appcontainer,
 )
-from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
+from cockpit.repositories.store import (
+    CockpitRepository,
+    ConcurrentModificationError,
+    PackageIntegrityError,
+)
 from cockpit.services.egress_governance import (
     EgressMode,
     EgressPolicy,
@@ -188,25 +193,59 @@ def _has_express_external_retrieval_authorization(
     return False
 
 
+def _validate_bound_package_integrity(
+    repo: CockpitRepository,
+    envelope: MissionEnvelope,
+) -> Package | None:
+    """Valida integridade do pacote vinculado ao envelope (fail-closed)."""
+    if envelope.package_id is None or envelope.package_id == "":
+        return None
+    pkg_id = envelope.package_id.strip()
+    if not pkg_id:
+        raise ExecutionIntegrityError("envelope.package_id não pode conter apenas espaços.")
+
+    bound_pkg = repo.get_package_for_project(envelope.project_id, pkg_id)
+    if bound_pkg is None:
+        raise ExecutionIntegrityError(
+            f"Pacote vinculado {pkg_id!r} não encontrado no projeto {envelope.project_id!r}."
+        )
+    if bound_pkg.status != PackageStatus.APPROVED:
+        raise ExecutionIntegrityError(
+            f"Pacote vinculado {pkg_id!r} não está em status APPROVED ({bound_pkg.status.value!r})."
+        )
+    if (
+        not isinstance(bound_pkg.snapshot, dict)
+        or verify_snapshot_integrity(bound_pkg.snapshot) != SnapshotHashStatus.VALID
+    ):
+        raise ExecutionIntegrityError(
+            f"Snapshot do pacote vinculado {pkg_id!r} falhou na verificação de integridade."
+        )
+    if (
+        not isinstance(bound_pkg.content_hash, str)
+        or not bound_pkg.content_hash.strip()
+        or bound_pkg.content_hash != bound_pkg.snapshot.get("content_hash")
+    ):
+        raise ExecutionIntegrityError(
+            f"content_hash do pacote vinculado {pkg_id!r} inválido ou divergente do snapshot."
+        )
+    expected_hash = (envelope.context_hash or "").strip()
+    if not expected_hash or bound_pkg.content_hash != expected_hash:
+        raise ExecutionIntegrityError(
+            f"content_hash do pacote vinculado {pkg_id!r} ausente ou divergente de envelope.context_hash."
+        )
+    return bound_pkg
+
+
 def _has_verified_v2_recoverable_pointers(
     repo: CockpitRepository,
     envelope: MissionEnvelope,
 ) -> bool:
     """Comprova que o envelope aponta para um pacote v2 aprovado e íntegro com ponteiros válidos."""
-    pkg_id = (envelope.package_id or "").strip()
-    if not pkg_id:
+    try:
+        bound_pkg = _validate_bound_package_integrity(repo, envelope)
+    except ExecutionIntegrityError:
         return False
-    bound_pkg = repo.get_package_for_project(envelope.project_id, pkg_id)
-    if bound_pkg is None or bound_pkg.status != PackageStatus.APPROVED:
-        return False
-    if not isinstance(bound_pkg.snapshot, dict):
-        return False
-    if verify_snapshot_integrity(bound_pkg.snapshot) != SnapshotHashStatus.VALID:
-        return False
-    if bound_pkg.content_hash != bound_pkg.snapshot.get("content_hash"):
-        return False
-    expected_hash = (envelope.context_hash or "").strip()
-    if expected_hash and bound_pkg.content_hash != expected_hash:
+    if bound_pkg is None:
         return False
     raw_pointers = bound_pkg.snapshot.get("recoverable_pointers")
     if not isinstance(raw_pointers, list) or not raw_pointers:
@@ -532,7 +571,7 @@ class MissionExecutorService:
         if not actor.strip():
             raise ExecutionPreconditionError("actor não pode ser vazio.")
 
-        envelope, base_commit_sha, mandate_decisions = self._validate_preconditions(
+        envelope, base_commit_sha, mandate_decisions, bound_pkg = self._validate_preconditions(
             envelope_id, repo_root
         )
 
@@ -647,6 +686,10 @@ class MissionExecutorService:
                 expected_envelope_hash=envelope.envelope_hash,
                 transition=claim_transition,
                 record=initial_record,
+                expected_package_id=bound_pkg.id if bound_pkg is not None else None,
+                expected_package_content_hash=(
+                    bound_pkg.content_hash if bound_pkg is not None else None
+                ),
             )
         except ConcurrentModificationError as exc:
             with _ACTIVE_EXECUTIONS_LOCK:
@@ -654,6 +697,10 @@ class MissionExecutorService:
             raise ExecutionPreconditionError(
                 f"MissionEnvelope {envelope.id} já foi reivindicado concorrentemente."
             ) from exc
+        except PackageIntegrityError as exc:
+            with _ACTIVE_EXECUTIONS_LOCK:
+                _ACTIVE_EXECUTIONS.discard((db_key, initial_record.id))
+            raise ExecutionIntegrityError(str(exc)) from exc
         except BaseException:
             with _ACTIVE_EXECUTIONS_LOCK:
                 _ACTIVE_EXECUTIONS.discard((db_key, initial_record.id))
@@ -1527,7 +1574,7 @@ class MissionExecutorService:
 
     def _validate_preconditions(
         self, envelope_id: str, repo_root: Path
-    ) -> tuple[MissionEnvelope, str, list[Decision]]:
+    ) -> tuple[MissionEnvelope, str, list[Decision], Package | None]:
         envelope = self.repo.get_mission_envelope(envelope_id)
         if envelope is None:
             raise ExecutionPreconditionError(f"MissionEnvelope {envelope_id!r} não encontrado.")
@@ -1539,6 +1586,7 @@ class MissionExecutorService:
             raise ExecutionIntegrityError(
                 f"Falha de integridade: envelope_hash de {envelope.id} diverge do conteúdo."
             )
+        bound_pkg = _validate_bound_package_integrity(self.repo, envelope)
         if type(envelope.retry_budget) is not int or envelope.retry_budget not in (0, 1):
             raise ExecutionPreconditionError(
                 f"retry_budget={envelope.retry_budget!r} não é suportado no executor atual; apenas 0 ou 1 são permitidos."
@@ -1565,7 +1613,7 @@ class MissionExecutorService:
             .decode("utf-8")
             .strip()
         )
-        return envelope, base_commit_sha, validated_decisions
+        return envelope, base_commit_sha, validated_decisions, bound_pkg
 
     @staticmethod
     def _build_failure_reason(

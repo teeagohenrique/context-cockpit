@@ -48,6 +48,7 @@ from cockpit.services.governance import GovernanceService
 from cockpit.services.mission_envelope import MissionEnvelopeService
 from cockpit.services.mission_executor import (
     EXTERNAL_RETRIEVAL_SCOPE_CAPABILITY,
+    ExecutionIntegrityError,
     ExecutionPreconditionError,
     MissionExecutorService,
 )
@@ -1162,6 +1163,8 @@ def test_wave5_2_tampered_v2_package_without_read_paths_denies_resolve_tool(
 
     captured_envs: list[dict[str, str]] = []
 
+    assert mission_executor_mod._has_verified_v2_recoverable_pointers(repo, env) is False
+
     ex = MissionExecutorService(
         repo,
         harness_runner=lambda cfg, args, **kw: _ok_harness_result(
@@ -1172,23 +1175,27 @@ def test_wave5_2_tampered_v2_package_without_read_paths_denies_resolve_tool(
         mcp_server_launcher=launch_wired_execution_mcp_server,
         mcp_wired=True,
     )
-    rec = ex.execute_envelope(
-        env.id,
-        repo_root=repo_root,
-        appcontainer_config=AppContainerConfig(
-            python_exe=Path(sys.executable), profile_name="tamp", timeout_seconds=30
-        ),
-        python_args=["-c", "pass"],
-        enable_mcp=True,
-        mcp_session_runner=lambda e: captured_envs.append(dict(e)) or _ActiveDummyProc(),
-    )
-    assert rec.final_status == MissionEnvelopeStatus.COMPLETED
-    cred = CredentialStore(db).get_credential_by_hash(
-        CredentialStore.hash_credential(captured_envs[0]["COCKPIT_MCP_TOKEN"])
-    )
-    assert cred is not None
-    assert "resolve_context_pointer" not in cred.allowed_tools
-    assert "context_pointer_resolve" not in cred.allowed_purposes
+    with pytest.raises(ExecutionIntegrityError):
+        ex.execute_envelope(
+            env.id,
+            repo_root=repo_root,
+            appcontainer_config=AppContainerConfig(
+                python_exe=Path(sys.executable), profile_name="tamp", timeout_seconds=30
+            ),
+            python_args=["-c", "pass"],
+            enable_mcp=True,
+            mcp_session_runner=lambda e: captured_envs.append(dict(e)) or _ActiveDummyProc(),
+        )
+    assert captured_envs == []
+    with db.connect() as conn:
+        exec_count = conn.execute(
+            "SELECT COUNT(*) FROM mission_executions WHERE envelope_id = ?;",
+            (env.id,),
+        ).fetchone()[0]
+    assert exec_count == 0
+    env_after = repo.get_mission_envelope(env.id)
+    assert env_after is not None
+    assert env_after.status == MissionEnvelopeStatus.AUTHORIZED
 
 
 def test_wave5_2_mcp_server_immediate_exit_finalizes_interrupted_and_revokes_token(

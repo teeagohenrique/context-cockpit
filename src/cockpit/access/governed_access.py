@@ -1950,6 +1950,10 @@ class GovernedAccessLayer:
             return denied
         if not self._is_package_integrity_valid(package):
             return denied
+        if envelope is not None:
+            expected_ctx_hash = (envelope.context_hash or "").strip()
+            if not expected_ctx_hash or package.content_hash != expected_ctx_hash:
+                return denied
 
         raw_pointers = package.snapshot.get("recoverable_pointers")
         if not isinstance(raw_pointers, list):

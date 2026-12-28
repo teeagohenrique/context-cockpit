@@ -13,3 +13,7 @@ class MissingEvidenceReferenceError(ValueError):
 
 class GoalBudgetExhaustedError(RuntimeError):
     """Sinaliza que o orçamento global de retentativas/missões do GoalPlan foi esgotado."""
+
+
+class PackageIntegrityError(RuntimeError):
+    """Sinaliza falha de integridade ou divergência de hash do pacote vinculado."""
