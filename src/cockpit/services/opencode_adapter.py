@@ -34,6 +34,7 @@ from cockpit.services.agent_gateway import (
     AgentProposalRequest,
     AgentProposalResult,
     AgentProposalStatus,
+    compute_proposal_request_hash,
 )
 from cockpit.services.agent_gateway import (
     ExternalAgentAdapter as ExternalAgentAdapter,
@@ -1004,9 +1005,7 @@ class OpenCodeAdapter:
     def generate_proposal(self, request: AgentProposalRequest) -> AgentProposalResult:
         self._ensure_enabled()
         started_at = utc_now_iso()
-        request_hash = compute_content_hash(
-            request.model_dump(mode="json", exclude={"repo_root"})
-        )
+        request_hash = compute_proposal_request_hash(request)
 
         # 0. Bloqueio de divergência entre destino configurado e efetivo + verificador pré-egresso
         config_dict = _build_restrictive_opencode_config(request.model)

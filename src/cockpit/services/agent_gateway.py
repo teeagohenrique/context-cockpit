@@ -9,6 +9,8 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from cockpit.domain.security import compute_content_hash
+
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@#\-]+$")
 
 
@@ -114,6 +116,11 @@ class AgentProposalResult(BaseModel):
     stop_reason: str | None = None
 
 
+def compute_proposal_request_hash(request: AgentProposalRequest) -> str:
+    """Calcula o hash canônico de ``AgentProposalRequest`` (incluindo ``repo_root``)."""
+    return compute_content_hash(request.model_dump(mode="json"))
+
+
 class ExternalAgentAdapter(Protocol):
     """Protocolo desacoplado e reutilizável para adaptadores de agentes externos."""
 
@@ -127,4 +134,5 @@ __all__ = [
     "AgentProposalResult",
     "AgentProposalStatus",
     "ExternalAgentAdapter",
+    "compute_proposal_request_hash",
 ]

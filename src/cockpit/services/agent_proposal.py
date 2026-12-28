@@ -29,6 +29,7 @@ from cockpit.services.agent_gateway import (
     AgentProposalResult,
     AgentProposalStatus,
     ExternalAgentAdapter,
+    compute_proposal_request_hash,
 )
 from cockpit.services.egress_governance import (
     EgressDecision,
@@ -466,7 +467,7 @@ class AgentProposalService:
             timeout_seconds=timeout_seconds,
             repo_root=repo_root,
         )
-        request_hash = compute_content_hash(req.model_dump(mode="json"))
+        request_hash = compute_proposal_request_hash(req)
         attempt_id = new_id("prp")
         started_at = utc_now_iso()
         started_ns = time.monotonic_ns()
@@ -662,7 +663,7 @@ class AgentProposalService:
             output_hash = adapter_result.output_hash or compute_content_hash(
                 adapter_result.sanitized_stdout
             )
-            if adapter_result.request_hash and adapter_result.request_hash != request_hash:
+            if adapter_result.request_hash != request_hash:
                 policy_exceptions.append("Divergência de request_hash retornado pelo adaptador.")
             if (
                 adapter_result.status == AgentProposalStatus.PROPOSAL_READY
