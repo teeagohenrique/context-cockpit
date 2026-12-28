@@ -123,8 +123,17 @@ Uma etapa bem-sucedida em uma fronteira **não autoriza automaticamente** a segu
   - **Ressalva explícita sobre `python -I -c` (controles esperados vs. garantias comprovadas):** O nome do executável (`python.exe`) não garante segurança porque `-c` executa código dinâmico arbitrário. Quando utilizado como payload de execução primária (sem confundir o payload primário com os comandos de verificação de `check_commands`), AppContainer 0-capability, DACLs, Job Object e escopo materializado são **controles de contenção esperados** — sua eficácia real depende de comprovação empírica em runtime (`H0.0` para as propriedades do isolamento Windows; `H0.2` para enforcement de escopo e integração com verificação independente). A presença de chamadas de AppContainer no código não constitui, isoladamente, prova de contenção efetiva, e nenhuma garantia ainda não demonstrada pode ser classificada como comprovada.
 
 #### 4.7 `retry_budget` e `stop_conditions`
-- **Lacuna atual:** Ambos integram `contract_payload()` (`models.py:607, 611`), mas não têm enforcement no executor.
-- **Decisão fechada:** `retry_budget = 0` (default em `models.py:536`) permite exatamente **uma tentativa inicial única, sem retries automáticos**. Enquanto não houver orquestrador de retry compatível com o orçamento declarado nem avaliador para `stop_conditions` não vazias, envelopes que declarem `retry_budget > 0` ou `stop_conditions` não suportadas **não podem** ser despachados: o executor deve falhar fechado com **`DENY`**, sem permitir exceção humana que transforme campo sem enforcement em garantia operacional.
+- **Regra vigente de `retry_budget`:**
+  - `retry_budget = 0`: tentativa inicial única, sem follow-up permitido.
+  - `retry_budget = 1`: tentativa inicial única, com possibilidade de até um follow-up governado pós-execução (`v2`).
+  - O follow-up `v2` obrigatoriamente recebe `retry_budget = 0` (`type(...) is int`), bloqueando `v3` e reutilização do orçamento.
+  - Valores diferentes de `0` e `1` — incluindo `bool` e negativos — são rejeitados fail-closed no executor com `ExecutionPreconditionError` (**`DENY`**).
+  - Nenhum envelope pode ser executado duas vezes (transições terminais `COMPLETED`/`INTERRUPTED`).
+- **Regra vigente de `stop_conditions`:** enquanto não houver avaliador para `stop_conditions` não vazias, envelopes com `stop_conditions` não suportadas continuam falhando fechado no executor (**`DENY`**).
+- **Histórico:**
+  1. **Restrição original provisória (`ADR-020`):** `retry_budget = 0` (default em `models.py:536`) era o único valor aceito pelo executor; enquanto não havia orquestrador de retry compatível, `retry_budget > 0` era bloqueado sem exceção humana.
+  2. **Onda 5.3b:** introduziu o follow-up governado pós-execução com `retry_budget = 0` obrigatório em `v2`, mantendo a trava legada no executor.
+  3. **Onda 5.4-TCB:** atualizou o guard em `MissionExecutorService._validate_preconditions` para aceitar `{0, 1}` (`type(...) is int`), preservando tentativa única por envelope.
 
 #### 4.8 `EgressMode` e `EgressPolicy`
 - **Estado atual:** `egress_governance.py` implementa `EgressPolicy`, `EgressPackage`, `EgressAuthorization` (com `envelope_id`, `package_hash`, `expires_at`) e `EgressDecision`.

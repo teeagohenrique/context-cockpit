@@ -769,9 +769,9 @@ def test_m7_execute_envelope_rejects_unmatched_check_commands_fail_closed(
 
 
 def test_m8_and_m9_reject_unsupported_retry_budget_and_stop_conditions(tmp_path: Path) -> None:
-    """M8 & M9: retry_budget > 0 e stop_conditions não vazias falham fechado antes do dispatch."""
+    """M8 & M9: retry_budget fora de {0, 1} e stop_conditions não vazias falham fechado antes do dispatch."""
     _db1, repo1, repo_root1, _pid1, env_retry = _seed_authorized_envelope(
-        tmp_path / "retry1", retry_budget=1
+        tmp_path / "retry2", retry_budget=2
     )
     called = False
 
@@ -1437,3 +1437,199 @@ def test_execute_envelope_cleanup_exception_still_runs_fallback_and_discards_act
 
     db_key = _db_identity_key(db)
     assert (db_key, execs[0].id) not in _ACTIVE_EXECUTIONS
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_retry_budget_1_single_execution_terminal_and_blocks_rerun(
+    tmp_path: Path, exit_code: int
+) -> None:
+    """retry_budget=1 executa uma única vez (COMPLETED ou INTERRUPTED) e bloqueia reexecução."""
+    _db, repo, repo_root, project_id, env_id = _seed_authorized_envelope(
+        tmp_path / f"rb1_{exit_code}", retry_budget=1
+    )
+    base_runner = _fake_harness_runner(tmp_path / f"rb1_{exit_code}" / "ws", exit_code=exit_code)
+    calls: list[list[str]] = []
+
+    def _runner(
+        cfg: AppContainerConfig,
+        python_args: Sequence[str],
+        *,
+        working_subdir: str | None = None,
+        pre_execution_hook=None,
+        post_execution_hook=None,
+    ) -> AppContainerResult:
+        calls.append(list(python_args))
+        return base_runner(
+            cfg,
+            python_args,
+            working_subdir=working_subdir,
+            pre_execution_hook=pre_execution_hook,
+            post_execution_hook=post_execution_hook,
+        )
+
+    svc = MissionExecutorService(repo, harness_runner=_runner)
+    rec = svc.execute_envelope(
+        env_id,
+        repo_root=repo_root,
+        appcontainer_config=_base_config(tmp_path / f"rb1_{exit_code}"),
+        python_args=["-c", "pass"],
+    )
+    expected_status = (
+        MissionEnvelopeStatus.COMPLETED if exit_code == 0 else MissionEnvelopeStatus.INTERRUPTED
+    )
+    assert rec.final_status == expected_status
+    assert len(calls) == 1
+    env_after = repo.get_mission_envelope(env_id)
+    assert env_after is not None and env_after.status == expected_status
+
+    with pytest.raises(ExecutionPreconditionError, match="AUTHORIZED"):
+        svc.execute_envelope(
+            env_id,
+            repo_root=repo_root,
+            appcontainer_config=_base_config(tmp_path / f"rb1_{exit_code}"),
+            python_args=["-c", "pass"],
+        )
+    assert len(calls) == 1
+    assert len(repo.list_mission_executions(project_id)) == 1
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_retry_budget_1_terminal_rejects_replan_envelope_without_side_effects(
+    tmp_path: Path, exit_code: int
+) -> None:
+    """Após execução de v1 (COMPLETED/INTERRUPTED), replan_envelope é rejeitado sem persistir novo envelope."""
+    from cockpit.services.mission_envelope import EnvelopeStateError
+
+    _db, repo, repo_root, project_id, env_id = _seed_authorized_envelope(
+        tmp_path / f"replan_{exit_code}", retry_budget=1
+    )
+
+    svc = MissionExecutorService(
+        repo,
+        harness_runner=_fake_harness_runner(
+            tmp_path / f"replan_{exit_code}" / "ws", exit_code=exit_code
+        ),
+    )
+    svc.execute_envelope(
+        env_id,
+        repo_root=repo_root,
+        appcontainer_config=_base_config(tmp_path / f"replan_{exit_code}"),
+        python_args=["-c", "pass"],
+    )
+
+    env_svc = MissionEnvelopeService(repo)
+    with pytest.raises(EnvelopeStateError, match="Replanejamento permitido apenas"):
+        env_svc.replan_envelope(
+            env_id,
+            actor="lead",
+            replan_rationale="Tentativa de replan pós-terminal",
+        )
+    assert len(repo.list_mission_envelopes(project_id)) == 1
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_retry_budget_1_followup_and_antifork_barrier(tmp_path: Path, exit_code: int) -> None:
+    """Sobre v1 terminal, follow-up exige retry_budget=0 e bloqueia fork/v3."""
+    from cockpit.repositories._errors import ConcurrentModificationError
+    from cockpit.services.mission_envelope import EnvelopeValidationError
+
+    _db, repo, repo_root, project_id, env_id = _seed_authorized_envelope(
+        tmp_path / f"followup_{exit_code}", retry_budget=1
+    )
+
+    svc = MissionExecutorService(
+        repo,
+        harness_runner=_fake_harness_runner(
+            tmp_path / f"followup_{exit_code}" / "ws", exit_code=exit_code
+        ),
+    )
+    rec = svc.execute_envelope(
+        env_id,
+        repo_root=repo_root,
+        appcontainer_config=_base_config(tmp_path / f"followup_{exit_code}"),
+        python_args=["-c", "pass"],
+    )
+    v1 = repo.get_mission_envelope(env_id)
+    assert v1 is not None
+
+    env_svc = MissionEnvelopeService(repo)
+    with pytest.raises(EnvelopeValidationError, match="retry_budget"):
+        env_svc.create_followup_envelope(
+            v1.id,
+            actor="orch",
+            replan_rationale="Retry budget indevido",
+            prior_verification_ref=rec.id,
+            retry_budget=1,
+        )
+    assert len(repo.list_mission_envelopes(project_id)) == 1
+
+    v2 = env_svc.create_followup_envelope(
+        v1.id,
+        actor="orch",
+        replan_rationale="Follow-up governado",
+        prior_verification_ref=rec.id,
+        retry_budget=0,
+    )
+    assert v2.retry_budget == 0
+    assert v2.supersedes_envelope_id == v1.id
+    assert v2.envelope_version == v1.envelope_version + 1
+
+    with pytest.raises(ConcurrentModificationError, match="Já existe versão posterior"):
+        env_svc.create_followup_envelope(
+            v1.id,
+            actor="orch",
+            replan_rationale="Fork proibido",
+            prior_verification_ref=rec.id,
+            retry_budget=0,
+        )
+    assert len(repo.list_mission_envelopes(project_id)) == 2
+
+
+@pytest.mark.parametrize("bad_budget", [2, True, -1])
+def test_executor_rejects_invalid_retry_budget_values_without_side_effects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_budget: object,
+) -> None:
+    """Valores inválidos (2, True, -1) falham no guard do executor sem despacho nem mutação."""
+    seed_budget = 2 if bad_budget == 2 else 0
+    _db, repo, repo_root, project_id, env_id = _seed_authorized_envelope(
+        tmp_path / f"bad_{type(bad_budget).__name__}_{bad_budget}",
+        retry_budget=seed_budget,
+    )
+    calls: list[list[str]] = []
+
+    def _forbidden_runner(
+        cfg: AppContainerConfig,
+        python_args: Sequence[str],
+        **kwargs: object,
+    ) -> AppContainerResult:
+        calls.append(list(python_args))
+        raise AssertionError("harness_runner não deveria ser chamado")
+
+    orig_get = repo.get_mission_envelope
+    if bad_budget != 2:
+        real_env = orig_get(env_id)
+        assert real_env is not None
+        forged = real_env.model_copy(update={"retry_budget": bad_budget})
+        forged = forged.model_copy(update={"envelope_hash": forged.compute_envelope_hash()})
+        monkeypatch.setattr(repo, "get_mission_envelope", lambda eid: forged if eid == env_id else orig_get(eid))
+
+    svc = MissionExecutorService(repo, harness_runner=_forbidden_runner)
+    with pytest.raises(ExecutionPreconditionError, match="retry_budget"):
+        svc.execute_envelope(
+            env_id,
+            repo_root=repo_root,
+            appcontainer_config=_base_config(tmp_path),
+            python_args=["-c", "pass"],
+        )
+
+    if bad_budget != 2:
+        monkeypatch.setattr(repo, "get_mission_envelope", orig_get)
+
+    assert calls == []
+    persisted = repo.get_mission_envelope(env_id)
+    assert persisted is not None
+    assert persisted.status == MissionEnvelopeStatus.AUTHORIZED
+    assert persisted.verify_integrity() is True
+    assert repo.list_mission_executions(project_id) == []
