@@ -1513,9 +1513,9 @@ class MissionExecutorService:
             raise ExecutionIntegrityError(
                 f"Falha de integridade: envelope_hash de {envelope.id} diverge do conteúdo."
             )
-        if envelope.retry_budget != 0:
+        if type(envelope.retry_budget) is not int or envelope.retry_budget not in (0, 1):
             raise ExecutionPreconditionError(
-                f"retry_budget={envelope.retry_budget} não é suportado no executor atual; apenas 0 é permitido."
+                f"retry_budget={envelope.retry_budget!r} não é suportado no executor atual; apenas 0 ou 1 são permitidos."
             )
         if envelope.stop_conditions:
             raise ExecutionPreconditionError(
