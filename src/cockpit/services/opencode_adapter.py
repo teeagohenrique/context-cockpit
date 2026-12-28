@@ -1113,9 +1113,16 @@ class OpenCodeAdapter:
 
             prompt = (
                 f"Objetivo: {request.objective}\n"
-                "Responda exclusivamente com JSON válido contendo proposal_kind "
-                "('draft_plan' ou 'patch_proposal'), proposed_plan, proposed_patch_summary "
-                "e proposed_files. Não execute alterações no projeto."
+                "Responda exclusivamente com JSON válido (sem texto extra nem markdown), "
+                "contendo:\n"
+                '- "proposal_kind": string obrigatória, exatamente "draft_plan" ou "patch_proposal";\n'
+                '- "proposed_plan": objeto JSON ({...}), por exemplo {"steps": ["..."]} '
+                '(obrigatório quando "proposal_kind" for "draft_plan"; nunca uma lista);\n'
+                '- "proposed_patch_summary": string de texto '
+                '(obrigatória e não vazia quando "proposal_kind" for "patch_proposal");\n'
+                '- "proposed_files": lista JSON de strings com caminhos relativos, '
+                'por exemplo ["src/a.py"] (nunca lista de objetos).\n'
+                "Não execute alterações no projeto."
             )
 
             cmd = [
