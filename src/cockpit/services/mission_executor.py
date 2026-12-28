@@ -777,7 +777,6 @@ class MissionExecutorService:
             if (
                 primary_res.termination_state != TerminationState.TERMINATION_CONFIRMED
                 or primary_res.timed_out
-                or primary_res.exit_code != 0
             ):
                 return
 
@@ -808,6 +807,9 @@ class MissionExecutorService:
                 return
             if oracle_analysis.fail_closed_errors:
                 post_check_error.extend(oracle_analysis.fail_closed_errors)
+                return
+
+            if primary_res.exit_code != 0:
                 return
 
             for cmd in check_commands:
@@ -1071,6 +1073,22 @@ class MissionExecutorService:
                             "reason": f"Alteração em caminho confiável de verificação: {p}",
                         }
                     )
+            for err in post_check_error:
+                violations_dicts.append(
+                    {
+                        "code": "post_check_integrity_error",
+                        "rel_path": "",
+                        "reason": redact_secrets(err, extra_secrets=extra_secrets),
+                    }
+                )
+            if not capabilities_ok:
+                violations_dicts.append(
+                    {
+                        "code": "capability_isolation_violation",
+                        "rel_path": "",
+                        "reason": "Isolamento AppContainer violado em modo LOCAL_ONLY (capabilities != 0 ou token não AppContainer).",
+                    }
+                )
             failure_reason = redact_secrets(
                 self._build_failure_reason(
                     primary_res,
@@ -1079,6 +1097,7 @@ class MissionExecutorService:
                     checks_holder,
                     post_check_error,
                     oracle_paths_sorted,
+                    capabilities_ok=capabilities_ok,
                 ),
                 extra_secrets=extra_secrets,
             )
@@ -1095,6 +1114,13 @@ class MissionExecutorService:
                 and not mcp_failed
             )
             primary_cleanup_status = "verified" if primary_cleanup_ok else "failed"
+            scope_verified_ok = bool(
+                scope_res is not None
+                and scope_res.allowed
+                and not scope_res.patch_discarded
+                and inspection is not None
+                and not inspection.diff_truncated
+            )
             if self_modified_oracle:
                 verdict = GovernanceVerdict.ESCALATE
             elif not primary_cleanup_ok:
@@ -1103,7 +1129,7 @@ class MissionExecutorService:
                 verdict = classify_interrupted_verdict(
                     termination_state=primary_res.termination_state.value,
                     timed_out=primary_res.timed_out,
-                    scope_allowed=bool(scope_res and scope_res.allowed),
+                    scope_allowed=scope_verified_ok,
                     violations=violations_dicts,
                     check_results=check_dicts,
                     result_state_hash=result_hash,
@@ -1119,7 +1145,7 @@ class MissionExecutorService:
                     "stderr": safe_stderr,
                     "output_truncated": primary_res.output_truncated,
                     "timed_out": primary_res.timed_out,
-                    "scope_allowed": bool(scope_res and scope_res.allowed),
+                    "scope_allowed": scope_verified_ok,
                     "patch_discarded": True,
                     "diff_text": "",
                     "violations": violations_dicts,
@@ -1549,6 +1575,8 @@ class MissionExecutorService:
         checks_holder: list[CheckCommandResult],
         post_check_error: list[str],
         oracle_paths: list[str] = (),
+        *,
+        capabilities_ok: bool = True,
     ) -> str:
         if primary_res.termination_state != TerminationState.TERMINATION_CONFIRMED:
             return f"Término não confirmado: {primary_res.termination_state.value}."
@@ -1556,21 +1584,23 @@ class MissionExecutorService:
             return f"Limpeza do AppContainer principal não verificada ({primary_res.evidence.cleanup.value})."
         if primary_res.timed_out:
             return "Execução excedeu o timeout configurado."
-        if primary_res.exit_code != 0:
-            return f"Processo retornou exit_code={primary_res.exit_code}."
-        if inspection is not None and inspection.diff_truncated:
-            return "Diff truncado excedeu o limite permitido; patch descartado."
-        if scope_res is not None and (not scope_res.allowed or scope_res.patch_discarded):
-            return "Violação de escopo ou segredo detectado no diff; patch descartado."
         if oracle_paths:
             return (
                 "Oráculo de verificação potencialmente comprometido (self_modified_oracle): "
                 + ", ".join(oracle_paths)
                 + "."
             )
+        if inspection is not None and inspection.diff_truncated:
+            return "Diff truncado excedeu o limite permitido; patch descartado."
+        if scope_res is not None and (not scope_res.allowed or scope_res.patch_discarded):
+            return "Violação de escopo ou segredo detectado no diff; patch descartado."
+        if post_check_error:
+            return post_check_error[0]
+        if not capabilities_ok:
+            return "Isolamento AppContainer violado em modo LOCAL_ONLY; patch descartado."
+        if primary_res.exit_code != 0:
+            return f"Processo retornou exit_code={primary_res.exit_code}."
         if any(not c.passed for c in checks_holder):
             failed = [c.executable for c in checks_holder if not c.passed]
             return f"Falha em required_checks: {', '.join(failed)}."
-        if post_check_error:
-            return post_check_error[0]
         return "Execução interrompida por falha de verificação."

@@ -1066,3 +1066,24 @@ def test_r2_windows_repo_root_and_u2028_match_pointer(
     assert delta.failure_class == FailureClass.CONTEXT_MISSING
     assert delta.recommended_action == RecommendedContextAction.RESOLVE_POINTER
     assert delta.recommended_pointer_ids == ("ast:r2_edge",)
+
+
+def test_primary_cleanup_failed_blocks_retry_even_with_scope_allowed_and_exit_code_1() -> None:
+    delta = build_failure_delta(
+        attempt=_attempt(
+            outcome_status=AttemptOutcomeStatus.PROPOSAL_VALID,
+            proposal_valid=True,
+            termination_state="termination_confirmed",
+        ),
+        execution=_execution(
+            scope_allowed=True,
+            exit_code=1,
+            primary_cleanup_status="failed",
+            governance_verdict=GovernanceVerdict.VERIFY,
+            final_status=MissionEnvelopeStatus.INTERRUPTED,
+        ),
+        created_at="2026-12-28T00:00:00Z",
+    )
+    assert delta.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+    assert delta.recommended_action == RecommendedContextAction.REQUEST_HUMAN_INTERVENTION
+    assert "execution.primary_cleanup_status=failed" in delta.observed_signals

@@ -243,6 +243,12 @@ def build_failure_delta(
             signals.append(f"execution.governance_verdict={execution.governance_verdict.value}")
         if execution.exit_code is not None:
             signals.append(f"execution.exit_code={execution.exit_code}")
+    primary_cleanup_failed = (
+        execution is not None
+        and str(execution.primary_cleanup_status or "").strip().lower() == "failed"
+    )
+    if primary_cleanup_failed:
+        signals.append("execution.primary_cleanup_status=failed")
 
     # 1. Governança e segurança — prioridade máxima
     gov_action = str(attempt.governance_action or "").strip().lower()
@@ -262,6 +268,7 @@ def build_failure_delta(
     has_gov_signal = (
         bool(policy_exceptions)
         or unconfirmed
+        or primary_cleanup_failed
         or gov_action in {"block_effect", "stop_mission", "request_human_decision"}
         or outcome_val.startswith("blocked_")
         or outcome_val == "egress_denied"
