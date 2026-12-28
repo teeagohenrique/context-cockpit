@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 from cockpit.domain.enums import (
     GovernanceVerdict,
     MissionEnvelopeStatus,
+    PackageStatus,
+    SnapshotHashStatus,
 )
 from cockpit.domain.models import (
     Evidence,
@@ -18,7 +20,8 @@ from cockpit.domain.models import (
     classify_interrupted_verdict,
     validate_and_split_execution_violations,
 )
-from cockpit.repositories._errors import ConcurrentModificationError
+from cockpit.export.renderer import verify_snapshot_integrity
+from cockpit.repositories._errors import ConcurrentModificationError, PackageIntegrityError
 
 if TYPE_CHECKING:
     from cockpit.repositories.database import Database
@@ -124,11 +127,76 @@ class MissionExecutionMixin:
         expected_envelope_hash: str,
         transition: MissionEnvelopeTransition,
         record: MissionExecutionRecord,
+        expected_package_id: str | None = None,
+        expected_package_content_hash: str | None = None,
     ) -> tuple[MissionEnvelope, MissionExecutionRecord]:
         if not expected_envelope_hash.strip():
             raise ValueError("expected_envelope_hash é obrigatório para claim atômico.")
+        if expected_package_id is None and expected_package_content_hash is not None:
+            raise ValueError(
+                "expected_package_content_hash não pode ser informado sem expected_package_id."
+            )
         now = transition.recorded_at
         with self.db.immediate_transaction() as conn:
+            if expected_package_id is not None:
+                pkg_id = expected_package_id.strip()
+                if not pkg_id:
+                    raise PackageIntegrityError(
+                        "expected_package_id não pode ser vazio ou somente espaços."
+                    )
+                if (
+                    not isinstance(expected_package_content_hash, str)
+                    or not expected_package_content_hash.strip()
+                ):
+                    raise PackageIntegrityError(
+                        "expected_package_content_hash é obrigatório quando há pacote vinculado."
+                    )
+                exp_pkg_hash = expected_package_content_hash.strip()
+                pkg_row = conn.execute(
+                    """
+                    SELECT p.id, p.status, p.content_hash, p.snapshot_json
+                    FROM packages p
+                    INNER JOIN stages s ON s.id = p.stage_id
+                    WHERE s.project_id = ? AND p.id = ?
+                    """,
+                    (record.project_id, pkg_id),
+                ).fetchone()
+                if pkg_row is None:
+                    raise PackageIntegrityError(
+                        f"Pacote vinculado {pkg_id!r} não encontrado no projeto {record.project_id!r}."
+                    )
+                if pkg_row["status"] != PackageStatus.APPROVED.value:
+                    raise PackageIntegrityError(
+                        f"Pacote vinculado {pkg_id!r} não está em status APPROVED ({pkg_row['status']!r})."
+                    )
+                stored_pkg_hash = (
+                    pkg_row["content_hash"].strip()
+                    if isinstance(pkg_row["content_hash"], str)
+                    else ""
+                )
+                if not stored_pkg_hash or stored_pkg_hash != exp_pkg_hash:
+                    raise PackageIntegrityError(
+                        f"content_hash do pacote {pkg_id!r} diverge do hash esperado no claim atômico."
+                    )
+                try:
+                    snapshot = json.loads(pkg_row["snapshot_json"])
+                except Exception as exc:
+                    raise PackageIntegrityError(
+                        f"snapshot_json inválido no pacote vinculado {pkg_id!r}."
+                    ) from exc
+                if not isinstance(snapshot, dict):
+                    raise PackageIntegrityError(
+                        f"snapshot do pacote vinculado {pkg_id!r} deve ser um objeto JSON."
+                    )
+                if snapshot.get("content_hash") != exp_pkg_hash:
+                    raise PackageIntegrityError(
+                        f"snapshot.content_hash do pacote {pkg_id!r} diverge do hash esperado."
+                    )
+                if verify_snapshot_integrity(snapshot) != SnapshotHashStatus.VALID:
+                    raise PackageIntegrityError(
+                        f"Snapshot do pacote vinculado {pkg_id!r} falhou na verificação de integridade."
+                    )
+
             cur = conn.execute(
                 """
                 UPDATE mission_envelopes

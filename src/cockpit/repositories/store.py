@@ -9,6 +9,7 @@ from cockpit.repositories._errors import (
     ConcurrentModificationError,
     GoalBudgetExhaustedError,
     MissingEvidenceReferenceError,
+    PackageIntegrityError,
 )
 from cockpit.repositories._evolution_mixin import EvolutionAndSignalsMixin
 from cockpit.repositories._execution_mixin import MissionExecutionMixin
@@ -27,6 +28,7 @@ __all__ = [
     "ConcurrentModificationError",
     "GoalBudgetExhaustedError",
     "MissingEvidenceReferenceError",
+    "PackageIntegrityError",
 ]
 
 
