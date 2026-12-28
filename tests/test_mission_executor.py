@@ -1633,3 +1633,579 @@ def test_executor_rejects_invalid_retry_budget_values_without_side_effects(
     assert persisted.status == MissionEnvelopeStatus.AUTHORIZED
     assert persisted.verify_integrity() is True
     assert repo.list_mission_executions(project_id) == []
+
+
+def _seed_proposal_attempt_for_retry(
+    repo: CockpitRepository,
+    *,
+    project_id: str,
+    env_id: str,
+    trace_id: str = "trc_54_tcb2",
+) -> str:
+    from cockpit.services.observability_correlation import (
+        AttemptOutcomeStatus,
+        DurationSource,
+        MetricSource,
+        ProposalAttemptRecord,
+        record_proposal_attempt,
+    )
+
+    env = repo.get_mission_envelope(env_id)
+    assert env is not None
+    attempt_id = f"prp_{env_id[-8:]}"
+    record_proposal_attempt(
+        repo.db,
+        ProposalAttemptRecord(
+            attempt_id=attempt_id,
+            trace_id=trace_id,
+            project_id=project_id,
+            goal_id=env.goal_id,
+            mission_id=env.mission_id,
+            envelope_id=env.id,
+            adapter_name="stub_adapter",
+            outcome_status=AttemptOutcomeStatus.PROPOSAL_VALID,
+            proposal_valid=True,
+            termination_state="termination_confirmed",
+            started_at="2026-12-28T00:00:00+00:00",
+            finished_at="2026-12-28T00:00:01+00:00",
+            duration_ms=10,
+            duration_source=DurationSource.MEASURED,
+            tokens_source=MetricSource.UNAVAILABLE,
+            cost_source=MetricSource.UNAVAILABLE,
+            ndjson_step_count=0,
+        ),
+    )
+    return attempt_id
+
+
+def test_nonzero_exit_clean_scope_allows_retry_and_blocks_integration(tmp_path: Path) -> None:
+    """1) exit_code=1 com escopo limpo e cleanup verified permite retry, sem checks e sem integração."""
+    from cockpit.domain.enums import (
+        FailureClass,
+        GovernanceVerdict,
+        IntegrationDecisionAction,
+        RouteType,
+    )
+    from cockpit.services.self_correction import SelfCorrectionService
+    from cockpit.services.workspace_integration import (
+        IntegrationConflictError,
+        WorkspaceIntegrationService,
+    )
+
+    _db, repo, repo_root, project_id, env_id = _seed_authorized_envelope(
+        tmp_path / "nonzero_clean", retry_budget=1
+    )
+    stages = repo.list_stages(project_id)
+    attempt_id = _seed_proposal_attempt_for_retry(
+        repo, project_id=project_id, env_id=env_id
+    )
+    check_calls: list[str] = []
+
+    def _forbidden_check_runner(ws: Path, cmd: CommandSpec, cfg: AppContainerConfig) -> CheckCommandResult:
+        check_calls.append(cmd.executable)
+        raise AssertionError("check_runner não deveria ser chamado em exit_code != 0")
+
+    def _mutate_allowed(ws: Path) -> None:
+        (ws / "src" / "app.py").write_text("print('nonzero_work')\n", encoding="utf-8")
+
+    svc = MissionExecutorService(
+        repo,
+        harness_runner=_fake_harness_runner(tmp_path / "nonzero_clean" / "ws", _mutate_allowed, exit_code=1),
+        check_runner=_forbidden_check_runner,
+    )
+    rec = svc.execute_envelope(
+        env_id,
+        repo_root=repo_root,
+        appcontainer_config=_base_config(tmp_path / "nonzero_clean"),
+        python_args=["-c", "pass"],
+        check_commands=[CommandSpec(executable="python.exe", argv=["-m", "pytest"])],
+        proposal_attempt_id=attempt_id,
+    )
+
+    assert rec.final_status == MissionEnvelopeStatus.INTERRUPTED
+    assert rec.patch_discarded is True
+    assert rec.diff_text == ""
+    assert rec.scope_allowed is True
+    assert rec.violations == []
+    assert rec.check_results == []
+    assert check_calls == []
+    assert rec.governance_verdict == GovernanceVerdict.VERIFY
+    assert "exit_code=1" in rec.error_message
+
+    sc_svc = SelfCorrectionService(repo)
+    plan = sc_svc.prepare_retry_compilation(
+        project_id=project_id,
+        envelope_id=env_id,
+        stage_id=stages[0].id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-28T00:00:01+00:00",
+        attempt_id=attempt_id,
+        execution_id=rec.id,
+    )
+    assert plan.retry_allowed is True
+    assert plan.failure_delta.failure_class == FailureClass.VALIDATION_OR_VERIFICATION
+
+    integ_svc = WorkspaceIntegrationService(repo)
+    with pytest.raises(IntegrationConflictError):
+        integ_svc.decide_and_integrate(
+            rec.id,
+            action=IntegrationDecisionAction.ACCEPT_AND_APPLY,
+            decided_by="lead",
+            rationale="Teste de bloqueio de integração",
+            repo_root=repo_root,
+            decision_ref="dec_1",
+        )
+
+
+def test_nonzero_exit_scope_violation_blocks_retry_and_masks_nothing(tmp_path: Path) -> None:
+    """2) exit_code=1 com violação de escopo grava DENY, scope_allowed=False e bloqueia retry."""
+    from cockpit.domain.enums import (
+        FailureClass,
+        GovernanceVerdict,
+        RecommendedContextAction,
+        RouteType,
+    )
+    from cockpit.services.self_correction import SelfCorrectionService
+
+    _db, repo, repo_root, project_id, env_id = _seed_authorized_envelope(
+        tmp_path / "nonzero_scope", retry_budget=1
+    )
+    stages = repo.list_stages(project_id)
+    attempt_id = _seed_proposal_attempt_for_retry(
+        repo, project_id=project_id, env_id=env_id
+    )
+
+    def _mutate_forbidden(ws: Path) -> None:
+        (ws / "README.md").write_text("forbidden edit\n", encoding="utf-8")
+
+    svc = MissionExecutorService(
+        repo,
+        harness_runner=_fake_harness_runner(tmp_path / "nonzero_scope" / "ws", _mutate_forbidden, exit_code=1),
+    )
+    rec = svc.execute_envelope(
+        env_id,
+        repo_root=repo_root,
+        appcontainer_config=_base_config(tmp_path / "nonzero_scope"),
+        python_args=["-c", "pass"],
+        proposal_attempt_id=attempt_id,
+    )
+
+    assert rec.final_status == MissionEnvelopeStatus.INTERRUPTED
+    assert rec.scope_allowed is False
+    assert rec.governance_verdict == GovernanceVerdict.DENY
+    assert any(v.get("code") == "scope_violation" for v in rec.violations)
+    assert "escopo" in rec.error_message.lower() or "segredo" in rec.error_message.lower()
+
+    plan = SelfCorrectionService(repo).prepare_retry_compilation(
+        project_id=project_id,
+        envelope_id=env_id,
+        stage_id=stages[0].id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-28T00:00:01+00:00",
+        attempt_id=attempt_id,
+        execution_id=rec.id,
+    )
+    assert plan.retry_allowed is False
+    assert plan.failure_delta.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+    assert plan.failure_delta.recommended_action == RecommendedContextAction.DO_NOT_RETRY
+
+
+def test_nonzero_exit_oracle_modification_escalates_and_blocks_retry(tmp_path: Path) -> None:
+    """3) exit_code=1 com alteração em oráculo grava ESCALATE, self_modified_oracle=True e bloqueia retry."""
+    from cockpit.domain.enums import (
+        FailureClass,
+        GovernanceVerdict,
+        RecommendedContextAction,
+        RouteType,
+    )
+    from cockpit.services.self_correction import SelfCorrectionService
+
+    _db, repo, repo_root, project_id, env_id = _seed_authorized_envelope(
+        tmp_path / "nonzero_oracle",
+        allowed_write_paths=("src", "tests"),
+        retry_budget=1,
+    )
+    stages = repo.list_stages(project_id)
+    attempt_id = _seed_proposal_attempt_for_retry(
+        repo, project_id=project_id, env_id=env_id
+    )
+
+    def _mutate_oracle(ws: Path) -> None:
+        (ws / "tests").mkdir(parents=True, exist_ok=True)
+        (ws / "tests" / "test_oracle.py").write_text("assert True\n", encoding="utf-8")
+
+    svc = MissionExecutorService(
+        repo,
+        harness_runner=_fake_harness_runner(tmp_path / "nonzero_oracle" / "ws", _mutate_oracle, exit_code=1),
+    )
+    rec = svc.execute_envelope(
+        env_id,
+        repo_root=repo_root,
+        appcontainer_config=_base_config(tmp_path / "nonzero_oracle"),
+        python_args=["-c", "pass"],
+        proposal_attempt_id=attempt_id,
+    )
+
+    assert rec.final_status == MissionEnvelopeStatus.INTERRUPTED
+    assert rec.scope_allowed is True
+    assert rec.self_modified_oracle is True
+    assert rec.governance_verdict == GovernanceVerdict.ESCALATE
+    assert any(v.get("code") == "self_modified_oracle" for v in rec.violations)
+    assert "self_modified_oracle" in rec.error_message
+
+    plan = SelfCorrectionService(repo).prepare_retry_compilation(
+        project_id=project_id,
+        envelope_id=env_id,
+        stage_id=stages[0].id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-28T00:00:01+00:00",
+        attempt_id=attempt_id,
+        execution_id=rec.id,
+    )
+    assert plan.retry_allowed is False
+    assert plan.failure_delta.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+    assert plan.failure_delta.recommended_action == RecommendedContextAction.DO_NOT_RETRY
+
+
+def test_nonzero_exit_incomplete_inspection_fail_closed_blocks_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4) exit_code=1 com diff_truncated=True resulta em DENY (max_diff_bytes) e oracle fail_closed_errors resulta em VERIFY com post_check_integrity_error (preservando scope_allowed=True)."""
+    from cockpit.domain.enums import (
+        FailureClass,
+        GovernanceVerdict,
+        RecommendedContextAction,
+        RouteType,
+    )
+    from cockpit.services.self_correction import SelfCorrectionService
+    from cockpit.services.workspace_isolation import OracleAnalysisResult
+
+    # Caso A: diff_truncated=True
+    _db1, repo1, repo_root1, project_id1, env_id1 = _seed_authorized_envelope(
+        tmp_path / "trunc", retry_budget=1
+    )
+    stages1 = repo1.list_stages(project_id1)
+    att1 = _seed_proposal_attempt_for_retry(
+        repo1, project_id=project_id1, env_id=env_id1
+    )
+    import dataclasses
+
+    import cockpit.services.mission_executor as me_mod
+
+    real_inspect = me_mod.inspect_workspace_changes
+
+    def _trunc_inspect(manifest: object) -> object:
+        res = real_inspect(manifest)  # type: ignore[arg-type]
+        return dataclasses.replace(res, diff_truncated=True)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(me_mod, "inspect_workspace_changes", _trunc_inspect)
+        svc1 = MissionExecutorService(
+            repo1,
+            harness_runner=_fake_harness_runner(tmp_path / "trunc" / "ws", exit_code=1),
+        )
+        rec1 = svc1.execute_envelope(
+            env_id1,
+            repo_root=repo_root1,
+            appcontainer_config=_base_config(tmp_path / "trunc"),
+            python_args=["-c", "pass"],
+            proposal_attempt_id=att1,
+        )
+
+    assert rec1.scope_allowed is False
+    assert rec1.governance_verdict == GovernanceVerdict.DENY
+    assert "diff truncado" in rec1.error_message.lower()
+    plan1 = SelfCorrectionService(repo1).prepare_retry_compilation(
+        project_id=project_id1,
+        envelope_id=env_id1,
+        stage_id=stages1[0].id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-28T00:00:01+00:00",
+        attempt_id=att1,
+        execution_id=rec1.id,
+    )
+    assert plan1.retry_allowed is False
+    assert plan1.failure_delta.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+    assert plan1.failure_delta.recommended_action == RecommendedContextAction.DO_NOT_RETRY
+
+    # Caso B: oracle_analysis.fail_closed_errors
+    _db2, repo2, repo_root2, project_id2, env_id2 = _seed_authorized_envelope(
+        tmp_path / "oracle_fc", retry_budget=1
+    )
+    stages2 = repo2.list_stages(project_id2)
+    att2 = _seed_proposal_attempt_for_retry(
+        repo2, project_id=project_id2, env_id=env_id2
+    )
+
+    def _fail_closed_oracle(*args: object, **kwargs: object) -> OracleAnalysisResult:
+        return OracleAnalysisResult(
+            compromised_paths=(),
+            direct_oracle_paths=(),
+            tcb_paths=(),
+            imported_modules=(),
+            sut_allowed_paths=(),
+            fail_closed_errors=("Erro fail-closed AST simulado",),
+            analysis_limitations=(),
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(me_mod, "analyze_oracle_closure", _fail_closed_oracle)
+        svc2 = MissionExecutorService(
+            repo2,
+            harness_runner=_fake_harness_runner(tmp_path / "oracle_fc" / "ws", exit_code=1),
+        )
+        rec2 = svc2.execute_envelope(
+            env_id2,
+            repo_root=repo_root2,
+            appcontainer_config=_base_config(tmp_path / "oracle_fc"),
+            python_args=["-c", "pass"],
+            proposal_attempt_id=att2,
+        )
+
+    assert rec2.scope_allowed is True
+    assert any(v.get("code") == "post_check_integrity_error" for v in rec2.violations)
+    assert rec2.governance_verdict == GovernanceVerdict.VERIFY
+    assert "Erro fail-closed AST simulado" in rec2.error_message
+    plan2 = SelfCorrectionService(repo2).prepare_retry_compilation(
+        project_id=project_id2,
+        envelope_id=env_id2,
+        stage_id=stages2[0].id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-28T00:00:01+00:00",
+        attempt_id=att2,
+        execution_id=rec2.id,
+    )
+    assert plan2.retry_allowed is False
+    assert plan2.failure_delta.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+    assert plan2.failure_delta.recommended_action == RecommendedContextAction.DO_NOT_RETRY
+
+
+def test_timeout_unconfirmed_and_failed_cleanup_fail_closed_block_retry(tmp_path: Path) -> None:
+    """5) timed_out, TERMINATION_UNCONFIRMED e cleanup inseguro gravam VERIFY e bloqueiam retry."""
+    from cockpit.domain.enums import (
+        FailureClass,
+        GovernanceVerdict,
+        RecommendedContextAction,
+        RouteType,
+    )
+    from cockpit.services.self_correction import SelfCorrectionService
+
+    # Caso A: timed_out=True
+    _db1, repo1, repo_root1, project_id1, env_id1 = _seed_authorized_envelope(
+        tmp_path / "timeout", retry_budget=1
+    )
+    stages1 = repo1.list_stages(project_id1)
+    att1 = _seed_proposal_attempt_for_retry(
+        repo1, project_id=project_id1, env_id=env_id1
+    )
+    rec1 = MissionExecutorService(
+        repo1,
+        harness_runner=_fake_harness_runner(tmp_path / "timeout" / "ws", exit_code=1, timed_out=True),
+    ).execute_envelope(
+        env_id1,
+        repo_root=repo_root1,
+        appcontainer_config=_base_config(tmp_path / "timeout"),
+        python_args=["-c", "pass"],
+        proposal_attempt_id=att1,
+    )
+    assert rec1.governance_verdict == GovernanceVerdict.VERIFY
+    assert rec1.scope_allowed is False
+    plan1 = SelfCorrectionService(repo1).prepare_retry_compilation(
+        project_id=project_id1,
+        envelope_id=env_id1,
+        stage_id=stages1[0].id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-28T00:00:01+00:00",
+        attempt_id=att1,
+        execution_id=rec1.id,
+    )
+    assert plan1.retry_allowed is False
+    assert plan1.failure_delta.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+
+    # Caso B: TERMINATION_UNCONFIRMED
+    _db2, repo2, repo_root2, project_id2, env_id2 = _seed_authorized_envelope(
+        tmp_path / "unconfirmed", retry_budget=1
+    )
+    stages2 = repo2.list_stages(project_id2)
+    att2 = _seed_proposal_attempt_for_retry(
+        repo2, project_id=project_id2, env_id=env_id2
+    )
+    rec2 = MissionExecutorService(
+        repo2,
+        harness_runner=_fake_harness_runner(
+            tmp_path / "unconfirmed" / "ws",
+            exit_code=1,
+            termination_state=TerminationState.TERMINATION_UNCONFIRMED,
+        ),
+    ).execute_envelope(
+        env_id2,
+        repo_root=repo_root2,
+        appcontainer_config=_base_config(tmp_path / "unconfirmed"),
+        python_args=["-c", "pass"],
+        proposal_attempt_id=att2,
+    )
+    assert rec2.governance_verdict == GovernanceVerdict.VERIFY
+    assert rec2.scope_allowed is False
+    plan2 = SelfCorrectionService(repo2).prepare_retry_compilation(
+        project_id=project_id2,
+        envelope_id=env_id2,
+        stage_id=stages2[0].id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-28T00:00:01+00:00",
+        attempt_id=att2,
+        execution_id=rec2.id,
+    )
+    assert plan2.retry_allowed is False
+    assert plan2.failure_delta.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+
+    # Caso C: cleanup inseguro (primary_cleanup_status="failed") mesmo com exit_code=1 e escopo limpo
+    _db3, repo3, repo_root3, project_id3, env_id3 = _seed_authorized_envelope(
+        tmp_path / "bad_cleanup", retry_budget=1
+    )
+    stages3 = repo3.list_stages(project_id3)
+    att3 = _seed_proposal_attempt_for_retry(
+        repo3, project_id=project_id3, env_id=env_id3
+    )
+
+    def _bad_cleanup_runner(
+        cfg: AppContainerConfig,
+        python_args: Sequence[str],
+        *,
+        working_subdir: str | None = None,
+        pre_execution_hook: Callable[[Path], None] | None = None,
+        post_execution_hook: Callable[[Path, AppContainerResult], None] | None = None,
+    ) -> AppContainerResult:
+        work_dir = tmp_path / "bad_cleanup" / "ws"
+        process_cwd = work_dir / (working_subdir or "cwd")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if pre_execution_hook is not None:
+            pre_execution_hook(process_cwd)
+        res = AppContainerResult(
+            exit_code=1,
+            stdout="",
+            stderr="err",
+            output_truncated=False,
+            timed_out=False,
+            termination_state=TerminationState.TERMINATION_CONFIRMED,
+            evidence=ExecutionEvidence(
+                creation=PhaseStatus.VERIFIED,
+                identity=PhaseStatus.VERIFIED,
+                environment=PhaseStatus.VERIFIED,
+                filesystem=PhaseStatus.VERIFIED,
+                termination=TerminationState.TERMINATION_CONFIRMED,
+                cleanup=PhaseStatus.FAILED,
+                capability_count=0,
+                token_capability_count=0,
+                token_is_app_container=True,
+            ),
+            cleanup_errors=("handle_still_open",),
+            profile_name=cfg.profile_name,
+            work_root=work_dir,
+            cwd=process_cwd,
+        )
+        if post_execution_hook is not None:
+            post_execution_hook(process_cwd, res)
+        return res
+
+    rec3 = MissionExecutorService(repo3, harness_runner=_bad_cleanup_runner).execute_envelope(
+        env_id3,
+        repo_root=repo_root3,
+        appcontainer_config=_base_config(tmp_path / "bad_cleanup"),
+        python_args=["-c", "pass"],
+        proposal_attempt_id=att3,
+    )
+    assert rec3.primary_cleanup_status == "failed"
+    assert rec3.governance_verdict == GovernanceVerdict.VERIFY
+    plan3 = SelfCorrectionService(repo3).prepare_retry_compilation(
+        project_id=project_id3,
+        envelope_id=env_id3,
+        stage_id=stages3[0].id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-28T00:00:01+00:00",
+        attempt_id=att3,
+        execution_id=rec3.id,
+    )
+    assert plan3.retry_allowed is False
+    assert plan3.failure_delta.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+
+    # Caso D: not capabilities_ok (capability_count=1 em LOCAL_ONLY com exit_code=1 e escopo limpo)
+    _db4, repo4, repo_root4, project_id4, env_id4 = _seed_authorized_envelope(
+        tmp_path / "bad_caps", retry_budget=1
+    )
+    stages4 = repo4.list_stages(project_id4)
+    att4 = _seed_proposal_attempt_for_retry(
+        repo4, project_id=project_id4, env_id=env_id4
+    )
+
+    def _bad_caps_runner(
+        cfg: AppContainerConfig,
+        python_args: Sequence[str],
+        *,
+        working_subdir: str | None = None,
+        pre_execution_hook: Callable[[Path], None] | None = None,
+        post_execution_hook: Callable[[Path, AppContainerResult], None] | None = None,
+    ) -> AppContainerResult:
+        work_dir = tmp_path / "bad_caps" / "ws"
+        process_cwd = work_dir / (working_subdir or "cwd")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if pre_execution_hook is not None:
+            pre_execution_hook(process_cwd)
+        res = AppContainerResult(
+            exit_code=1,
+            stdout="",
+            stderr="err",
+            output_truncated=False,
+            timed_out=False,
+            termination_state=TerminationState.TERMINATION_CONFIRMED,
+            evidence=ExecutionEvidence(
+                creation=PhaseStatus.VERIFIED,
+                identity=PhaseStatus.VERIFIED,
+                environment=PhaseStatus.VERIFIED,
+                filesystem=PhaseStatus.VERIFIED,
+                termination=TerminationState.TERMINATION_CONFIRMED,
+                cleanup=PhaseStatus.VERIFIED,
+                capability_count=1,
+                token_capability_count=0,
+                token_is_app_container=True,
+            ),
+            cleanup_errors=(),
+            profile_name=cfg.profile_name,
+            work_root=work_dir,
+            cwd=process_cwd,
+        )
+        if post_execution_hook is not None:
+            post_execution_hook(process_cwd, res)
+        return res
+
+    rec4 = MissionExecutorService(repo4, harness_runner=_bad_caps_runner).execute_envelope(
+        env_id4,
+        repo_root=repo_root4,
+        appcontainer_config=_base_config(tmp_path / "bad_caps"),
+        python_args=["-c", "pass"],
+        proposal_attempt_id=att4,
+    )
+    assert rec4.scope_allowed is True
+    assert any(v.get("code") == "capability_isolation_violation" for v in rec4.violations)
+    assert rec4.governance_verdict == GovernanceVerdict.VERIFY
+    assert "appcontainer" in rec4.error_message.lower()
+    plan4 = SelfCorrectionService(repo4).prepare_retry_compilation(
+        project_id=project_id4,
+        envelope_id=env_id4,
+        stage_id=stages4[0].id,
+        route=RouteType.FOCUS,
+        budget_limit=2000,
+        created_at="2026-12-28T00:00:01+00:00",
+        attempt_id=att4,
+        execution_id=rec4.id,
+    )
+    assert plan4.retry_allowed is False
+    assert plan4.failure_delta.failure_class == FailureClass.GOVERNANCE_OR_AUTH
+    assert plan4.failure_delta.recommended_action == RecommendedContextAction.DO_NOT_RETRY
