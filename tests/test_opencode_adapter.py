@@ -943,3 +943,147 @@ def test_compute_proposal_request_hash_includes_repo_root_and_adapter_matches(
         compute_proposal_request_hash(req_none),
         compute_proposal_request_hash(req_a),
     ]
+
+
+def test_prompt_declares_exact_json_schema_types_and_invokes_real_egress_verifier() -> None:
+    captured_cmds: list[list[str]] = []
+    verifier_calls: list[str] = []
+
+    def _real_verifier(request: AgentProposalRequest, config_dict: dict[str, object]) -> None:
+        if not request.model.strip():
+            raise OpenCodeEgressUnverifiedError("Modelo ausente no request.")
+        agent_cfg = config_dict.get("agent")
+        if not isinstance(agent_cfg, dict) or "cockpit_proposal_only" not in agent_cfg:
+            raise OpenCodeEgressUnverifiedError("Configuração restritiva ausente.")
+        verifier_calls.append(request.model)
+
+    def _runner(inv: OpenCodeInvocation) -> OpenCodeRawProcessResult:
+        captured_cmds.append(list(inv.cmd))
+        payload = json.dumps(
+            {
+                "proposal_kind": "draft_plan",
+                "proposed_plan": {"steps": ["Gerar proposta"]},
+                "proposed_patch_summary": None,
+                "proposed_files": ["src/a.py"],
+            }
+        )
+        return OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=payload.encode("utf-8"),
+            stderr_bytes=b"",
+            output_truncated=False,
+            stream_readers_finished=True,
+        )
+
+    adapter = OpenCodeAdapter(
+        egress_verifier=_real_verifier,
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        runner=_runner,
+    )
+    res = adapter.generate_proposal(_base_request())
+    assert res.status == AgentProposalStatus.PROPOSAL_READY
+    assert len(verifier_calls) == 1
+    assert len(captured_cmds) == 1
+    prompt_arg = captured_cmds[0][-1]
+    assert "proposal_kind" in prompt_arg
+    assert '"draft_plan"' in prompt_arg
+    assert '"patch_proposal"' in prompt_arg
+    assert "proposed_plan" in prompt_arg
+    assert "objeto JSON" in prompt_arg
+    assert "nunca uma lista" in prompt_arg
+    assert "proposed_patch_summary" in prompt_arg
+    assert "string de texto" in prompt_arg
+    assert "proposed_files" in prompt_arg
+    assert "lista JSON de strings" in prompt_arg
+    assert "nunca lista de objetos" in prompt_arg
+
+
+def test_ndjson_wave5_4b3_schema_contract_rejects_list_plan_or_object_files_and_accepts_valid_contract() -> None:
+    def _wrap_ndjson(inner_obj: dict[str, object]) -> bytes:
+        return "\n".join(
+            [
+                json.dumps({"type": "step_start", "part": {"type": "step-start"}}),
+                json.dumps(
+                    {
+                        "type": "text",
+                        "part": {"type": "text", "text": json.dumps(inner_obj)},
+                    }
+                ),
+                json.dumps(
+                    {"type": "step_finish", "part": {"type": "step-finish", "reason": "stop"}}
+                ),
+            ]
+        ).encode("utf-8")
+
+    def _make_verifier(calls: list[str]):
+        def _real_verifier(request: AgentProposalRequest, config_dict: dict[str, object]) -> None:
+            if not request.model.strip() or not isinstance(config_dict.get("permission"), dict):
+                raise OpenCodeEgressUnverifiedError("Contrato inválido no egress_verifier.")
+            calls.append(request.model)
+
+        return _real_verifier
+
+    invalid_cases = [
+        {
+            "proposal_kind": "draft_plan",
+            "proposed_plan": ["passo 1"],
+            "proposed_files": [{"path": "src/allowed/wave5_4b3_out.py"}],
+        },
+        {
+            "proposal_kind": "draft_plan",
+            "proposed_plan": {"steps": ["passo 1"]},
+            "proposed_files": [{"path": "src/allowed/wave5_4b3_out.py"}],
+        },
+        {
+            "proposal_kind": "draft_plan",
+            "proposed_plan": ["passo 1"],
+            "proposed_files": ["src/allowed/wave5_4b3_out.py"],
+        },
+    ]
+
+    for case in invalid_cases:
+        calls: list[str] = []
+        ndjson_bytes = _wrap_ndjson(case)
+        adapter = OpenCodeAdapter(
+            egress_verifier=_make_verifier(calls),
+            opencode_exe="opencode",
+            env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+            runner=lambda _inv, b=ndjson_bytes: OpenCodeRawProcessResult(
+                exit_code=0,
+                stdout_bytes=b,
+                stderr_bytes=b"",
+                output_truncated=False,
+                stream_readers_finished=True,
+            ),
+        )
+        res = adapter.generate_proposal(_base_request())
+        assert len(calls) == 1
+        assert res.status == AgentProposalStatus.INVALID_OUTPUT
+
+    valid_case = {
+        "proposal_kind": "draft_plan",
+        "proposed_plan": {"steps": ["Gravar marcador em src/allowed/wave5_4b3_out.py"]},
+        "proposed_patch_summary": None,
+        "proposed_files": ["src/allowed/wave5_4b3_out.py"],
+    }
+    valid_calls: list[str] = []
+    adapter_ok = OpenCodeAdapter(
+        egress_verifier=_make_verifier(valid_calls),
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        runner=lambda _inv: OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=_wrap_ndjson(valid_case),
+            stderr_bytes=b"",
+            output_truncated=False,
+            stream_readers_finished=True,
+        ),
+    )
+    res_ok = adapter_ok.generate_proposal(_base_request())
+    assert len(valid_calls) == 1
+    assert res_ok.status == AgentProposalStatus.PROPOSAL_READY
+    assert isinstance(res_ok.proposed_plan, dict)
+    assert res_ok.proposed_files == ["src/allowed/wave5_4b3_out.py"]
+    assert res_ok.execution_kind == "proposal_only"
+    assert res_ok.mission_completed is False
