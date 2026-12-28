@@ -12,12 +12,14 @@ import pytest
 from pydantic import ValidationError
 
 from cockpit.domain.security import compute_content_hash
+from cockpit.services.agent_gateway import compute_proposal_request_hash
 from cockpit.services.opencode_adapter import (
     AgentProposalRequest,
     AgentProposalStatus,
     OpenCodeAdapter,
     OpenCodeAdapterError,
     OpenCodeDisabledError,
+    OpenCodeEgressUnverifiedError,
     OpenCodeInvocation,
     OpenCodeRawProcessResult,
 )
@@ -875,3 +877,69 @@ def test_minimal_env_preserves_uppercase_comspec_systemroot_and_scoped_opencode_
     assert env.get("SystemRoot") == r"C:\Windows"
     assert "GROQ_API_KEY" not in env
     assert "OPENAI_API_KEY" not in env
+
+
+def test_compute_proposal_request_hash_includes_repo_root_and_adapter_matches(
+    tmp_path: Path,
+) -> None:
+    req_none = _base_request(repo_root=None)
+    assert compute_proposal_request_hash(req_none) == compute_content_hash(
+        req_none.model_dump(mode="json")
+    )
+
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    _init_git_repo(repo_a)
+    _init_git_repo(repo_b)
+
+    req_a = _base_request(repo_root=repo_a)
+    req_b = _base_request(repo_root=repo_b)
+    assert compute_proposal_request_hash(req_a) != compute_proposal_request_hash(req_none)
+    assert compute_proposal_request_hash(req_a) != compute_proposal_request_hash(req_b)
+
+    proposal_json = json.dumps(
+        {
+            "proposal_kind": "draft_plan",
+            "proposed_plan": {"steps": ["Verificar hash canônico"]},
+            "proposed_files": [],
+        }
+    )
+
+    def _runner(_inv: OpenCodeInvocation) -> OpenCodeRawProcessResult:
+        return OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=proposal_json.encode("utf-8"),
+            stderr_bytes=b"",
+            output_truncated=False,
+            stream_readers_finished=True,
+        )
+
+    verified_hashes: list[str] = []
+
+    def _asserting_egress_verifier(request: AgentProposalRequest, config_dict: dict[str, object]) -> None:
+        if request.project_id != "prj_1" or request.model != req_none.model:
+            raise OpenCodeEgressUnverifiedError("Metadados inesperados no egress_verifier.")
+        perm = config_dict.get("permission")
+        if (
+            not isinstance(perm, dict)
+            or perm.get("*") != "deny"
+            or request.model not in json.dumps(config_dict)
+        ):
+            raise OpenCodeEgressUnverifiedError("Configuração restritiva inválida no egress_verifier.")
+        verified_hashes.append(compute_proposal_request_hash(request))
+
+    adapter = OpenCodeAdapter(
+        egress_verifier=_asserting_egress_verifier,
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        runner=_runner,
+    )
+    res_none = adapter.generate_proposal(req_none)
+    res_a = adapter.generate_proposal(req_a)
+    assert res_none.request_hash == compute_proposal_request_hash(req_none)
+    assert res_a.request_hash == compute_proposal_request_hash(req_a)
+    assert res_a.observable_repo_integrity_verified is True
+    assert verified_hashes == [
+        compute_proposal_request_hash(req_none),
+        compute_proposal_request_hash(req_a),
+    ]
