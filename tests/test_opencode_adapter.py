@@ -1351,3 +1351,241 @@ def test_malformed_credential_fails_fast_without_fallback_proxy_or_secret_leak(
     assert proxy_instantiations[0] == 0
     assert runner_calls[0] == 0
     assert verifier_calls == ["env_1"]
+
+
+@pytest.mark.parametrize(
+    ("db_raw_value", "expected_reason"),
+    [
+        (b"\x00\x01\x02\x03", "está vazia ou em formato inválido"),
+        (None, "está vazia ou em formato inválido"),
+        ("", "está vazia ou em formato inválido"),
+        ("   \t\n", "está vazia ou em formato inválido"),
+        ('{"key": "sk-or-truncated', "contém JSON inválido"),
+        ("[1, 2, 3]", "deve ser objeto JSON com campo 'key'"),
+        ("null", "deve ser objeto JSON com campo 'key'"),
+        ("12345", "deve ser objeto JSON com campo 'key'"),
+        ("-1", "deve ser objeto JSON com campo 'key'"),
+        ("1.5", "deve ser objeto JSON com campo 'key'"),
+        ("1e5", "deve ser objeto JSON com campo 'key'"),
+        ("true", "deve ser objeto JSON com campo 'key'"),
+        ("false", "deve ser objeto JSON com campo 'key'"),
+        ('"sk-or-bare-json-str-9001"', "deve ser objeto JSON com campo 'key'"),
+        (json.dumps({"accessToken": "oauth-secret-9002"}), "não possui campo 'key' string não vazia"),
+        (json.dumps({"key": ""}), "não possui campo 'key' string não vazia"),
+        (json.dumps({"key": "   "}), "não possui campo 'key' string não vazia"),
+    ],
+)
+def test_opencode_db_active_invalid_row_fails_closed_without_auth_json_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    db_raw_value: object,
+    expected_reason: str,
+) -> None:
+    import sqlite3
+
+    import cockpit.services.opencode_adapter as oa
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"openrouter": {"key": "sk-or-valid-legacy-fallback"}}), encoding="utf-8")
+    db_path = tmp_path / "opencode.db"
+    if db_raw_value is None:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT, active INTEGER, time_updated INTEGER);"
+            )
+            conn.execute(
+                "INSERT INTO credential VALUES (?, ?, NULL, ?, ?);",
+                ("c_null", "openrouter", 1, 500),
+            )
+    else:
+        _seed_opencode_db(db_path, [("c_invalid", "openrouter", db_raw_value, 1, 500)])  # type: ignore[list-item]
+
+    proxy_instantiations = [0]
+    runner_calls = [0]
+
+    class _CountingProxy(oa.LocalCredentialEgressProxy):
+        def __init__(self, *args, **kwargs):
+            proxy_instantiations[0] += 1
+            super().__init__(*args, **kwargs)
+
+    verifier_calls: list[str] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(oa, "LocalCredentialEgressProxy", _CountingProxy)
+        adapter = OpenCodeAdapter(
+            egress_verifier=_asserting_cloud_verifier(verifier_calls),
+            opencode_exe="opencode",
+            env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+            host_auth_path=auth_file,
+            runner=lambda _inv: (
+                runner_calls.__setitem__(0, runner_calls[0] + 1)
+                or OpenCodeRawProcessResult(exit_code=0, stdout_bytes=b"{}", stderr_bytes=b"", output_truncated=False)
+            ),
+        )
+        with pytest.raises(OpenCodeAdapterError) as exc_info:
+            adapter.generate_proposal(
+                _base_request(model="openrouter/anthropic/claude-haiku-5.5", egress_mode="cloud_allowlisted")
+            )
+
+    err_msg = str(exc_info.value)
+    assert expected_reason in err_msg
+    assert "oauth-secret-9002" not in err_msg
+    assert "9001" not in err_msg
+    assert "sk-or-" not in err_msg
+    assert proxy_instantiations[0] == 0
+    assert runner_calls[0] == 0
+    assert verifier_calls == ["env_1"]
+
+
+def test_corrupted_opencode_db_fails_closed_without_auth_json_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cockpit.services.opencode_adapter as oa
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"openrouter": {"key": "sk-or-valid-legacy-fallback"}}), encoding="utf-8")
+    (tmp_path / "opencode.db").write_bytes(b"NOT A VALID SQLITE DATABASE HEADER\x00\xff")
+
+    proxy_instantiations = [0]
+    runner_calls = [0]
+
+    class _CountingProxy(oa.LocalCredentialEgressProxy):
+        def __init__(self, *args, **kwargs):
+            proxy_instantiations[0] += 1
+            super().__init__(*args, **kwargs)
+
+    verifier_calls: list[str] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(oa, "LocalCredentialEgressProxy", _CountingProxy)
+        adapter = OpenCodeAdapter(
+            egress_verifier=_asserting_cloud_verifier(verifier_calls),
+            opencode_exe="opencode",
+            env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+            host_auth_path=auth_file,
+            runner=lambda _inv: (
+                runner_calls.__setitem__(0, runner_calls[0] + 1)
+                or OpenCodeRawProcessResult(exit_code=0, stdout_bytes=b"{}", stderr_bytes=b"", output_truncated=False)
+            ),
+        )
+        with pytest.raises(OpenCodeAdapterError, match="inválido ou corrompido"):
+            adapter.generate_proposal(
+                _base_request(model="openrouter/anthropic/claude-haiku-5.5", egress_mode="cloud_allowlisted")
+            )
+
+    assert proxy_instantiations[0] == 0
+    assert runner_calls[0] == 0
+    assert verifier_calls == ["env_1"]
+
+
+def test_auth_json_invalid_utf8_fails_closed(tmp_path: Path) -> None:
+    import cockpit.services.opencode_adapter as oa
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_bytes(b"\xff\xfe\xfd\x80invalid-utf8")
+
+    with pytest.raises(OpenCodeAdapterError, match="auth.json inválido ou ilegível"):
+        oa._resolve_trusted_provider_credential(
+            host_env={"COCKPIT_OPENCODE_ENABLED": "1"},
+            model="openrouter/anthropic/claude-haiku-5.5",
+            egress_mode="cloud_allowlisted",
+            host_auth_path=auth_file,
+        )
+
+
+@pytest.mark.parametrize("empty_val", ["", "   \t\n"])
+def test_scoped_env_explicit_empty_value_fails_closed_without_db_or_auth_fallback(
+    tmp_path: Path,
+    empty_val: str,
+) -> None:
+    import cockpit.services.opencode_adapter as oa
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"openrouter": {"key": "sk-or-valid-legacy-fallback"}}), encoding="utf-8")
+    _seed_opencode_db(
+        tmp_path / "opencode.db",
+        [("c_ok", "openrouter", json.dumps({"key": "sk-or-valid-db-fallback"}), 1, 500)],
+    )
+
+    with pytest.raises(OpenCodeAdapterError, match="está vazia ou inválida"):
+        oa._resolve_trusted_provider_credential(
+            host_env={"COCKPIT_OPENCODE_ENABLED": "1"},
+            scoped_env={"OPENROUTER_API_KEY": empty_val},
+            model="openrouter/anthropic/claude-haiku-5.5",
+            egress_mode="cloud_allowlisted",
+            host_auth_path=auth_file,
+        )
+
+
+def test_cli_version_detection_caches_by_stat_and_handles_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    import cockpit.services.opencode_adapter as oa
+
+    fake_exe = tmp_path / "opencode.exe"
+    fake_exe.write_bytes(b"MZ-fake-binary-v1")
+
+    calls: list[list[str]] = []
+
+    def _ok_run(cmd, **kwargs):
+        assert "OPENROUTER_API_KEY" not in kwargs["env"]
+        assert kwargs["stdin"] is subprocess.DEVNULL
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="\nopencode v2.3.0\n", stderr="")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(oa, "_CLI_VERSION_CACHE", {})
+        mp.setattr(oa.subprocess, "run", _ok_run)
+        v1 = oa._detect_opencode_cli_version(str(fake_exe), {"PATH": str(tmp_path), "OPENROUTER_API_KEY": "secret"})
+        v2 = oa._detect_opencode_cli_version(str(fake_exe), {"PATH": str(tmp_path)})
+        assert v1 == "opencode v2.3.0"
+        assert v2 == "opencode v2.3.0"
+        assert len(calls) == 1
+
+    def _fail_run(cmd, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd, 5)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(oa, "_CLI_VERSION_CACHE", {})
+        mp.setattr(oa.subprocess, "run", _fail_run)
+        v_err = oa._detect_opencode_cli_version(str(fake_exe), {"PATH": str(tmp_path)})
+        assert v_err == ""
+
+
+def test_opencode_run_command_includes_deterministic_title(tmp_path: Path) -> None:
+    captured_cmds: list[list[str]] = []
+    verifier_calls: list[str] = []
+
+    def _local_verifier(req, _cfg) -> None:
+        assert req.egress_mode == "local_only"
+        verifier_calls.append(req.envelope_id)
+
+    def _spy_runner(inv):
+        captured_cmds.append(list(inv.cmd))
+        return OpenCodeRawProcessResult(
+            exit_code=0,
+            stdout_bytes=_ndjson_proposal_bytes(
+                {"proposal_kind": "draft_plan", "proposed_plan": {"steps": ["ok"]}, "proposed_files": []}
+            ),
+            stderr_bytes=b"",
+            output_truncated=False,
+            cli_version="opencode v2.3.0",
+            stream_readers_finished=True,
+        )
+
+    adapter = OpenCodeAdapter(
+        egress_verifier=_local_verifier,
+        opencode_exe="opencode",
+        env_source={"COCKPIT_OPENCODE_ENABLED": "1"},
+        runner=_spy_runner,
+    )
+    res = adapter.generate_proposal(_base_request(egress_mode="local_only"))
+    assert res.status == AgentProposalStatus.PROPOSAL_READY
+    assert verifier_calls == ["env_1"]
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert "--title" in cmd
+    title_idx = cmd.index("--title")
+    assert cmd[title_idx + 1] == "cockpit-proposal"

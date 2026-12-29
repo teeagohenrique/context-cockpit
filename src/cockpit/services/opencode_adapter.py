@@ -263,9 +263,14 @@ def _resolve_trusted_provider_credential(
         return None
 
     cred_source = host_env if scoped_env is None else scoped_env
+    source_label = "host_env" if scoped_env is None else "scoped_env"
     for key in allowed_keys:
-        val = cred_source.get(key)
-        if isinstance(val, str) and val.strip():
+        if key in cred_source:
+            val = cred_source[key]
+            if not isinstance(val, str) or not val.strip():
+                raise OpenCodeAdapterError(
+                    f"Credencial do provedor {provider!r} em {source_label} está vazia ou inválida."
+                )
             return val
 
     auth_candidates = _resolve_host_auth_paths(host_env, host_auth_path)
@@ -281,31 +286,58 @@ def _resolve_trusted_provider_credential(
                     "SELECT value FROM credential WHERE integration_id = ? AND active = 1 ORDER BY time_updated DESC LIMIT 1;",
                     (provider,),
                 ).fetchone()
-        except sqlite3.Error:
-            continue
-        if not row or not isinstance(row[0], str) or not row[0].strip():
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                continue
+            raise OpenCodeAdapterError(
+                f"Falha ao consultar opencode.db para o provedor {provider!r}."
+            ) from exc
+        except sqlite3.DatabaseError as exc:
+            raise OpenCodeAdapterError(
+                f"Banco opencode.db inválido ou corrompido para o provedor {provider!r}."
+            ) from exc
+        except sqlite3.Error as exc:
+            raise OpenCodeAdapterError(
+                f"Erro ao acessar opencode.db para o provedor {provider!r}."
+            ) from exc
+        if not row:
             continue
         raw_val = row[0]
-        if raw_val.strip().startswith("{"):
-            try:
-                parsed = json.loads(raw_val)
-            except json.JSONDecodeError:
-                parsed = None
-            if isinstance(parsed, dict):
-                for field in ("key", "apiKey", "token"):
-                    cand = parsed.get(field)
-                    if isinstance(cand, str) and cand.strip():
-                        return cand
-        else:
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            raise OpenCodeAdapterError(
+                f"Credencial ativa do provedor {provider!r} em opencode.db está vazia ou em formato inválido."
+            )
+        stripped = raw_val.strip()
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            if stripped[0] in ("{", "[", '"'):
+                raise OpenCodeAdapterError(
+                    f"Credencial ativa do provedor {provider!r} em opencode.db contém JSON inválido."
+                ) from exc
             return raw_val
+        if not isinstance(parsed, dict):
+            raise OpenCodeAdapterError(
+                f"Credencial ativa do provedor {provider!r} em opencode.db deve ser objeto JSON com campo 'key'."
+            )
+        cand = parsed.get("key")
+        if not isinstance(cand, str) or not cand.strip():
+            raise OpenCodeAdapterError(
+                f"Credencial ativa do provedor {provider!r} em opencode.db não possui campo 'key' string não vazia."
+            )
+        return cand
 
     for candidate in auth_candidates:
         if not candidate.is_file() or candidate.is_symlink():
             continue
         try:
             raw = json.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except OSError:
             continue
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise OpenCodeAdapterError(
+                f"Arquivo auth.json inválido ou ilegível para o provedor {provider!r}."
+            ) from exc
         if isinstance(raw, dict) and provider in raw and raw[provider] is not None:
             entry = raw[provider]
             if isinstance(entry, str) and entry.strip():
@@ -472,6 +504,62 @@ def _confirm_or_terminate_job_object(
         time.sleep(min(poll_interval, remaining))
 
 
+_CLI_VERSION_CACHE: dict[tuple[str, int, int], str] = {}
+_ALL_PROVIDER_ENV_KEYS = frozenset(
+    k for keys in _PROVIDER_ENV_ALLOWLIST.values() for k in keys
+)
+
+
+def _detect_opencode_cli_version(exe: str, env: Mapping[str, str]) -> str:
+    """Detecta a versão da CLI OpenCode com cache por (caminho, mtime_ns, tamanho)."""
+    if not exe:
+        return ""
+    resolved_str = shutil.which(exe, path=env.get("PATH")) or exe
+    resolved_path = Path(resolved_str)
+    cache_key: tuple[str, int, int] | None = None
+    try:
+        real_path = resolved_path.resolve()
+        if real_path.is_file():
+            st = real_path.stat()
+            cache_key = (str(real_path), st.st_mtime_ns, st.st_size)
+            if cache_key in _CLI_VERSION_CACHE:
+                return _CLI_VERSION_CACHE[cache_key]
+    except OSError:
+        cache_key = None
+
+    ver_env = {
+        k: v
+        for k, v in env.items()
+        if k.upper() not in _ALL_PROVIDER_ENV_KEYS
+    }
+    try:
+        proc = subprocess.run(
+            [exe, "--version"],
+            env=ver_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+    if proc.returncode != 0:
+        return ""
+    version_line = ""
+    for raw_line in (proc.stdout or "").splitlines():
+        cleaned = "".join(ch for ch in raw_line if 0x20 <= ord(ch) <= 0x7E).strip()
+        if cleaned:
+            version_line = cleaned[:120]
+            break
+    if version_line and cache_key is not None:
+        _CLI_VERSION_CACHE[cache_key] = version_line
+    return version_line
+
+
 def _default_subprocess_runner(invocation: OpenCodeInvocation) -> OpenCodeRawProcessResult:
     if sys.platform != "win32":
         return _posix_subprocess_runner(invocation)
@@ -634,6 +722,10 @@ def _default_subprocess_runner(invocation: OpenCodeInvocation) -> OpenCodeRawPro
             output_truncated=truncated[0],
             timed_out=timed_out,
             termination_state=termination_state,
+            cli_version=_detect_opencode_cli_version(
+                invocation.cmd[0] if invocation.cmd else "",
+                invocation.env,
+            ),
             stream_readers_finished=readers_finished,
         )
     finally:
@@ -693,6 +785,10 @@ def _posix_subprocess_runner(invocation: OpenCodeInvocation) -> OpenCodeRawProce
         output_truncated=truncated[0],
         timed_out=timed_out,
         termination_state=termination_state,
+        cli_version=_detect_opencode_cli_version(
+            invocation.cmd[0] if invocation.cmd else "",
+            invocation.env,
+        ),
         stream_readers_finished=readers_finished,
     )
 
@@ -1157,6 +1253,8 @@ class OpenCodeAdapter:
                 "--format",
                 "json",
                 "--archived",
+                "--title",
+                "cockpit-proposal",
                 "--agent",
                 "cockpit_proposal_only",
                 "--model",

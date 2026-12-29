@@ -578,3 +578,32 @@ def test_build_compiled_context_retry_branch_enforces_sha256_match(tmp_path: Pat
         svc._build_compiled_context(retry_env, "# Contexto de retry adulterado\n")
     with pytest.raises(EnvelopeIntegrityError, match="exige compiled_context não vazio"):
         svc._build_compiled_context(retry_env, None)
+
+
+@pytest.mark.parametrize("bad_estimated_tokens", ["100\n## Injected", True, -1])
+def test_tampered_budget_estimated_tokens_rejected_fail_closed_before_egress(
+    tmp_path: Path,
+    bad_estimated_tokens: object,
+) -> None:
+    import copy
+
+    fx = _seed_bound_package_scenario(tmp_path)
+    pkg = fx["pkg"]
+    tampered_snap = copy.deepcopy(pkg.snapshot)
+    tampered_snap["budget"]["estimated_tokens"] = bad_estimated_tokens
+
+    with fx["db"].transaction() as conn:
+        conn.execute(
+            "UPDATE packages SET snapshot_json = ? WHERE id = ?;",
+            (json.dumps(tampered_snap, ensure_ascii=False), pkg.id),
+        )
+
+    ad = _SpyProposalAdapter()
+    svc = AgentProposalService(fx["repo"], ad, allow_unverified_test_adapter=True)  # type: ignore[arg-type]
+    with pytest.raises(EnvelopeIntegrityError, match="falhou na verificação de integridade"):
+        svc.generate_and_evaluate_proposal(fx["env"].id, model="local-model")  # type: ignore[attr-defined]
+
+    assert ad.calls == []
+    with fx["db"].connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM egress_decisions;").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM proposal_attempts;").fetchone()[0] == 0

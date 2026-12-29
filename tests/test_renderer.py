@@ -252,3 +252,37 @@ def test_render_markdown_and_n3_format_skill_block_preserve_resources_and_block_
     assert '<untrusted_skill_resource skill="tricky-skill" path="refs/guide.md"' in block
     assert block.lower().count("</untrusted_skill>") == 1
     assert block.lower().count("</untrusted_skill_resource>") == 1
+
+
+def test_budget_estimated_tokens_rejects_non_int_and_markdown_injection() -> None:
+    import copy
+
+    import pytest
+
+    project = Project(name="Demo", north_star="Confiabilidade")
+    stage = Stage(
+        project_id=project.id,
+        title="Etapa 1",
+        objective="Testar validação de budget.estimated_tokens",
+        scope=["export"],
+        done_criteria=["Hash válido"],
+    )
+    snapshot, _ = build_canonical_snapshot(
+        project=project,
+        stage=stage,
+        route=RouteType.COVERAGE,
+        budget_limit=2400,
+        estimated_tokens=300,
+        estimator=CharDiv4Estimator(),
+        included_items=[],
+        included_decisions=[],
+        included_skills=[],
+        candidates=[],
+    )
+
+    for bad_val in ("100\n## Injected", True, False, -1, 1.5, None, ["100"]):
+        tampered = copy.deepcopy(snapshot)
+        tampered["budget"]["estimated_tokens"] = bad_val
+        assert verify_snapshot_integrity(tampered) == SnapshotHashStatus.TAMPERED
+        with pytest.raises(ValueError, match="budget\\.estimated_tokens inválido"):
+            render_package_markdown(tampered)
