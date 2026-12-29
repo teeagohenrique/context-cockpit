@@ -224,6 +224,25 @@ def _resolve_host_auth_paths(
     return tuple(dict.fromkeys(candidates))
 
 
+def _validate_provider_credential_format(raw_credential: str, *, provider: str) -> str:
+    """Valida formato higiênico da credencial sem vazar o valor em mensagens de erro."""
+    if not isinstance(raw_credential, str) or not raw_credential.strip():
+        raise OpenCodeAdapterError("Credencial real do provedor ausente ou vazia sob cloud_allowlisted.")
+    if raw_credential != raw_credential.strip():
+        raise OpenCodeAdapterError(
+            f"Credencial do provedor {provider!r} inválida: contém espaços ou quebras de linha nas bordas."
+        )
+    if raw_credential[0] in ("'", '"') or raw_credential[-1] in ("'", '"'):
+        raise OpenCodeAdapterError(
+            f"Credencial do provedor {provider!r} inválida: contém aspas delimitadoras."
+        )
+    if not all(0x21 <= ord(ch) <= 0x7E for ch in raw_credential):
+        raise OpenCodeAdapterError(
+            f"Credencial do provedor {provider!r} inválida: exige caracteres ASCII imprimíveis sem espaços internos ou caracteres de controle."
+        )
+    return raw_credential
+
+
 def _resolve_trusted_provider_credential(
     *,
     host_env: Mapping[str, str],
@@ -232,7 +251,10 @@ def _resolve_trusted_provider_credential(
     scoped_env: Mapping[str, str] | None = None,
     host_auth_path: Path | None = None,
 ) -> str | None:
-    """Resolve credencial do provedor apenas no processo confiável sob ``cloud_allowlisted``."""
+    """Resolve credencial do provedor apenas no processo confiável sob ``cloud_allowlisted``.
+
+    Precedência: ``scoped_env``/``host_env`` > ``opencode.db`` ativo > ``auth.json`` legado.
+    """
     if egress_mode != "cloud_allowlisted":
         return None
     provider = _extract_model_provider(model)
@@ -244,26 +266,10 @@ def _resolve_trusted_provider_credential(
     for key in allowed_keys:
         val = cred_source.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
+            return val
 
-    for candidate in _resolve_host_auth_paths(host_env, host_auth_path):
-        if not candidate.is_file() or candidate.is_symlink():
-            continue
-        try:
-            raw = json.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if isinstance(raw, dict) and provider in raw and raw[provider] is not None:
-            entry = raw[provider]
-            if isinstance(entry, str) and entry.strip():
-                return entry.strip()
-            if isinstance(entry, dict):
-                for field in ("key", "apiKey", "token"):
-                    cand = entry.get(field)
-                    if isinstance(cand, str) and cand.strip():
-                        return cand.strip()
-
-    db_candidates = [c.parent / "opencode.db" for c in _resolve_host_auth_paths(host_env, host_auth_path)]
+    auth_candidates = _resolve_host_auth_paths(host_env, host_auth_path)
+    db_candidates = tuple(dict.fromkeys(c.parent / "opencode.db" for c in auth_candidates))
     for db_path in db_candidates:
         if not db_path.is_file() or db_path.is_symlink():
             continue
@@ -279,8 +285,8 @@ def _resolve_trusted_provider_credential(
             continue
         if not row or not isinstance(row[0], str) or not row[0].strip():
             continue
-        raw_val = row[0].strip()
-        if raw_val.startswith("{"):
+        raw_val = row[0]
+        if raw_val.strip().startswith("{"):
             try:
                 parsed = json.loads(raw_val)
             except json.JSONDecodeError:
@@ -289,9 +295,27 @@ def _resolve_trusted_provider_credential(
                 for field in ("key", "apiKey", "token"):
                     cand = parsed.get(field)
                     if isinstance(cand, str) and cand.strip():
-                        return cand.strip()
+                        return cand
         else:
             return raw_val
+
+    for candidate in auth_candidates:
+        if not candidate.is_file() or candidate.is_symlink():
+            continue
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(raw, dict) and provider in raw and raw[provider] is not None:
+            entry = raw[provider]
+            if isinstance(entry, str) and entry.strip():
+                return entry
+            if isinstance(entry, dict):
+                for field in ("key", "apiKey", "token"):
+                    cand = entry.get(field)
+                    if isinstance(cand, str) and cand.strip():
+                        return cand
+
     return None
 
 
@@ -1067,6 +1091,7 @@ class OpenCodeAdapter:
                 raise OpenCodeAdapterError(
                     "Credencial real do provedor ausente ou provedor não suportado sob cloud_allowlisted."
                 )
+            real_credential = _validate_provider_credential_format(real_credential, provider=prov)
             upstream_base = self._endpoint or request.endpoint.strip() or None
             proxy = LocalCredentialEgressProxy(
                 provider=prov,

@@ -1087,3 +1087,267 @@ def test_ndjson_wave5_4b3_schema_contract_rejects_list_plan_or_object_files_and_
     assert res_ok.proposed_files == ["src/allowed/wave5_4b3_out.py"]
     assert res_ok.execution_kind == "proposal_only"
     assert res_ok.mission_completed is False
+
+
+def _seed_opencode_db(db_path: Path, rows: list[tuple[str, str, str, int, int]]) -> None:
+    import sqlite3
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE credential (
+                id TEXT PRIMARY KEY,
+                integration_id TEXT,
+                label TEXT NOT NULL,
+                value TEXT NOT NULL,
+                connector_id TEXT,
+                method_id TEXT,
+                active INTEGER,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            """
+        )
+        for cid, integration_id, value, active, time_updated in rows:
+            conn.execute(
+                "INSERT INTO credential VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?)",
+                (cid, integration_id, integration_id, value, active, 100, time_updated),
+            )
+
+
+def _ndjson_proposal_bytes(payload: dict[str, object]) -> bytes:
+    return "\n".join(
+        [
+            json.dumps({"type": "text", "part": {"text": json.dumps(payload)}}),
+            json.dumps(
+                {
+                    "type": "step_finish",
+                    "part": {
+                        "reason": "stop",
+                        "cost": 0.0,
+                        "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                    },
+                }
+            ),
+        ]
+    ).encode("utf-8")
+
+
+def _asserting_cloud_verifier(verified: list[str]):
+    def _verify(request: AgentProposalRequest, config_dict: dict[str, object]) -> None:
+        assert request.egress_mode == "cloud_allowlisted"
+        assert isinstance(config_dict, dict)
+        verified.append(request.envelope_id)
+
+    return _verify
+
+
+def test_credential_precedence_env_over_opencode_db_over_auth_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cockpit.services.opencode_adapter as oa
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"openrouter": {"key": "sk-or-from-auth-json"}}), encoding="utf-8")
+    _seed_opencode_db(
+        tmp_path / "opencode.db",
+        [("c1", "openrouter", json.dumps({"key": "sk-or-from-opencode-db"}), 1, 200)],
+    )
+    host_env = {"COCKPIT_OPENCODE_ENABLED": "1", "OPENROUTER_API_KEY": "sk-or-from-env"}
+
+    resolved = oa._resolve_trusted_provider_credential(
+        host_env=host_env,
+        model="openrouter/anthropic/claude-haiku-5.5",
+        egress_mode="cloud_allowlisted",
+        host_auth_path=auth_file,
+    )
+    assert resolved == "sk-or-from-env"
+
+    captured_real_creds: list[str] = []
+    orig_proxy = oa.LocalCredentialEgressProxy
+
+    class _SpyProxy(orig_proxy):
+        def __init__(self, *args, **kwargs):
+            captured_real_creds.append(kwargs["real_credential"])
+            super().__init__(*args, **kwargs)
+
+    verifier_calls: list[str] = []
+    proposal_json = json.dumps(
+        {"proposal_kind": "draft_plan", "proposed_plan": {"steps": ["ok"]}, "proposed_files": []}
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(oa, "LocalCredentialEgressProxy", _SpyProxy)
+        adapter = OpenCodeAdapter(
+            egress_verifier=_asserting_cloud_verifier(verifier_calls),
+            opencode_exe="opencode",
+            env_source=host_env,
+            host_auth_path=auth_file,
+            runner=lambda _inv: OpenCodeRawProcessResult(
+                exit_code=0,
+                stdout_bytes=_ndjson_proposal_bytes(json.loads(proposal_json)),
+                stderr_bytes=b"",
+                output_truncated=False,
+                stream_readers_finished=True,
+            ),
+        )
+        res = adapter.generate_proposal(
+            _base_request(model="openrouter/anthropic/claude-haiku-5.5", egress_mode="cloud_allowlisted")
+        )
+    assert res.status == AgentProposalStatus.PROPOSAL_READY
+    assert verifier_calls == ["env_1"]
+    assert captured_real_creds == ["sk-or-from-env"]
+
+
+def test_credential_precedence_active_opencode_db_newest_over_auth_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import cockpit.services.opencode_adapter as oa
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"openrouter": {"key": "sk-or-from-auth-json"}}), encoding="utf-8")
+    _seed_opencode_db(
+        tmp_path / "opencode.db",
+        [
+            ("c_old", "openrouter", json.dumps({"key": "sk-or-db-older"}), 1, 150),
+            ("c_new", "openrouter", json.dumps({"key": "sk-or-db-newest"}), 1, 300),
+            ("c_inact", "openrouter", json.dumps({"key": "sk-or-db-inactive"}), 0, 500),
+        ],
+    )
+    host_env = {"COCKPIT_OPENCODE_ENABLED": "1"}
+
+    resolved = oa._resolve_trusted_provider_credential(
+        host_env=host_env,
+        model="openrouter/anthropic/claude-haiku-5.5",
+        egress_mode="cloud_allowlisted",
+        host_auth_path=auth_file,
+    )
+    assert resolved == "sk-or-db-newest"
+
+    captured_real_creds: list[str] = []
+    orig_proxy = oa.LocalCredentialEgressProxy
+
+    class _SpyProxy(orig_proxy):
+        def __init__(self, *args, **kwargs):
+            captured_real_creds.append(kwargs["real_credential"])
+            super().__init__(*args, **kwargs)
+
+    verifier_calls: list[str] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(oa, "LocalCredentialEgressProxy", _SpyProxy)
+        adapter = OpenCodeAdapter(
+            egress_verifier=_asserting_cloud_verifier(verifier_calls),
+            opencode_exe="opencode",
+            env_source=host_env,
+            host_auth_path=auth_file,
+            runner=lambda _inv: OpenCodeRawProcessResult(
+                exit_code=0,
+                stdout_bytes=_ndjson_proposal_bytes(
+                    {"proposal_kind": "draft_plan", "proposed_plan": {"steps": ["ok"]}, "proposed_files": []}
+                ),
+                stderr_bytes=b"",
+                output_truncated=False,
+                stream_readers_finished=True,
+            ),
+        )
+        res = adapter.generate_proposal(
+            _base_request(model="openrouter/anthropic/claude-haiku-5.5", egress_mode="cloud_allowlisted")
+        )
+    assert res.status == AgentProposalStatus.PROPOSAL_READY
+    assert verifier_calls == ["env_1"]
+    assert captured_real_creds == ["sk-or-db-newest"]
+
+
+def test_credential_fallback_to_auth_json_when_db_has_only_inactive_or_other_provider(
+    tmp_path: Path,
+) -> None:
+    import cockpit.services.opencode_adapter as oa
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"openrouter": {"key": "sk-or-legacy-auth"}}), encoding="utf-8")
+    _seed_opencode_db(
+        tmp_path / "opencode.db",
+        [
+            ("c_inact", "openrouter", json.dumps({"key": "sk-or-db-inactive"}), 0, 500),
+            ("c_other", "openai", json.dumps({"key": "sk-openai-active"}), 1, 600),
+        ],
+    )
+    resolved = oa._resolve_trusted_provider_credential(
+        host_env={"COCKPIT_OPENCODE_ENABLED": "1"},
+        model="openrouter/anthropic/claude-haiku-5.5",
+        egress_mode="cloud_allowlisted",
+        host_auth_path=auth_file,
+    )
+    assert resolved == "sk-or-legacy-auth"
+
+
+@pytest.mark.parametrize(
+    ("bad_cred", "distinctive_token", "expected_reason"),
+    [
+        ("sk-or-internal space-9911", "9911", "exige caracteres ASCII imprimíveis"),
+        (" sk-or-edge-space-9922", "9922", "contém espaços ou quebras de linha nas bordas"),
+        ("sk-or-edge-crlf-9933\r\n", "9933", "contém espaços ou quebras de linha nas bordas"),
+        ("sk-or-mid\nnewline-9944", "9944", "exige caracteres ASCII imprimíveis"),
+        ('"sk-or-double-quote-9955"', "9955", "contém aspas delimitadoras"),
+        ("'sk-or-single-quote-9966'", "9966", "contém aspas delimitadoras"),
+        ("sk-or-non-ascii-é-9977", "9977", "exige caracteres ASCII imprimíveis"),
+        ("sk-or-nul-\x00-9988", "9988", "exige caracteres ASCII imprimíveis"),
+    ],
+)
+@pytest.mark.parametrize("source_kind", ["env", "opencode_db"])
+def test_malformed_credential_fails_fast_without_fallback_proxy_or_secret_leak(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_cred: str,
+    distinctive_token: str,
+    expected_reason: str,
+    source_kind: str,
+) -> None:
+    import cockpit.services.opencode_adapter as oa
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"openrouter": {"key": "sk-or-valid-legacy-fallback"}}), encoding="utf-8")
+
+    host_env: dict[str, str] = {"COCKPIT_OPENCODE_ENABLED": "1"}
+    if source_kind == "env":
+        host_env["OPENROUTER_API_KEY"] = bad_cred
+    else:
+        _seed_opencode_db(
+            tmp_path / "opencode.db",
+            [("c_bad", "openrouter", json.dumps({"key": bad_cred}), 1, 500)],
+        )
+
+    proxy_instantiations = [0]
+    runner_calls = [0]
+
+    class _CountingProxy(oa.LocalCredentialEgressProxy):
+        def __init__(self, *args, **kwargs):
+            proxy_instantiations[0] += 1
+            super().__init__(*args, **kwargs)
+
+    verifier_calls: list[str] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(oa, "LocalCredentialEgressProxy", _CountingProxy)
+        adapter = OpenCodeAdapter(
+            egress_verifier=_asserting_cloud_verifier(verifier_calls),
+            opencode_exe="opencode",
+            env_source=host_env,
+            host_auth_path=auth_file,
+            runner=lambda _inv: (
+                runner_calls.__setitem__(0, runner_calls[0] + 1)
+                or OpenCodeRawProcessResult(exit_code=0, stdout_bytes=b"{}", stderr_bytes=b"", output_truncated=False)
+            ),
+        )
+        with pytest.raises(OpenCodeAdapterError) as exc_info:
+            adapter.generate_proposal(
+                _base_request(model="openrouter/anthropic/claude-haiku-5.5", egress_mode="cloud_allowlisted")
+            )
+
+    err_msg = str(exc_info.value)
+    assert expected_reason in err_msg
+    assert distinctive_token not in err_msg
+    assert "sk-or-" not in err_msg
+    assert proxy_instantiations[0] == 0
+    assert runner_calls[0] == 0
+    assert verifier_calls == ["env_1"]
