@@ -9,16 +9,34 @@ from cockpit.services.planner import PlanningValidationError, compute_dag_execut
 
 def test_t5_dag_waves_and_step_token_footprint() -> None:
     steps = [
-        PlannedStepSpec(step_key="b_step", title="B", objective="Do B", depends_on=[]),
-        PlannedStepSpec(step_key="a_step", title="A", objective="Do A", depends_on=[]),
-        PlannedStepSpec(step_key="c_step", title="C", objective="Do C", depends_on=["a_step", "b_step"]),
+        PlannedStepSpec(
+            step_key="b_step",
+            objective="Do B",
+            allowed_write_paths=["src/b.py"],
+            acceptance_criteria=["B passes"],
+            depends_on=[],
+        ),
+        PlannedStepSpec(
+            step_key="a_step",
+            objective="Do A",
+            allowed_write_paths=["src/a.py"],
+            acceptance_criteria=["A passes"],
+            depends_on=[],
+        ),
+        PlannedStepSpec(
+            step_key="c_step",
+            objective="Do C",
+            allowed_write_paths=["src/c.py"],
+            acceptance_criteria=["C passes"],
+            depends_on=["a_step", "b_step"],
+        ),
     ]
     waves = compute_dag_execution_waves(steps)
     assert waves == [["a_step", "b_step"], ["c_step"]]
 
     cyclic = [
-        PlannedStepSpec(step_key="x", title="X", objective="X", depends_on=["y"]),
-        PlannedStepSpec(step_key="y", title="Y", objective="Y", depends_on=["x"]),
+        PlannedStepSpec(step_key="x", objective="X", depends_on=["y"]),
+        PlannedStepSpec(step_key="y", objective="Y", depends_on=["x"]),
     ]
     with pytest.raises(PlanningValidationError):
         compute_dag_execution_waves(cyclic)

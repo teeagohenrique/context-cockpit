@@ -20,9 +20,13 @@ def test_t2_effective_input_tokens_and_cache_hit_ratio() -> None:
     attempts = [
         ProposalAttemptRecord(
             attempt_id="att_1",
+            trace_id="trc_1",
             project_id="prj_1",
+            mission_id="mis_1",
+            envelope_id="env_1",
             attempt_number=1,
-            outcome=AttemptOutcomeStatus.VALID,
+            outcome_status=AttemptOutcomeStatus.PROPOSAL_VALID,
+            proposal_valid=True,
             tokens_source=MetricSource.PROVIDER_REPORTED,
             tokens_in=100,
             tokens_out=20,
@@ -33,11 +37,13 @@ def test_t2_effective_input_tokens_and_cache_hit_ratio() -> None:
         ),
         ProposalAttemptRecord(
             attempt_id="att_2",
+            trace_id="trc_2",
             project_id="prj_1",
+            mission_id="mis_1",
+            envelope_id="env_1",
             attempt_number=1,
-            outcome=AttemptOutcomeStatus.AGENT_FAILED,
+            outcome_status=AttemptOutcomeStatus.ADAPTER_ERROR,
             tokens_source=MetricSource.UNAVAILABLE,
-            tokens_in=9999,
         ),
     ]
     summary = compute_observability_summary(

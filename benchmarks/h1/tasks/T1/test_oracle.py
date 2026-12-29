@@ -14,7 +14,7 @@ from cockpit.export.renderer import (
 
 def test_t1_snapshot_section_token_breakdown_and_markdown() -> None:
     project = Project(id="prj_1", name="Demo", north_star="Safety")
-    stage = Stage(id="stg_1", project_id="prj_1", title="S1", objective="Obj", scope="src/")
+    stage = Stage(id="stg_1", project_id="prj_1", title="S1", objective="Obj", scope=["src/"])
     snapshot, sha_before = build_canonical_snapshot(
         project=project,
         stage=stage,
