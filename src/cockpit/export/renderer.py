@@ -342,10 +342,19 @@ def _hash_snapshot_v01(snapshot: dict[str, Any]) -> str:
     return compute_content_hash(legacy_core)
 
 
+def _is_valid_non_negative_int(value: Any) -> bool:
+    """Valida estritamente inteiro não negativo (rejeitando bool, float, str e None)."""
+    return type(value) is int and value >= 0
+
+
 def verify_snapshot_integrity(snapshot: dict[str, Any]) -> SnapshotHashStatus:
     """Verifica integridade de snapshots versionados (0.1.0 vs 0.2.0+), sem mutar dados históricos."""
     stored = snapshot.get("content_hash")
     if not isinstance(stored, str) or not stored.startswith("sha256:"):
+        return SnapshotHashStatus.TAMPERED
+
+    budget = snapshot.get("budget")
+    if not isinstance(budget, dict) or not _is_valid_non_negative_int(budget.get("estimated_tokens")):
         return SnapshotHashStatus.TAMPERED
 
     compiler_version = str(snapshot.get("compiler_version") or "")
@@ -368,6 +377,10 @@ def verify_snapshot_hash(snapshot: dict[str, Any]) -> bool:
 
 def render_package_markdown(snapshot: dict[str, Any]) -> str:
     """Projeta o snapshot canônico em Markdown fiel (fatos rígidos em bloco JSON sem paráfrase)."""
+    budget = snapshot.get("budget")
+    if not isinstance(budget, dict) or not _is_valid_non_negative_int(budget.get("estimated_tokens")):
+        raise ValueError("budget.estimated_tokens inválido: exige int >= 0 (não bool).")
+
     is_v2_layout = bool(snapshot.get("external_evidence") or snapshot.get("recoverable_pointers"))
 
     # Bloco 1 — Prefixo Estável (cache-friendly no modo v2; cabeçalho completo no modo v1)
