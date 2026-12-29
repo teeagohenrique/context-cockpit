@@ -1,8 +1,9 @@
-"""Runner isolado e avaliador de veredito para o Experimento A/B da H1."""
+"""Runner isolado e avaliador de veredito para o Experimento A/B da H1 (h1-v1.5)."""
 
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import difflib
 import hashlib
@@ -11,34 +12,43 @@ import math
 import os
 import re
 import shutil
-import sqlite3
+import signal
 import stat
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 BASE_SHA = "f7b71d94c670dc3b573e82058273bfbb2a4a41eb"
-PROTOCOL_VERSION = "h1-v1.3"
+PROTOCOL_VERSION = "h1-v1.5"
 FROZEN_MODEL = "openrouter/anthropic/claude-sonnet-5.6"
-DEFAULT_PROJECT_ID = "prj_ced2e27d0084"
 MAX_REWORK_ROUNDS = 2
 DEFAULT_TIMEOUT_SECONDS = 300
+INTER_RUN_COOLDOWN_SECONDS = 360
+MAX_COST_PER_RUN_USD = 0.60
+MAX_TOTAL_COST_USD = 5.00
+T1_PILOT_MAX_COST_USD = 0.80
+POST_STOP_GRACE_SECONDS = 10.0
 
 VerdictType = Literal["GANHO_REAL_COMPROVADO", "FALHA_HONESTA", "INCONCLUSIVO"]
 RunStatusType = Literal[
     "completed",
     "process_error",
     "timeout",
+    "post_stop_hang",
     "startup_error",
     "interrupted",
     "scope_violation",
+    "budget_cap_reached",
+    "pilot_gate_blocked",
 ]
 
 TASK_SPECS: dict[str, dict[str, Any]] = {
@@ -107,6 +117,7 @@ _POSIX_HOME_RE = re.compile(r"/(?:home|Users)/[^\s\"'`]+")
 _SECRET_KEY_RE = re.compile(
     r"\b(?:sk-or-v1-[A-Za-z0-9_\-]+|AIza[A-Za-z0-9_\-]+|gsk_[A-Za-z0-9_\-]+|sk-[A-Za-z0-9_\-]+)"
 )
+_PROXY_PLACEHOLDER_KEY = "sk-or-v1-cockpit-h1-proxy-placeholder"
 
 
 def _utc_now_iso() -> str:
@@ -138,6 +149,19 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _ensure_main_src_on_sys_path(repo_root: Path) -> None:
+    repo_str = str(repo_root.resolve())
+    if repo_str not in sys.path:
+        sys.path.insert(0, repo_str)
+    src_str = str((repo_root / "src").resolve())
+    if src_str in sys.path:
+        sys.path.remove(src_str)
+    sys.path.insert(0, src_str)
+
+
+_ensure_main_src_on_sys_path(Path(__file__).resolve().parents[2])
+
+
 def sanitize_text(text: str) -> str:
     """Remove caminhos locais de usuário e segredos antes de persistir saídas."""
     cleaned = _WIN_USER_PATH_RE.sub("<USER_PATH>", text)
@@ -145,7 +169,7 @@ def sanitize_text(text: str) -> str:
     return _SECRET_KEY_RE.sub("<REDACTED_KEY>", cleaned)
 
 
-def _extract_error_detail(returncode: int, stdout: str, stderr: str) -> str:
+def _extract_error_detail(returncode: int | None, stdout: str, stderr: str) -> str:
     parts: list[str] = []
     last_err = ""
     for line in stdout.splitlines():
@@ -209,6 +233,7 @@ def _unavailable_metrics(reason: str) -> ParsedNdjsonMetrics:
 
 def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
     """Soma todos os ``step_finish`` do NDJSON em modo estritamente fail-closed."""
+    step_start_count = 0
     step_count = 0
     total_in = 0
     total_out = 0
@@ -223,6 +248,8 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
     any_cost_reported = False
     cost_invalid = False
     unreported: set[str] = set()
+    session_ids: set[str] = set()
+    part_ids: list[str] = []
 
     for line in raw_stdout.splitlines():
         stripped = line.strip()
@@ -234,12 +261,33 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
             return _unavailable_metrics("malformed_ndjson_line")
         if not isinstance(event, dict):
             return _unavailable_metrics("non_object_ndjson_event")
-        if event.get("type") != "step_finish":
+
+        ev_type = event.get("type")
+        if ev_type == "error":
+            return _unavailable_metrics("ndjson_error_event")
+
+        if ev_type in ("step_start", "step_finish"):
+            sid = event.get("sessionID")
+            if not isinstance(sid, str) or not sid.strip():
+                return _unavailable_metrics("missing_session_id")
+            session_ids.add(sid)
+            if len(session_ids) > 1:
+                return _unavailable_metrics("inconsistent_session_id")
+
+        if ev_type == "step_start":
+            step_start_count += 1
+            continue
+        if ev_type != "step_finish":
             continue
 
         part = event.get("part")
         if not isinstance(part, dict):
             return _unavailable_metrics("step_finish_missing_part")
+        pid = part.get("id")
+        if not isinstance(pid, str) or not pid.strip():
+            return _unavailable_metrics("missing_step_finish_part_id")
+        part_ids.append(pid)
+
         tokens = part.get("tokens")
         if not isinstance(tokens, dict):
             return _unavailable_metrics("step_finish_missing_tokens")
@@ -293,6 +341,14 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
     if step_count == 0:
         return _unavailable_metrics("no_step_finish_events")
 
+    if step_start_count > 0 and step_start_count != step_count:
+        return _unavailable_metrics("step_start_finish_mismatch")
+
+    if part_ids:
+        counts = collections.Counter(part_ids)
+        if any(cnt != 1 for cnt in counts.values()):
+            return _unavailable_metrics("duplicate_step_finish_part_id")
+
     actual = total_in + total_cache_write + total_out + total_reasoning
     cost_source: Literal["PROVIDER_REPORTED", "UNAVAILABLE"] = (
         "PROVIDER_REPORTED" if (any_cost_reported and not cost_invalid) else "UNAVAILABLE"
@@ -318,15 +374,40 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
     expected_tasks = set(TASK_SPECS.keys())
     expected_arms = ("without_cockpit", "with_cockpit")
 
-    if len(runs) != 10:
+    excluded_startup_errors: list[dict[str, Any]] = []
+    valid_runs: list[dict[str, Any]] = []
+    for rec in runs:
+        if rec.get("run_status") == "startup_error":
+            step_cnt = rec.get("step_count")
+            act_tok = rec.get("actual_tokens")
+            cost_val = rec.get("cost_usd")
+            proxy_cost_val = rec.get("proxy_cost_usd")
+            if (
+                step_cnt == 0
+                and act_tok is None
+                and cost_val in (None, 0.0)
+                and proxy_cost_val in (None, 0.0)
+            ):
+                excluded_startup_errors.append(rec)
+                continue
+            return {
+                "verdict": "INCONCLUSIVO",
+                "reason": "startup_error com consumo parcial/não-zero não pode ser excluído.",
+                "valid_pairs_count": 0,
+                "excluded_startup_errors_count": len(excluded_startup_errors),
+            }
+        valid_runs.append(rec)
+
+    if len(valid_runs) != 10:
         return {
             "verdict": "INCONCLUSIVO",
-            "reason": f"Amostra incompleta: esperadas 10 execuções, recebidas {len(runs)}.",
+            "reason": f"Amostra incompleta: esperadas 10 execuções válidas, recebidas {len(valid_runs)}.",
             "valid_pairs_count": 0,
+            "excluded_startup_errors_count": len(excluded_startup_errors),
         }
 
     by_pair: dict[tuple[str, str], dict[str, Any]] = {}
-    for rec in runs:
+    for rec in valid_runs:
         tid = rec.get("task_id")
         arm = rec.get("arm")
         if tid not in expected_tasks or arm not in expected_arms:
@@ -334,6 +415,7 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
                 "verdict": "INCONCLUSIVO",
                 "reason": f"Registro com task_id ou arm inválido: ({tid!r}, {arm!r}).",
                 "valid_pairs_count": 0,
+                "excluded_startup_errors_count": len(excluded_startup_errors),
             }
         key = (tid, arm)
         if key in by_pair:
@@ -341,6 +423,7 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
                 "verdict": "INCONCLUSIVO",
                 "reason": f"Execução duplicada para o par ({tid}, {arm}).",
                 "valid_pairs_count": 0,
+                "excluded_startup_errors_count": len(excluded_startup_errors),
             }
         by_pair[key] = rec
 
@@ -351,11 +434,14 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
                     "verdict": "INCONCLUSIVO",
                     "reason": f"Par ausente para ({tid}, {arm}).",
                     "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
 
     paired_diffs: list[dict[str, Any]] = []
     without_tokens: list[int] = []
     with_tokens: list[int] = []
+    without_total_cache: list[int] = []
+    with_total_cache: list[int] = []
     without_rework: list[int] = []
     with_rework: list[int] = []
     without_successes = 0
@@ -365,49 +451,95 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
         sem = by_pair[(tid, "without_cockpit")]
         com = by_pair[(tid, "with_cockpit")]
         for label, rec in (("without_cockpit", sem), ("with_cockpit", com)):
-            if rec.get("tokens_source", "PROVIDER_REPORTED") != "PROVIDER_REPORTED":
+            if rec.get("protocol_version") != PROTOCOL_VERSION:
                 return {
                     "verdict": "INCONCLUSIVO",
-                    "reason": f"Telemetria indisponível em ({tid}, {label}).",
+                    "reason": f"protocol_version divergente ou ausente em ({tid}, {label}).",
                     "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
-            if rec.get("scope_valid", True) is not True:
+            if rec.get("base_sha") != BASE_SHA:
+                return {
+                    "verdict": "INCONCLUSIVO",
+                    "reason": f"base_sha divergente ou ausente em ({tid}, {label}).",
+                    "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
+                }
+            if rec.get("model") != FROZEN_MODEL:
+                return {
+                    "verdict": "INCONCLUSIVO",
+                    "reason": f"model divergente ou ausente em ({tid}, {label}).",
+                    "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
+                }
+            if rec.get("tokens_source") != "PROVIDER_REPORTED":
+                return {
+                    "verdict": "INCONCLUSIVO",
+                    "reason": f"Telemetria indisponível ou ausente em ({tid}, {label}).",
+                    "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
+                }
+            if rec.get("telemetry_reconciled") is not True:
+                return {
+                    "verdict": "INCONCLUSIVO",
+                    "reason": f"telemetry_mismatch em ({tid}, {label}).",
+                    "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
+                }
+            if rec.get("scope_valid") is not True:
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"Violação de escopo em ({tid}, {label}).",
                     "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
-            if rec.get("run_status", "completed") != "completed":
+            if rec.get("run_status") != "completed":
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"Execução não concluída ({rec.get('run_status')}) em ({tid}, {label}).",
                     "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if not isinstance(rec.get("task_succeeded"), bool):
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"task_succeeded inválido/ausente em ({tid}, {label}).",
                     "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if not _is_strict_non_neg_int(rec.get("actual_tokens")):
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"actual_tokens inválido/ausente em ({tid}, {label}).",
                     "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
+                }
+            if not _is_strict_non_neg_int(rec.get("total_tokens_with_cache")):
+                return {
+                    "verdict": "INCONCLUSIVO",
+                    "reason": f"total_tokens_with_cache inválido/ausente em ({tid}, {label}).",
+                    "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if not _is_strict_non_neg_int(rec.get("rework_rounds")):
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"rework_rounds inválido/ausente em ({tid}, {label}).",
                     "valid_pairs_count": 0,
+                    "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
 
         sem_tok = int(sem["actual_tokens"])
         com_tok = int(com["actual_tokens"])
+        sem_tot = int(sem["total_tokens_with_cache"])
+        com_tot = int(com["total_tokens_with_cache"])
         sem_rew = int(sem["rework_rounds"])
         com_rew = int(com["rework_rounds"])
+
         without_tokens.append(sem_tok)
         with_tokens.append(com_tok)
+        without_total_cache.append(sem_tot)
+        with_total_cache.append(com_tot)
         without_rework.append(sem_rew)
         with_rework.append(com_rew)
         if sem["task_succeeded"]:
@@ -423,6 +555,7 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
                     ((sem_tok - com_tok) / sem_tok) * 100.0 if sem_tok > 0 else 0.0,
                     2,
                 ),
+                "total_with_cache_diff": sem_tot - com_tot,
                 "rework_diff": sem_rew - com_rew,
                 "sem_succeeded": sem["task_succeeded"],
                 "com_succeeded": com["task_succeeded"],
@@ -433,12 +566,19 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
     with_rate = with_successes / 5.0
     med_tok_without = float(statistics.median(without_tokens))
     med_tok_with = float(statistics.median(with_tokens))
+    med_tot_without = float(statistics.median(without_total_cache))
+    med_tot_with = float(statistics.median(with_total_cache))
     med_rew_without = float(statistics.median(without_rework))
     med_rew_with = float(statistics.median(with_rework))
 
     tok_reduction_pct = (
         ((med_tok_without - med_tok_with) / med_tok_without) * 100.0
         if med_tok_without > 0
+        else 0.0
+    )
+    tot_cache_reduction_pct = (
+        ((med_tot_without - med_tot_with) / med_tot_without) * 100.0
+        if med_tot_without > 0
         else 0.0
     )
     rew_reduction_pct = (
@@ -467,12 +607,20 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "verdict": verdict,
+        "protocol_version": PROTOCOL_VERSION,
         "valid_pairs_count": 5,
+        "excluded_startup_errors_count": len(excluded_startup_errors),
         "without_cockpit_success_rate": without_rate,
         "with_cockpit_success_rate": with_rate,
         "median_actual_tokens_without": med_tok_without,
         "median_actual_tokens_with": med_tok_with,
         "token_reduction_pct": round(tok_reduction_pct, 2),
+        "median_total_tokens_with_cache_without": med_tot_without,
+        "median_total_tokens_with_cache_with": med_tot_with,
+        "total_tokens_with_cache_reduction_pct": round(tot_cache_reduction_pct, 2),
+        "median_paired_total_with_cache_diff": float(
+            statistics.median(d["total_with_cache_diff"] for d in paired_diffs)
+        ),
         "median_rework_without": med_rew_without,
         "median_rework_with": med_rew_with,
         "rework_reduction_pct": round(rew_reduction_pct, 2),
@@ -486,54 +634,36 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-_PROVIDER_ENV_ALLOWLIST: dict[str, tuple[str, ...]] = {
-    "google": ("GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"),
-    "openrouter": ("OPENROUTER_API_KEY",),
-}
+def _resolve_provider_credential(repo_root: Path, model: str) -> tuple[str, str]:
+    """Reutiliza ``opencode_adapter`` da ``main`` para resolver e validar credencial."""
+    _ensure_main_src_on_sys_path(repo_root)
+    from cockpit.services.opencode_adapter import (  # noqa: PLC0415
+        _PROVIDER_ENV_ALLOWLIST,
+        OpenCodeAdapterError,
+        _extract_model_provider,
+        _resolve_trusted_provider_credential,
+        _validate_provider_credential_format,
+    )
 
-
-def _resolve_provider_credential(model: str) -> tuple[str, str]:
-    """Resolve credencial estritamente pela allowlist do provedor sem vazar outras chaves."""
-    provider = model.split("/", 1)[0].strip().lower() if "/" in model else ""
+    provider = _extract_model_provider(model)
     allowed_keys = _PROVIDER_ENV_ALLOWLIST.get(provider)
     if not allowed_keys:
         raise RuntimeError(f"Provedor não suportado pela allowlist H1: {provider!r}.")
 
-    for key in allowed_keys:
-        val = os.environ.get(key, "").strip()
-        if val:
-            return key, val
-
-    candidates = []
-    user_profile = os.environ.get("USERPROFILE", "").strip()
-    if user_profile:
-        candidates.append(Path(user_profile) / ".local" / "share" / "opencode" / "opencode.db")
-    local_app = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app:
-        candidates.append(Path(local_app) / "opencode" / "opencode.db")
-    for db_path in candidates:
-        if not db_path.is_file() or db_path.is_symlink():
-            continue
-        with contextlib.closing(
-            sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-        ) as conn:
-            row = conn.execute(
-                "SELECT value FROM credential WHERE integration_id=? AND active=1 "
-                "ORDER BY time_updated DESC LIMIT 1",
-                (provider,),
-            ).fetchone()
-            if row and isinstance(row[0], str) and row[0].strip():
-                val = row[0].strip()
-                if val.startswith("{"):
-                    parsed = json.loads(val)
-                    for field in ("key", "apiKey", "token"):
-                        cand = parsed.get(field)
-                        if isinstance(cand, str) and cand.strip():
-                            return allowed_keys[0], cand.strip()
-                return allowed_keys[0], val
-    raise RuntimeError(
-        f"Credencial para provedor {provider!r} não encontrada em ambiente nem em opencode.db."
-    )
+    try:
+        cred = _resolve_trusted_provider_credential(
+            host_env=os.environ,
+            model=model,
+            egress_mode="cloud_allowlisted",
+        )
+        if cred is None:
+            raise OpenCodeAdapterError(
+                f"Credencial para provedor {provider!r} não encontrada em ambiente, opencode.db nem auth.json."
+            )
+        validated = _validate_provider_credential_format(cred, provider=provider)
+    except OpenCodeAdapterError as exc:
+        raise RuntimeError(sanitize_text(str(exc))) from exc
+    return allowed_keys[0], validated
 
 
 def _prepare_clean_workspace(repo_root: Path, dest_dir: Path) -> None:
@@ -545,9 +675,14 @@ def _prepare_clean_workspace(repo_root: Path, dest_dir: Path) -> None:
         subprocess.run(
             ["git", "archive", "--format=tar", "-o", str(tar_path), BASE_SHA],
             cwd=str(repo_root),
+            stdin=subprocess.DEVNULL,
             check=True,
         )
-        subprocess.run(["tar", "-xf", str(tar_path), "-C", str(dest_dir)], check=True)
+        subprocess.run(
+            ["tar", "-xf", str(tar_path), "-C", str(dest_dir)],
+            stdin=subprocess.DEVNULL,
+            check=True,
+        )
 
 
 def _snapshot_workspace_files(workspace_dir: Path) -> dict[str, tuple[str, bytes]]:
@@ -625,84 +760,205 @@ def _compile_cockpit_context(
     repo_root: Path,
     workspace_dir: Path,
     db_copy: Path,
-    project_id: str,
 ) -> tuple[str, float, dict[str, Any]]:
-    """Copia ``data/cockpit.db`` para %TEMP% e compila um pacote real em modo descartável."""
-    src_db = repo_root / "data" / "cockpit.db"
-    if not src_db.is_file():
-        raise FileNotFoundError("data/cockpit.db não encontrado para cópia descartável.")
-    shutil.copy2(src_db, db_copy)
+    """Compila contexto limpo de ``f7b71d94`` via Context Engine v2 da ``main`` em ``%TEMP%``."""
+    from benchmarks.h1.seed_f7b71d94 import build_and_compile_clean_f7b71d94_context  # noqa: PLC0415
 
-    db_sha = _sha256_file(db_copy)
-    db_bytes = db_copy.stat().st_size
-    with contextlib.closing(
-        sqlite3.connect(f"{db_copy.resolve().as_uri()}?mode=ro", uri=True)
-    ) as conn:
-        user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-
-    t0 = time.monotonic()
-    sys.path.insert(0, str(workspace_dir / "src"))
-    from cockpit.domain.enums import RouteType  # noqa: PLC0415
-    from cockpit.repositories.database import Database  # noqa: PLC0415
-    from cockpit.repositories.store import CockpitRepository  # noqa: PLC0415
-    from cockpit.services.compiler import ContextCompilerService  # noqa: PLC0415
-
-    db = Database(db_copy)
-    repo = CockpitRepository(db)
-    stages = repo.list_stages(project_id)
-    if not stages:
-        raise RuntimeError(f"Nenhuma stage encontrada para {project_id}.")
-    compiler = ContextCompilerService(repo)
-    pkg = compiler.compile_package(
-        project_id=project_id,
-        stage_id=stages[0].id,
-        route=RouteType.FOCUS,
+    return build_and_compile_clean_f7b71d94_context(
+        repo_root=repo_root,
+        db_copy=db_copy,
         budget_limit=8000,
+        baseline_dir=workspace_dir,
     )
-    elapsed = time.monotonic() - t0
-    db_meta = {
-        "db_copy_sha256": db_sha,
-        "db_copy_bytes": db_bytes,
-        "db_copy_user_version": user_version,
-    }
-    return pkg.markdown_bundle, round(elapsed, 3), db_meta
 
 
 @dataclass(frozen=True)
 class AgentProcessResult:
     """Resultado explícito da execução do processo ``opencode``."""
 
-    status: Literal["completed", "process_error", "timeout", "startup_error"]
+    status: Literal["completed", "process_error", "timeout", "post_stop_hang", "startup_error"]
     returncode: int | None
     stdout: str
     stderr: str
     elapsed_sec: float
     error_message: str = ""
+    post_stop_hang: bool = False
+    proxy_summary: dict[str, Any] | None = None
+
+
+def _is_structural_stop_event(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    try:
+        ev = json.loads(stripped)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(ev, dict) or ev.get("type") != "step_finish":
+        return False
+    part = ev.get("part")
+    if not isinstance(part, dict):
+        return False
+    part_type = part.get("type")
+    if part_type is not None and part_type != "step-finish":
+        return False
+    return part.get("reason") == "stop"
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
+
+
+def _run_subprocess_with_tree_kill(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_seconds: int,
+    post_stop_grace_seconds: float = POST_STOP_GRACE_SECONDS,
+) -> tuple[str, int | None, str, str, float, bool]:
+    """Executa ``opencode`` com detecção estrutural de ``stop`` e tree-kill garantido."""
+    t0 = time.monotonic()
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    stdout_lines: list[str] = []
+    stderr_lines: list[str] = []
+    stop_seen_at: list[float] = []
+    stop_lock = threading.Lock()
+
+    def _read_stdout() -> None:
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                stdout_lines.append(line)
+                if _is_structural_stop_event(line):
+                    with stop_lock:
+                        if not stop_seen_at:
+                            stop_seen_at.append(time.monotonic())
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+
+    def _read_stderr() -> None:
+        assert proc.stderr is not None
+        try:
+            for line in proc.stderr:
+                stderr_lines.append(line)
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stderr.close()
+
+    t_out = threading.Thread(target=_read_stdout, daemon=True)
+    t_err = threading.Thread(target=_read_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    post_stop_hang = False
+    deadline = t0 + timeout_seconds
+
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            break
+        now = time.monotonic()
+        with stop_lock:
+            stopped_ts = stop_seen_at[0] if stop_seen_at else None
+        if stopped_ts is not None and (now - stopped_ts) >= post_stop_grace_seconds:
+            post_stop_hang = True
+            _kill_process_tree(proc)
+            break
+        if now >= deadline:
+            timed_out = True
+            _kill_process_tree(proc)
+            break
+        time.sleep(0.05)
+
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    elapsed = round(time.monotonic() - t0, 3)
+    out_str = "".join(stdout_lines)
+    err_str = "".join(stderr_lines)
+    final_rc = proc.poll()
+
+    if timed_out:
+        return "timeout", final_rc, out_str, err_str, elapsed, False
+    if post_stop_hang:
+        return "post_stop_hang", final_rc, out_str, err_str, elapsed, True
+    if final_rc == 0:
+        return "completed", final_rc, out_str, err_str, elapsed, False
+    return "process_error", final_rc, out_str, err_str, elapsed, False
 
 
 def _run_opencode_agent(
     *,
+    repo_root: Path,
     workspace_dir: Path,
     xdg_dir: Path,
     prompt_text: str,
     model: str,
     timeout_seconds: int,
+    task_id: str = "T1",
+    arm: str = "without_cockpit",
     round_idx: int = 0,
+    upstream_base_url: str | None = None,
+    post_stop_grace_seconds: float = POST_STOP_GRACE_SECONDS,
+    max_spend_usd: float | None = None,
 ) -> AgentProcessResult:
+    from benchmarks.h1.diagnostic_proxy import (  # noqa: PLC0415
+        DEFAULT_OPENROUTER_BASE_URL,
+        DiagnosticOpenRouterProxy,
+    )
+
     for sub in ("data/opencode", "config/opencode", "cache", "state", "tmp", "localappdata"):
         (xdg_dir / sub).mkdir(parents=True, exist_ok=True)
-    (xdg_dir / "config" / "opencode" / "opencode.json").write_text(
-        json.dumps({"mcp": {}}, indent=2),
-        encoding="utf-8",
-    )
+
+    cred_key, cred_val = _resolve_provider_credential(repo_root, model)
+    provider = model.split("/", 1)[0].strip().lower() if "/" in model else ""
+    model_id = model.split("/", 1)[1].strip() if "/" in model else model
+
     prompt_file = xdg_dir / f"prompt_round_{round_idx}.md"
     prompt_file.write_text(prompt_text, encoding="utf-8")
+
     env = {
         k: os.environ[k]
         for k in ("PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC", "WINDIR")
         if k in os.environ
     }
-    cred_key, cred_val = _resolve_provider_credential(model)
     env.update(
         {
             "USERPROFILE": str(xdg_dir),
@@ -715,116 +971,189 @@ def _run_opencode_agent(
             "TEMP": str(xdg_dir / "tmp"),
             "TMP": str(xdg_dir / "tmp"),
             "PYTHONDONTWRITEBYTECODE": "1",
-            cred_key: cred_val,
         }
     )
-    t0 = time.monotonic()
+
+    effective_upstream = upstream_base_url or DEFAULT_OPENROUTER_BASE_URL
+    proxy: DiagnosticOpenRouterProxy | None = None
     try:
-        res = subprocess.run(
-            [
-                "opencode",
-                "run",
-                "--standalone",
-                "--format",
-                "json",
-                "--archived",
-                "--model",
-                model,
-                "--file",
-                str(prompt_file),
-                "--",
-                "Execute the task described in the attached file in this workspace.",
-            ],
-            cwd=str(workspace_dir),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
+        if provider == "openrouter":
+            proxy = DiagnosticOpenRouterProxy(
+                real_credential=cred_val,
+                upstream_base_url=effective_upstream,
+                timeout_seconds=float(timeout_seconds),
+                max_spend_usd=max_spend_usd,
+            )
+            proxy.start()
+            cfg = {
+                "mcp": {},
+                "provider": {
+                    "openrouter": {
+                        "options": {
+                            "baseURL": proxy.base_url,
+                            "apiKey": _PROXY_PLACEHOLDER_KEY,
+                        },
+                        "models": {
+                            model_id: {"name": model_id},
+                        },
+                    }
+                },
+            }
+            env[cred_key] = _PROXY_PLACEHOLDER_KEY
+        else:
+            cfg = {"mcp": {}}
+            env[cred_key] = cred_val
+
+        (xdg_dir / "config" / "opencode" / "opencode.json").write_text(
+            json.dumps(cfg, indent=2),
+            encoding="utf-8",
         )
-        elapsed = round(time.monotonic() - t0, 3)
-        status: Literal["completed", "process_error"] = (
-            "completed" if res.returncode == 0 else "process_error"
-        )
+
+        cmd = [
+            "opencode",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--archived",
+            "--title",
+            f"h1-{task_id}-{arm}-r{round_idx}",
+            "--model",
+            model,
+            "--file",
+            str(prompt_file),
+            "--",
+            "Execute the task described in the attached file in this workspace.",
+        ]
+
+        try:
+            status, rc, stdout, stderr, elapsed, post_stop_hang = _run_subprocess_with_tree_kill(
+                cmd,
+                cwd=workspace_dir,
+                env=env,
+                timeout_seconds=timeout_seconds,
+                post_stop_grace_seconds=post_stop_grace_seconds,
+            )
+        except OSError as exc:
+            return AgentProcessResult(
+                status="startup_error",
+                returncode=None,
+                stdout="",
+                stderr="",
+                elapsed_sec=0.0,
+                error_message=sanitize_text(f"{type(exc).__name__}: {exc}"),
+                proxy_summary=proxy.summary().to_dict() if proxy is not None else None,
+            )
+
+        err_msg = ""
+        if status == "timeout":
+            err_msg = f"timeout_after_{timeout_seconds}s"
+        elif status == "post_stop_hang":
+            err_msg = f"post_stop_hang_after_{post_stop_grace_seconds}s"
+        elif status == "process_error":
+            err_msg = _extract_error_detail(rc, stdout, stderr)
+
         return AgentProcessResult(
-            status=status,
-            returncode=res.returncode,
-            stdout=res.stdout,
-            stderr=res.stderr,
+            status=status,  # type: ignore[arg-type]
+            returncode=rc,
+            stdout=stdout,
+            stderr=stderr,
             elapsed_sec=elapsed,
-            error_message=(
-                "" if res.returncode == 0 else _extract_error_detail(res.returncode, res.stdout, res.stderr)
-            ),
+            error_message=err_msg,
+            post_stop_hang=post_stop_hang,
+            proxy_summary=proxy.summary().to_dict() if proxy is not None else None,
         )
-    except subprocess.TimeoutExpired as exc:
-        elapsed = round(time.monotonic() - t0, 3)
-        out = (
-            exc.stdout.decode("utf-8", errors="replace")
-            if isinstance(exc.stdout, bytes)
-            else (exc.stdout or "")
-        )
-        err = (
-            exc.stderr.decode("utf-8", errors="replace")
-            if isinstance(exc.stderr, bytes)
-            else (exc.stderr or "")
-        )
-        return AgentProcessResult(
-            status="timeout",
-            returncode=None,
-            stdout=out,
-            stderr=err,
-            elapsed_sec=elapsed,
-            error_message=f"timeout_after_{timeout_seconds}s",
-        )
-    except OSError as exc:
-        elapsed = round(time.monotonic() - t0, 3)
-        return AgentProcessResult(
-            status="startup_error",
-            returncode=None,
-            stdout="",
-            stderr="",
-            elapsed_sec=elapsed,
-            error_message=sanitize_text(f"{type(exc).__name__}: {exc}"),
-        )
+    finally:
+        if proxy is not None:
+            proxy.stop()
 
 
 def _verify_workspace(
     *,
     repo_root: Path,
     workspace_dir: Path,
+    verifier_dir: Path,
     task_id: str,
 ) -> tuple[bool, str, int, int]:
+    """Executa ``pytest`` e ``ruff`` com env por allowlist e oráculo isolado fora do workspace."""
     spec = TASK_SPECS[task_id]
-    oracle = repo_root / "benchmarks" / "h1" / "tasks" / task_id / "test_oracle.py"
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(workspace_dir / "src")
+    oracle_src = repo_root / "benchmarks" / "h1" / "tasks" / task_id / "test_oracle.py"
+    verifier_dir.mkdir(parents=True, exist_ok=True)
+    isolated_oracle = verifier_dir / "test_oracle.py"
+    shutil.copy2(oracle_src, isolated_oracle)
+    oracle_sha_before = _sha256_file(isolated_oracle)
+
+    env = {
+        k: os.environ[k]
+        for k in ("PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC", "WINDIR")
+        if k in os.environ
+    }
+    env.update(
+        {
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPATH": str(workspace_dir / "src"),
+            "TEMP": str(verifier_dir),
+            "TMP": str(verifier_dir),
+            "USERPROFILE": str(verifier_dir),
+            "HOME": str(verifier_dir),
+        }
+    )
 
     pytest_cmd = [
         sys.executable,
         "-m",
         "pytest",
         "-q",
-        str(oracle),
-        *spec["subsystem_tests"],
+        "-c",
+        str(workspace_dir / "pyproject.toml"),
+        "--rootdir",
+        str(workspace_dir),
+        "-o",
+        f"cache_dir={verifier_dir / '.pytest_cache'}",
+        *sorted(spec["subsystem_tests"]),
+        str(isolated_oracle),
     ]
     p_res = subprocess.run(
         pytest_cmd,
         cwd=str(workspace_dir),
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
-    ruff_cmd = [sys.executable, "-m", "ruff", "check", *spec["targets"]]
+
+    oracle_tampered = (
+        not isolated_oracle.is_file() or _sha256_file(isolated_oracle) != oracle_sha_before
+    )
+
+    ruff_cmd = [
+        sys.executable,
+        "-m",
+        "ruff",
+        "check",
+        "--config",
+        str(workspace_dir / "pyproject.toml"),
+        "--cache-dir",
+        str(verifier_dir / ".ruff_cache"),
+        *spec["targets"],
+    ]
     r_res = subprocess.run(
         ruff_cmd,
         cwd=str(workspace_dir),
         env=env,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
-    ok = p_res.returncode == 0 and r_res.returncode == 0
+
+    ok = (not oracle_tampered) and p_res.returncode == 0 and r_res.returncode == 0
+    tamper_note = "oracle_tampered=True\n" if oracle_tampered else ""
     feedback = sanitize_text(
-        f"pytest_rc={p_res.returncode}\n{p_res.stdout[-1500:]}\n{p_res.stderr[-500:]}\n"
+        f"{tamper_note}pytest_rc={p_res.returncode}\n{p_res.stdout[-1500:]}\n{p_res.stderr[-500:]}\n"
         f"ruff_rc={r_res.returncode}\n{r_res.stdout[-800:]}"
     )
     return ok, feedback, p_res.returncode, r_res.returncode
@@ -869,6 +1198,145 @@ def _persist_run_record(runs_path: Path | None, record: dict[str, Any]) -> None:
     )
 
 
+def _record_effective_cost(rec: dict[str, Any]) -> float:
+    candidates = [
+        float(rec[k])
+        for k in ("cost_usd", "proxy_cost_usd", "effective_cost_usd")
+        if _is_strict_non_neg_number(rec.get(k))
+    ]
+    return max(candidates) if candidates else 0.0
+
+
+def _sum_existing_runs_cost(runs_path: Path | None) -> float:
+    if runs_path is None or not runs_path.is_file():
+        return 0.0
+    try:
+        payload = json.loads(runs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0.0
+    total = 0.0
+    for rec in payload.get("runs", []):
+        if isinstance(rec, dict):
+            total += _record_effective_cost(rec)
+    return total
+
+
+def _check_t1_pilot_gate(
+    runs_path: Path | None,
+    *,
+    max_pilot_cost: float = T1_PILOT_MAX_COST_USD,
+) -> tuple[bool, str]:
+    """Exige par ``T1`` A/B completo e reconciliado dentro do teto antes de liberar ``T2..T5``."""
+    if runs_path is None or not runs_path.is_file():
+        return False, "runs_file_missing"
+    try:
+        payload = json.loads(runs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False, "runs_file_unreadable"
+    runs = payload.get("runs", [])
+    if not isinstance(runs, list):
+        return False, "runs_list_invalid"
+
+    valid_t1: dict[str, dict[str, Any]] = {}
+    for rec in runs:
+        if not isinstance(rec, dict) or rec.get("task_id") != "T1":
+            continue
+        arm = rec.get("arm")
+        if arm not in ("without_cockpit", "with_cockpit"):
+            continue
+        if (
+            rec.get("protocol_version") == PROTOCOL_VERSION
+            and rec.get("base_sha") == BASE_SHA
+            and rec.get("model") == FROZEN_MODEL
+            and rec.get("run_status") == "completed"
+            and rec.get("scope_valid") is True
+            and rec.get("tokens_source") == "PROVIDER_REPORTED"
+            and rec.get("telemetry_reconciled") is True
+        ):
+            valid_t1[arm] = rec
+
+    missing = [arm for arm in ("without_cockpit", "with_cockpit") if arm not in valid_t1]
+    if missing:
+        return False, "missing_valid_t1_arms:" + ",".join(missing)
+
+    pilot_cost = sum(_record_effective_cost(valid_t1[arm]) for arm in ("without_cockpit", "with_cockpit"))
+    if pilot_cost > max_pilot_cost:
+        return False, f"t1_pilot_cost_exceeded:{round(pilot_cost, 6)}>{max_pilot_cost}"
+    return True, "ok"
+
+
+def _reconcile_round_proxy(
+    proxy_summary_dict: dict[str, Any] | None,
+    parsed: ParsedNdjsonMetrics,
+) -> tuple[bool, list[str]]:
+    if proxy_summary_dict is None:
+        return False, ["missing_proxy_summary"]
+    from benchmarks.h1.diagnostic_proxy import (  # noqa: PLC0415
+        ProxyUsageSummary,
+        reconcile_proxy_vs_ndjson,
+    )
+
+    summary_obj = ProxyUsageSummary(
+        request_count=int(proxy_summary_dict["request_count"]),
+        max_concurrent_requests=int(proxy_summary_dict["max_concurrent_requests"]),
+        status_codes=tuple(int(c) for c in proxy_summary_dict["status_codes"]),
+        prompt_tokens=int(proxy_summary_dict["prompt_tokens"]),
+        completion_tokens=int(proxy_summary_dict["completion_tokens"]),
+        cached_tokens=int(proxy_summary_dict["cached_tokens"]),
+        cache_write_tokens=int(proxy_summary_dict["cache_write_tokens"]),
+        reasoning_tokens=int(proxy_summary_dict["reasoning_tokens"]),
+        cost_usd=proxy_summary_dict["cost_usd"],
+        cost_reported=bool(proxy_summary_dict["cost_reported"]),
+        parse_errors=tuple(str(e) for e in proxy_summary_dict["parse_errors"]),
+    )
+    return reconcile_proxy_vs_ndjson(summary_obj, parsed)
+
+
+def _enforce_inter_run_cooldown(
+    runs_path: Path | None,
+    cooldown_seconds: int,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], datetime] | None = None,
+) -> float | None:
+    """Garante pausa inter-execução em relação ao último ``finished_at`` válido em ``runs.json``."""
+    if runs_path is None or not runs_path.is_file() or cooldown_seconds <= 0:
+        return None
+    try:
+        payload = json.loads(runs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    runs = payload.get("runs", [])
+    if not isinstance(runs, list):
+        return None
+
+    last_finished_raw: str | None = None
+    for rec in reversed(runs):
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("run_status") in ("startup_error", "budget_cap_reached", "pilot_gate_blocked"):
+            continue
+        fin = rec.get("finished_at")
+        if isinstance(fin, str) and fin.strip():
+            last_finished_raw = fin.strip()
+            break
+    if last_finished_raw is None:
+        return None
+
+    last_finished = datetime.fromisoformat(last_finished_raw)
+    if last_finished.tzinfo is None:
+        last_finished = last_finished.replace(tzinfo=UTC)
+    now = now_fn() if now_fn is not None else datetime.now(UTC)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
+
+    elapsed = (now - last_finished).total_seconds()
+    if 0.0 <= elapsed < cooldown_seconds:
+        sleep_fn(cooldown_seconds - elapsed)
+        return round(float(cooldown_seconds), 3)
+    return round(elapsed, 3)
+
+
 def execute_single_run(
     *,
     repo_root: Path,
@@ -878,8 +1346,14 @@ def execute_single_run(
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
     human_sec: float | None = None,
     runs_path: Path | None = None,
+    max_cost_per_run: float = MAX_COST_PER_RUN_USD,
+    max_total_cost: float = MAX_TOTAL_COST_USD,
+    cooldown_seconds: int = INTER_RUN_COOLDOWN_SECONDS,
+    require_t1_pilot: bool = True,
+    max_pilot_cost: float = T1_PILOT_MAX_COST_USD,
+    _sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Executa uma corrida isolada em %TEMP% com até MAX_REWORK_ROUNDS rodadas e limpeza garantida."""
+    """Executa uma corrida isolada em ``%TEMP%`` com até ``MAX_REWORK_ROUNDS`` e limpeza garantida."""
     run_id = f"run_{uuid.uuid4().hex[:12]}"
     started_at = _utc_now_iso()
     runs_root = Path(tempfile.gettempdir()) / "h1-runs"
@@ -887,6 +1361,7 @@ def execute_single_run(
     suffix = "com" if arm == "with_cockpit" else "sem"
     ws = runs_root / f"{task_id}-{suffix}-{run_id}"
     xdg = runs_root / f"{task_id}-{suffix}-xdg-{run_id}"
+    verifier_dir = runs_root / f"{task_id}-{suffix}-verifier-{run_id}"
     db_copy = runs_root / f"{task_id}-{suffix}-cockpit-{run_id}.db"
 
     prompt_path = repo_root / "benchmarks" / "h1" / "tasks" / task_id / "prompt.md"
@@ -899,6 +1374,8 @@ def execute_single_run(
     db_meta: dict[str, Any] = {}
     total_in = total_cr = total_cw = total_out = total_reas = total_steps = 0
     total_cost = 0.0
+    total_proxy_cost = 0.0
+    any_proxy_cost_seen = False
     total_agent_sec = 0.0
     tokens_source: Literal["PROVIDER_REPORTED", "UNAVAILABLE"] = "PROVIDER_REPORTED"
     cost_source: Literal["PROVIDER_REPORTED", "UNAVAILABLE"] = "PROVIDER_REPORTED"
@@ -914,94 +1391,190 @@ def execute_single_run(
     error_detail = ""
     cleanup_verified = True
     cleanup_error = ""
+    post_stop_hang_any = False
+    telemetry_reconciled = True
+    telemetry_reconciliation_errors: list[str] = []
+    proxy_summaries: list[dict[str, Any]] = []
+    observed_cooldown_sec: float | None = None
+
+    prior_total_cost = _sum_existing_runs_cost(runs_path)
 
     record: dict[str, Any] | None = None
     try:
-        _prepare_clean_workspace(repo_root, ws)
-        xdg.mkdir(parents=True, exist_ok=True)
-        baseline = _snapshot_workspace_files(ws)
-
-        context_prefix = ""
-        if arm == "with_cockpit":
-            context_prefix, compile_sec, db_meta = _compile_cockpit_context(
-                repo_root=repo_root,
-                workspace_dir=ws,
-                db_copy=db_copy,
-                project_id=DEFAULT_PROJECT_ID,
+        if task_id != "T1" and require_t1_pilot:
+            pilot_ok, pilot_reason = _check_t1_pilot_gate(
+                runs_path, max_pilot_cost=max_pilot_cost
             )
-
-        base_prompt = prompt_path.read_text(encoding="utf-8")
-        full_prompt = (
-            f"{context_prefix}\n\n---\n\n{base_prompt}" if context_prefix else base_prompt
-        )
-        last_feedback = ""
-
-        for round_idx in range(MAX_REWORK_ROUNDS + 1):
-            prompt_to_send = (
-                full_prompt
-                if round_idx == 0
-                else f"{full_prompt}\n\n## Falhas anteriores (corrija):\n{last_feedback}"
-            )
-            proc = _run_opencode_agent(
-                workspace_dir=ws,
-                xdg_dir=xdg,
-                prompt_text=prompt_to_send,
-                model=model,
-                timeout_seconds=timeout_seconds,
-                round_idx=round_idx,
-            )
-            total_agent_sec += proc.elapsed_sec
-
-            parsed = parse_multistep_ndjson(proc.stdout)
-            if parsed.tokens_source != "PROVIDER_REPORTED" or parsed.actual_tokens is None:
+            if not pilot_ok:
+                run_status = "pilot_gate_blocked"
+                succeeded = False
                 tokens_source = "UNAVAILABLE"
                 cost_source = "UNAVAILABLE"
-            else:
-                total_in += parsed.input_uncached or 0
-                total_cr += parsed.cache_read or 0
-                total_cw += parsed.cache_write or 0
-                total_out += parsed.output or 0
-                total_reas += parsed.reasoning or 0
-                total_steps += parsed.step_count
-                if parsed.cost_source == "PROVIDER_REPORTED" and parsed.cost_usd is not None:
-                    total_cost += parsed.cost_usd
-                else:
+                telemetry_reconciled = False
+                error_detail = f"t1_pilot_gate_blocked:{pilot_reason}"
+        if run_status != "pilot_gate_blocked" and prior_total_cost >= max_total_cost:
+            run_status = "budget_cap_reached"
+            succeeded = False
+            tokens_source = "UNAVAILABLE"
+            cost_source = "UNAVAILABLE"
+            telemetry_reconciled = False
+            error_detail = (
+                f"max_total_cost_reached:{round(prior_total_cost, 6)}>={max_total_cost}"
+            )
+        elif run_status != "pilot_gate_blocked":
+            observed_cooldown_sec = _enforce_inter_run_cooldown(
+                runs_path, cooldown_seconds, sleep_fn=_sleep_fn
+            )
+            _prepare_clean_workspace(repo_root, ws)
+            xdg.mkdir(parents=True, exist_ok=True)
+            verifier_dir.mkdir(parents=True, exist_ok=True)
+            baseline = _snapshot_workspace_files(ws)
+
+            context_prefix = ""
+            if arm == "with_cockpit":
+                context_prefix, compile_sec, db_meta = _compile_cockpit_context(
+                    repo_root=repo_root,
+                    workspace_dir=ws,
+                    db_copy=db_copy,
+                )
+
+            base_prompt = prompt_path.read_text(encoding="utf-8")
+            full_prompt = (
+                f"{context_prefix}\n\n---\n\n{base_prompt}" if context_prefix else base_prompt
+            )
+            last_feedback = ""
+
+            for round_idx in range(MAX_REWORK_ROUNDS + 1):
+                effective_run_cost = max(total_cost, total_proxy_cost)
+                if effective_run_cost >= max_cost_per_run:
+                    run_status = "budget_cap_reached"
+                    succeeded = False
+                    error_detail = (
+                        f"max_cost_per_run_reached:{round(effective_run_cost, 6)}>={max_cost_per_run}"
+                    )
+                    rework_rounds = round_idx
+                    break
+                if (prior_total_cost + effective_run_cost) >= max_total_cost:
+                    run_status = "budget_cap_reached"
+                    succeeded = False
+                    error_detail = (
+                        f"max_total_cost_reached:{round(prior_total_cost + effective_run_cost, 6)}>={max_total_cost}"
+                    )
+                    rework_rounds = round_idx
+                    break
+
+                remaining_budget = max(
+                    0.0,
+                    min(
+                        max_cost_per_run - effective_run_cost,
+                        max_total_cost - prior_total_cost - effective_run_cost,
+                    ),
+                )
+                prompt_to_send = (
+                    full_prompt
+                    if round_idx == 0
+                    else f"{full_prompt}\n\n## Falhas anteriores (corrija):\n{last_feedback}"
+                )
+                proc = _run_opencode_agent(
+                    repo_root=repo_root,
+                    workspace_dir=ws,
+                    xdg_dir=xdg,
+                    prompt_text=prompt_to_send,
+                    model=model,
+                    timeout_seconds=timeout_seconds,
+                    task_id=task_id,
+                    arm=arm,
+                    round_idx=round_idx,
+                    max_spend_usd=remaining_budget,
+                )
+                total_agent_sec += proc.elapsed_sec
+                if proc.post_stop_hang:
+                    post_stop_hang_any = True
+                if proc.proxy_summary is not None:
+                    proxy_summaries.append(proc.proxy_summary)
+                    p_cost = proc.proxy_summary.get("cost_usd")
+                    if _is_strict_non_neg_number(p_cost):
+                        total_proxy_cost += float(p_cost)
+                        any_proxy_cost_seen = True
+
+                parsed = parse_multistep_ndjson(proc.stdout)
+                if parsed.tokens_source != "PROVIDER_REPORTED" or parsed.actual_tokens is None:
+                    tokens_source = "UNAVAILABLE"
                     cost_source = "UNAVAILABLE"
+                    telemetry_reconciled = False
+                    telemetry_reconciliation_errors.append(
+                        f"round_{round_idx}:ndjson:{parsed.error_reason}"
+                    )
+                else:
+                    total_in += parsed.input_uncached or 0
+                    total_cr += parsed.cache_read or 0
+                    total_cw += parsed.cache_write or 0
+                    total_out += parsed.output or 0
+                    total_reas += parsed.reasoning or 0
+                    total_steps += parsed.step_count
+                    if parsed.cost_source == "PROVIDER_REPORTED" and parsed.cost_usd is not None:
+                        total_cost += parsed.cost_usd
+                    else:
+                        cost_source = "UNAVAILABLE"
 
-            scope_ok, unauth, mod_targets, diff_sha256 = check_workspace_scope(
-                baseline=baseline,
-                workspace_dir=ws,
-                allowed_targets=TASK_SPECS[task_id]["targets"],
-            )
-            unauthorized_files = unauth
-            modified_targets = mod_targets
-            if not scope_ok:
-                scope_valid = False
-                run_status = "scope_violation"
-                succeeded = False
-                error_detail = f"unauthorized_files={','.join(unauth)}"
-                rework_rounds = round_idx
-                break
+                    rec_ok, rec_errs = _reconcile_round_proxy(proc.proxy_summary, parsed)
+                    if not rec_ok:
+                        telemetry_reconciled = False
+                        telemetry_reconciliation_errors.extend(
+                            f"round_{round_idx}:{e}" for e in rec_errs
+                        )
 
-            if proc.status != "completed":
-                run_status = proc.status
-                succeeded = False
-                error_detail = proc.error_message
-                rework_rounds = round_idx
-                break
+                scope_ok, unauth, mod_targets, diff_sha256 = check_workspace_scope(
+                    baseline=baseline,
+                    workspace_dir=ws,
+                    allowed_targets=TASK_SPECS[task_id]["targets"],
+                )
+                unauthorized_files = unauth
+                modified_targets = mod_targets
+                if not scope_ok:
+                    scope_valid = False
+                    run_status = "scope_violation"
+                    succeeded = False
+                    error_detail = f"unauthorized_files={','.join(unauth)}"
+                    rework_rounds = round_idx
+                    break
 
-            ok, feedback, pytest_rc, ruff_rc = _verify_workspace(
-                repo_root=repo_root,
-                workspace_dir=ws,
-                task_id=task_id,
-            )
-            if ok:
-                succeeded = True
-                run_status = "completed"
-                rework_rounds = round_idx
-                break
-            rework_rounds = round_idx + 1
-            last_feedback = feedback
+                if proc.status != "completed":
+                    run_status = proc.status
+                    succeeded = False
+                    error_detail = proc.error_message
+                    rework_rounds = round_idx
+                    break
+
+                ok, feedback, pytest_rc, ruff_rc = _verify_workspace(
+                    repo_root=repo_root,
+                    workspace_dir=ws,
+                    verifier_dir=verifier_dir,
+                    task_id=task_id,
+                )
+
+                post_scope_ok, post_unauth, post_mod, diff_sha256 = check_workspace_scope(
+                    baseline=baseline,
+                    workspace_dir=ws,
+                    allowed_targets=TASK_SPECS[task_id]["targets"],
+                )
+                modified_targets = post_mod
+                if not post_scope_ok:
+                    scope_valid = False
+                    unauthorized_files = post_unauth
+                    run_status = "scope_violation"
+                    succeeded = False
+                    error_detail = f"post_verify_unauthorized_files={','.join(post_unauth)}"
+                    rework_rounds = round_idx
+                    break
+
+                if ok:
+                    succeeded = True
+                    run_status = "completed"
+                    rework_rounds = round_idx
+                    break
+                rework_rounds = round_idx + 1
+                last_feedback = feedback
 
     except KeyboardInterrupt:
         run_status = "interrupted"
@@ -1011,9 +1584,13 @@ def execute_single_run(
     except Exception as exc:  # noqa: BLE001
         run_status = "startup_error"
         succeeded = False
+        if total_steps == 0:
+            tokens_source = "UNAVAILABLE"
+            cost_source = "UNAVAILABLE"
+            telemetry_reconciled = False
         error_detail = sanitize_text(f"{type(exc).__name__}: {exc}")
     finally:
-        cleanup_verified, cleanup_error = _cleanup_paths(ws, xdg, db_copy)
+        cleanup_verified, cleanup_error = _cleanup_paths(ws, xdg, verifier_dir, db_copy)
         actual_tokens = (
             total_in + total_cw + total_out + total_reas
             if tokens_source == "PROVIDER_REPORTED"
@@ -1021,6 +1598,7 @@ def execute_single_run(
         )
         record = {
             "run_id": run_id,
+            "protocol_version": PROTOCOL_VERSION,
             "task_id": task_id,
             "arm": arm,
             "effective_order": effective_order,
@@ -1036,6 +1614,13 @@ def execute_single_run(
             "rework_rounds": min(rework_rounds, MAX_REWORK_ROUNDS),
             "tokens_source": tokens_source,
             "cost_source": cost_source,
+            "telemetry_reconciled": telemetry_reconciled,
+            "telemetry_reconciliation_errors": telemetry_reconciliation_errors,
+            "proxy_summary": proxy_summaries[-1] if proxy_summaries else None,
+            "proxy_summaries": proxy_summaries,
+            "post_stop_hang": post_stop_hang_any,
+            "inter_run_cooldown_sec": cooldown_seconds,
+            "observed_cooldown_sec": observed_cooldown_sec,
             "input_uncached": total_in if tokens_source == "PROVIDER_REPORTED" else None,
             "cache_read": total_cr if tokens_source == "PROVIDER_REPORTED" else None,
             "cache_write": total_cw if tokens_source == "PROVIDER_REPORTED" else None,
@@ -1050,6 +1635,8 @@ def execute_single_run(
                 if tokens_source == "PROVIDER_REPORTED" and cost_source == "PROVIDER_REPORTED"
                 else None
             ),
+            "proxy_cost_usd": round(total_proxy_cost, 8) if any_proxy_cost_seen else None,
+            "effective_cost_usd": round(max(total_cost, total_proxy_cost), 8),
             "step_count": total_steps,
             "human_sec": round(human_sec, 3) if human_sec is not None else None,
             "human_sec_measured": human_sec is not None,
@@ -1077,12 +1664,30 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Runner isolado e relatório do Experimento H1.")
     parser.add_argument("--runs-file", default="benchmarks/h1/runs.json")
     parser.add_argument("--report", action="store_true")
+    parser.add_argument("--print-compiled-context", action="store_true")
     parser.add_argument("--task", choices=sorted(TASK_SPECS.keys()))
     parser.add_argument("--arm", choices=["without_cockpit", "with_cockpit"])
     parser.add_argument("--human-sec", type=float, default=None)
+    parser.add_argument("--cooldown-sec", type=int, default=INTER_RUN_COOLDOWN_SECONDS)
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parents[2]
+
+    if args.print_compiled_context:
+        from benchmarks.h1.seed_f7b71d94 import build_and_compile_clean_f7b71d94_context  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory(prefix="h1-preview-ctx-") as tmp_dir:
+            db_copy = Path(tmp_dir) / "seed_preview.db"
+            rendered_md, elapsed, db_meta = build_and_compile_clean_f7b71d94_context(
+                repo_root=repo_root,
+                db_copy=db_copy,
+            )
+        print(json.dumps({"compile_sec": elapsed, "db_meta": db_meta}, indent=2, ensure_ascii=False))
+        print("\n--- COMPILED_MARKDOWN_BEGIN ---")
+        print(rendered_md, end="")
+        print("--- COMPILED_MARKDOWN_END ---")
+        return 0
+
     runs_path = (repo_root / args.runs_file).resolve()
     payload = json.loads(runs_path.read_text(encoding="utf-8"))
 
@@ -1098,6 +1703,7 @@ def main(argv: list[str] | None = None) -> int:
             arm=args.arm,
             human_sec=args.human_sec,
             runs_path=runs_path,
+            cooldown_seconds=args.cooldown_sec,
         )
         print(json.dumps(record, indent=2, ensure_ascii=False))
         return 0 if record["task_succeeded"] else 1

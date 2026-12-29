@@ -10,7 +10,7 @@ Altere `src/cockpit/services/planner.py` e `src/cockpit/services/compiler.py`.
    - Ordena lexicograficamente as `step_key` dentro de cada onda para garantir determinismo total.
 2. Em `src/cockpit/services/compiler.py`, implemente `estimate_plan_steps_token_footprint(steps: Sequence[PlannedStepSpec], estimator: TokenEstimator | None = None) -> dict[str, Any]`:
    - Usa `CharDiv4Estimator()` quando `estimator` for `None`.
-   - Retorna `{"step_count": len(steps), "estimated_tokens": total, "per_step": {step.step_key: tokens, ...}}`, onde cada etapa tem seus tokens estimados de forma determinística a partir de `title`, `objective`, `write_scope` e `done_criteria`.
+   - Retorna `{"step_count": len(steps), "estimated_tokens": total, "per_step": {step.step_key: tokens, ...}}`, onde cada etapa tem seus tokens estimados de forma determinística a partir de `step_key`, `objective`, `allowed_write_paths` e `acceptance_criteria`.
 
 ## Critérios de aceitação
 - Todos os testes existentes em `tests/test_controlled_planning.py` e `tests/test_compiler_v03.py` devem continuar passando.

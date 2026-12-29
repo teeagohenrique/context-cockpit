@@ -1,10 +1,14 @@
 {
   "experiment": "H1",
-  "protocol_version": "h1-v1.3",
+  "protocol_version": "h1-v1.5",
   "base_sha": "f7b71d94c670dc3b573e82058273bfbb2a4a41eb",
   "model": "openrouter/anthropic/claude-sonnet-5.6",
   "mcp_enabled": false,
   "formula": "actual_tokens = input_uncached + cache_write + output + reasoning",
   "max_rework_rounds": 2,
+  "max_cost_per_run_usd": 0.6,
+  "max_total_cost_usd": 5.0,
+  "t1_pilot_max_cost_usd": 0.8,
+  "inter_run_cooldown_seconds": 360,
   "runs": []
 }
