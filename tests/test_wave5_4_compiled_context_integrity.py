@@ -9,12 +9,19 @@ import pytest
 from fastapi.testclient import TestClient
 
 from cockpit.api.app import create_app
-from cockpit.domain.enums import LifecycleState, PackageFormat, RouteType, StageStatus
+from cockpit.domain.enums import (
+    LifecycleState,
+    PackageFormat,
+    RouteType,
+    StageStatus,
+)
 from cockpit.domain.models import Decision, Project, Stage
-from cockpit.domain.security import compute_content_hash
-from cockpit.export.renderer import render_package_markdown
+from cockpit.domain.security import canonical_json, compute_content_hash
+from cockpit.export.renderer import _hash_snapshot_core, render_package_markdown
 from cockpit.repositories.database import Database
 from cockpit.repositories.store import CockpitRepository
+from cockpit.retrieval.ast_retriever import RetrievalScope, retrieve_python_ast_context
+from cockpit.retrieval.task_signals import extract_task_signals
 from cockpit.services.agent_gateway import (
     AgentProposalRequest,
     AgentProposalResult,
@@ -290,10 +297,12 @@ def test_divergent_external_compiled_context_rejected_fail_closed_before_egress_
         )
     assert adapter.calls == []
 
-    # Selo não pode ter sido consumido pelo bloqueio prévio de integridade
+    # Selo e proposal_attempts não podem ter sido consumidos/persistidos pelo bloqueio prévio de integridade
     with db.transaction() as conn:
         decisions = conn.execute("SELECT COUNT(*) FROM egress_decisions").fetchone()[0]
+        attempts = conn.execute("SELECT COUNT(*) FROM proposal_attempts").fetchone()[0]
     assert decisions == 0
+    assert attempts == 0
 
     # Na API HTTP, EnvelopeIntegrityError deve retornar 409 Conflict sem chamar o adaptador
     app = create_app(fx["db_path"], session_secret="s", bootstrap_code="b-int")  # type: ignore[arg-type]
@@ -334,16 +343,10 @@ def test_tampered_snapshot_and_hash_mismatches_rejected_before_adapter(tmp_path:
         svc1.generate_and_evaluate_proposal(fx1["env"].id, model="local-model")  # type: ignore[attr-defined]
     assert ad1.calls == []
 
-    # 2. Snapshot malformado (sem chaves obrigatórias) -> EnvelopeIntegrityError (nunca KeyError cru)
+    # 2. Divergência de packages.content_hash vs snapshot.content_hash
     fx2 = _seed_bound_package_scenario(tmp_path / "c2")
     db2: Database = fx2["db"]  # type: ignore[assignment]
     pkg2 = fx2["pkg"]
-    with db2.transaction() as conn:
-        conn.execute(
-            "UPDATE packages SET content_hash = 'sha256:' || substr(content_hash, 8) WHERE id = ?",
-            (pkg2.id,),  # type: ignore[attr-defined]
-        )
-    # Atualiza apenas content_hash de packages para divergir de snapshot.content_hash
     with db2.transaction() as conn:
         conn.execute(
             "UPDATE packages SET content_hash = 'sha256:0000000000000000000000000000000000000000000000000000000000000000' WHERE id = ?",
@@ -436,3 +439,142 @@ def test_cross_project_and_unapproved_package_rejected_before_adapter(tmp_path: 
     with pytest.raises(EnvelopeIntegrityError, match="não está em status APPROVED"):
         svc.generate_and_evaluate_proposal(fx["env"].id, model="local-model")  # type: ignore[attr-defined]
     assert ad.calls == []
+
+
+def test_malformed_snapshot_passing_hash_fails_closed_at_canonical_render(tmp_path: Path) -> None:
+    fx = _seed_bound_package_scenario(tmp_path)
+    db: Database = fx["db"]  # type: ignore[assignment]
+    pkg = fx["pkg"]
+    env = fx["env"]
+
+    malformed_snap = dict(pkg.snapshot)  # type: ignore[attr-defined]
+    malformed_snap.pop("project", None)
+    new_hash = _hash_snapshot_core(malformed_snap)
+    malformed_snap["content_hash"] = new_hash
+
+    updated_env = env.model_copy(update={"context_hash": new_hash})  # type: ignore[attr-defined]
+    updated_env = updated_env.model_copy(update={"envelope_hash": updated_env.compute_envelope_hash()})
+
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE packages SET snapshot_json = ?, content_hash = ? WHERE id = ?",
+            (json.dumps(malformed_snap), new_hash, pkg.id),  # type: ignore[attr-defined]
+        )
+        conn.execute(
+            "UPDATE mission_envelopes SET contract_json = ?, envelope_hash = ? WHERE id = ?",
+            (canonical_json(updated_env.contract_payload()), updated_env.envelope_hash, env.id),  # type: ignore[attr-defined]
+        )
+
+    ad = _SpyProposalAdapter()
+    svc = AgentProposalService(fx["repo"], ad, allow_unverified_test_adapter=True)  # type: ignore[arg-type]
+    with pytest.raises(EnvelopeIntegrityError, match="falhou na renderização canônica"):
+        svc.generate_and_evaluate_proposal(env.id, model="local-model")  # type: ignore[attr-defined]
+    assert ad.calls == []
+    with db.transaction() as conn:
+        attempts = conn.execute("SELECT COUNT(*) FROM proposal_attempts").fetchone()[0]
+    assert attempts == 0
+
+
+def test_v2_real_layout_with_recoverable_pointers_ignores_poisoned_markdown(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "repo"
+    (repo_dir / "src").mkdir(parents=True)
+    small_body = "def greet():\n    return 'ok'\n"
+    big_body = "def huge():\n    return '" + ("x" * 2000) + "'\n"
+    (repo_dir / "src" / "app.py").write_text(small_body, encoding="utf-8")
+    (repo_dir / "src" / "huge.py").write_text(big_body, encoding="utf-8")
+
+    db_path = tmp_path / "v2_layout.db"
+    db = Database(db_path)
+    repo = CockpitRepository(db)
+    project = repo.create_project(
+        Project(name="ProjV2", north_star="Layout V2 real", source_root=str(repo_dir))
+    )
+    stage = repo.create_stage(
+        Stage(
+            project_id=project.id,
+            title="Etapa V2",
+            objective="Testar layout V2 com ponteiros recuperáveis",
+            status=StageStatus.ACTIVE,
+        )
+    )
+    decision = repo.create_decision(
+        Decision(
+            project_id=project.id,
+            stage_id=stage.id,
+            statement="Autorizar pacote V2",
+            rationale="Teste V2",
+            author="lead",
+            lifecycle_state=LifecycleState.APPROVED,
+        )
+    )
+    ast_res = retrieve_python_ast_context(
+        repo_root=repo_dir,
+        signals=extract_task_signals("`greet` `huge` src/app.py src/huge.py"),
+        scope=RetrievalScope(allowed_read_paths=("src",)),
+    )
+    assert len(ast_res.candidates) >= 2
+
+    gov = GovernanceService(repo, ContextCompiler(repo))
+    approved = gov.approve_and_freeze_package(
+        stage_id=stage.id,
+        route=RouteType.FOCUS,
+        budget_limit=270,
+        actor="lead",
+        rationale="Pacote V2 com evidência externa e ponteiro recuperável",
+        external_candidates=ast_res.candidates,
+        package_format=PackageFormat.V2,
+    )
+    assert approved.data is not None
+    pkg = approved.data
+    assert pkg.snapshot.get("external_evidence") or pkg.snapshot.get("recoverable_pointers")
+
+    env_svc = MissionEnvelopeService(repo)
+    env = env_svc.create_envelope(
+        project_id=project.id,
+        goal_id="g_v2",
+        base_ref="0" * 40,
+        objective="Propor em layout V2",
+        package_id=pkg.id,
+        context_hash=pkg.content_hash,
+        decision_ids=[decision.id],
+        allowed_write_paths=["src/app.py"],
+        acceptance_criteria=["ok"],
+        execution_policy_id="local_only",
+    )
+    env = env_svc.validate_envelope(env.id, actor="planner")
+
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE packages SET markdown_render = 'ENVENENADO_V2' WHERE id = ?",
+            (pkg.id,),
+        )
+
+    canonical_v2 = render_package_markdown(pkg.snapshot)
+    assert "## Metadados do Pacote" in canonical_v2
+    assert "## Índice de Itens Omitidos Recuperáveis" in canonical_v2
+
+    ad = _SpyProposalAdapter()
+    svc = AgentProposalService(repo, ad, allow_unverified_test_adapter=True)
+    res = svc.generate_and_evaluate_proposal(env.id, model="local-model")
+    assert res.proposal_valid is True
+    assert len(ad.calls) == 1
+    assert ad.calls[0].compiled_context == canonical_v2
+    assert "ENVENENADO_V2" not in ad.calls[0].compiled_context
+    assert "## Metadados do Pacote" in ad.calls[0].compiled_context
+    assert "## Índice de Itens Omitidos Recuperáveis" in ad.calls[0].compiled_context
+
+
+def test_build_compiled_context_retry_branch_enforces_sha256_match(tmp_path: Path) -> None:
+    fx = _seed_bound_package_scenario(tmp_path)
+    env = fx["env"]
+    retry_text = "# Contexto de retry com FAILURE_DELTA\n"
+    retry_sha = compute_content_hash(retry_text).removeprefix("sha256:")
+    retry_env = env.model_copy(update={"retry_context_sha256": retry_sha})  # type: ignore[attr-defined]
+    retry_env = retry_env.model_copy(update={"envelope_hash": retry_env.compute_envelope_hash()})
+
+    svc = AgentProposalService(fx["repo"], _SpyProposalAdapter(), allow_unverified_test_adapter=True)  # type: ignore[arg-type]
+    assert svc._build_compiled_context(retry_env, retry_text) == retry_text
+    with pytest.raises(EnvelopeIntegrityError, match="diverge de retry_context_sha256"):
+        svc._build_compiled_context(retry_env, "# Contexto de retry adulterado\n")
+    with pytest.raises(EnvelopeIntegrityError, match="exige compiled_context não vazio"):
+        svc._build_compiled_context(retry_env, None)

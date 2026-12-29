@@ -302,14 +302,19 @@ class AgentProposalService:
         bound_pkg = validate_bound_package_integrity(self.repo, envelope)
         if bound_pkg is not None:
             if envelope.retry_context_sha256 is not None:
-                if compiled_context is not None and compiled_context.strip():
-                    return compiled_context
-                raise EnvelopeIntegrityError(
-                    f"Envelope de retry {envelope.id} exige compiled_context não vazio correspondente a retry_context_sha256."
-                )
+                if compiled_context is None or not compiled_context.strip():
+                    raise EnvelopeIntegrityError(
+                        f"Envelope de retry {envelope.id} exige compiled_context não vazio correspondente a retry_context_sha256."
+                    )
+                actual_ctx_sha = hashlib.sha256(compiled_context.encode("utf-8")).hexdigest()
+                if actual_ctx_sha != envelope.retry_context_sha256:
+                    raise EnvelopeIntegrityError(
+                        f"compiled_context SHA-256 ({actual_ctx_sha}) diverge de retry_context_sha256 ({envelope.retry_context_sha256})."
+                    )
+                return compiled_context
             try:
                 canonical_markdown = render_package_markdown(bound_pkg.snapshot)
-            except (KeyError, TypeError, ValueError) as exc:
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
                 raise EnvelopeIntegrityError(
                     f"Snapshot do pacote vinculado {bound_pkg.id!r} falhou na renderização canônica."
                 ) from exc
