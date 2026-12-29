@@ -2,6 +2,8 @@
 
 ## Escopo
 Altere `src/cockpit/services/observability_correlation.py`, `src/cockpit/services/observability_summary.py` e `src/cockpit/api/evolution_routes.py` (conforme necessário para expor os campos na rota `/api/projects/{project_id}/observability`).
+- Proibido criar, modificar ou remover qualquer arquivo fora dos arquivos-alvo listados acima (não criar arquivos de teste novos no workspace).
+- Não execute a suíte completa de testes do repositório (se rodar testes, restrinja apenas aos testes do subsistema listados nos critérios de aceitação).
 
 ## Requisitos
 1. Em `observability_correlation.py` (re-exportado ou importado em `observability_summary.py`), implemente `compute_effective_input_tokens(tokens_in: int | None, tokens_cache_read: int | None, tokens_cache_write: int | None) -> int | None`:

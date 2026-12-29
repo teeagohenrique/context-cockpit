@@ -2,6 +2,8 @@
 
 ## Escopo
 Altere `src/cockpit/ingestion/skill_resources.py`, `src/cockpit/services/skill_resource_governance.py` e `src/cockpit/api/app.py`.
+- Proibido criar, modificar ou remover qualquer arquivo fora dos arquivos-alvo listados acima (não criar arquivos de teste novos no workspace).
+- Não execute a suíte completa de testes do repositório (se rodar testes, restrinja apenas aos testes do subsistema listados nos critérios de aceitação).
 
 ## Requisitos
 1. Em `src/cockpit/ingestion/skill_resources.py`, implemente `summarize_discovered_resources(resources: Sequence[DiscoveredSkillResource]) -> dict[str, Any]`:

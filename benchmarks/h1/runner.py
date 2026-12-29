@@ -1,4 +1,4 @@
-"""Runner isolado e avaliador de veredito para o Experimento A/B da H1 (h1-v1.5)."""
+"""Runner isolado e avaliador de veredito para o Experimento A/B da H1 (h1-v1.6)."""
 
 from __future__ import annotations
 
@@ -28,15 +28,17 @@ from pathlib import Path
 from typing import Any, Literal
 
 BASE_SHA = "f7b71d94c670dc3b573e82058273bfbb2a4a41eb"
-PROTOCOL_VERSION = "h1-v1.5"
+PROTOCOL_VERSION = "h1-v1.6"
 FROZEN_MODEL = "openrouter/anthropic/claude-sonnet-5.6"
 MAX_REWORK_ROUNDS = 2
-DEFAULT_TIMEOUT_SECONDS = 300
+DEFAULT_TIMEOUT_SECONDS = 900
 INTER_RUN_COOLDOWN_SECONDS = 360
 MAX_COST_PER_RUN_USD = 0.60
-MAX_TOTAL_COST_USD = 5.00
+MAX_TOTAL_COST_USD = 3.00
 T1_PILOT_MAX_COST_USD = 0.80
 POST_STOP_GRACE_SECONDS = 10.0
+PYTEST_VERIFY_TIMEOUT_SECONDS = 600
+RUFF_VERIFY_TIMEOUT_SECONDS = 60
 
 VerdictType = Literal["GANHO_REAL_COMPROVADO", "FALHA_HONESTA", "INCONCLUSIVO"]
 RunStatusType = Literal[
@@ -49,6 +51,8 @@ RunStatusType = Literal[
     "scope_violation",
     "budget_cap_reached",
     "pilot_gate_blocked",
+    "order_violation",
+    "duplicate_run",
 ]
 
 TASK_SPECS: dict[str, dict[str, Any]] = {
@@ -147,6 +151,11 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _sha256_text_lf(path: Path) -> str:
+    normalized = path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return _sha256_bytes(normalized.encode("utf-8"))
 
 
 def _ensure_main_src_on_sys_path(repo_root: Path) -> None:
@@ -369,6 +378,40 @@ def parse_multistep_ndjson(raw_stdout: str) -> ParsedNdjsonMetrics:
     )
 
 
+def _is_valid_completed_record(rec: Any) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    return (
+        rec.get("protocol_version") == PROTOCOL_VERSION
+        and rec.get("base_sha") == BASE_SHA
+        and rec.get("model") == FROZEN_MODEL
+        and rec.get("run_status") == "completed"
+        and rec.get("scope_valid") is True
+        and rec.get("tokens_source") == "PROVIDER_REPORTED"
+        and rec.get("telemetry_reconciled") is True
+        and isinstance(rec.get("task_succeeded"), bool)
+        and _is_strict_non_neg_int(rec.get("actual_tokens"))
+        and _is_strict_non_neg_int(rec.get("total_tokens_with_cache"))
+        and _is_strict_non_neg_int(rec.get("rework_rounds"))
+    )
+
+
+def _count_valid_pairs(valid_runs: list[dict[str, Any]]) -> int:
+    seen: dict[tuple[str, str], dict[str, Any]] = {}
+    for rec in valid_runs:
+        if not _is_valid_completed_record(rec):
+            continue
+        tid = rec.get("task_id")
+        arm = rec.get("arm")
+        if tid in TASK_SPECS and arm in ("without_cockpit", "with_cockpit"):
+            seen[(tid, arm)] = rec
+    return sum(
+        1
+        for tid in TASK_SPECS
+        if (tid, "without_cockpit") in seen and (tid, "with_cockpit") in seen
+    )
+
+
 def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
     """Valida os 5 pares completos (10 execuções) e calcula o veredito oficial da H1."""
     expected_tasks = set(TASK_SPECS.keys())
@@ -393,16 +436,17 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
             return {
                 "verdict": "INCONCLUSIVO",
                 "reason": "startup_error com consumo parcial/não-zero não pode ser excluído.",
-                "valid_pairs_count": 0,
+                "valid_pairs_count": _count_valid_pairs(valid_runs),
                 "excluded_startup_errors_count": len(excluded_startup_errors),
             }
         valid_runs.append(rec)
 
+    partial_valid_pairs = _count_valid_pairs(valid_runs)
     if len(valid_runs) != 10:
         return {
             "verdict": "INCONCLUSIVO",
             "reason": f"Amostra incompleta: esperadas 10 execuções válidas, recebidas {len(valid_runs)}.",
-            "valid_pairs_count": 0,
+            "valid_pairs_count": partial_valid_pairs,
             "excluded_startup_errors_count": len(excluded_startup_errors),
         }
 
@@ -414,7 +458,7 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
             return {
                 "verdict": "INCONCLUSIVO",
                 "reason": f"Registro com task_id ou arm inválido: ({tid!r}, {arm!r}).",
-                "valid_pairs_count": 0,
+                "valid_pairs_count": partial_valid_pairs,
                 "excluded_startup_errors_count": len(excluded_startup_errors),
             }
         key = (tid, arm)
@@ -422,7 +466,7 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
             return {
                 "verdict": "INCONCLUSIVO",
                 "reason": f"Execução duplicada para o par ({tid}, {arm}).",
-                "valid_pairs_count": 0,
+                "valid_pairs_count": partial_valid_pairs,
                 "excluded_startup_errors_count": len(excluded_startup_errors),
             }
         by_pair[key] = rec
@@ -433,7 +477,7 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"Par ausente para ({tid}, {arm}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
 
@@ -455,77 +499,77 @@ def evaluate_h1_verdict(runs: list[dict[str, Any]]) -> dict[str, Any]:
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"protocol_version divergente ou ausente em ({tid}, {label}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if rec.get("base_sha") != BASE_SHA:
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"base_sha divergente ou ausente em ({tid}, {label}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if rec.get("model") != FROZEN_MODEL:
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"model divergente ou ausente em ({tid}, {label}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if rec.get("tokens_source") != "PROVIDER_REPORTED":
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"Telemetria indisponível ou ausente em ({tid}, {label}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if rec.get("telemetry_reconciled") is not True:
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"telemetry_mismatch em ({tid}, {label}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if rec.get("scope_valid") is not True:
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"Violação de escopo em ({tid}, {label}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if rec.get("run_status") != "completed":
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"Execução não concluída ({rec.get('run_status')}) em ({tid}, {label}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if not isinstance(rec.get("task_succeeded"), bool):
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"task_succeeded inválido/ausente em ({tid}, {label}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if not _is_strict_non_neg_int(rec.get("actual_tokens")):
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"actual_tokens inválido/ausente em ({tid}, {label}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if not _is_strict_non_neg_int(rec.get("total_tokens_with_cache")):
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"total_tokens_with_cache inválido/ausente em ({tid}, {label}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
             if not _is_strict_non_neg_int(rec.get("rework_rounds")):
                 return {
                     "verdict": "INCONCLUSIVO",
                     "reason": f"rework_rounds inválido/ausente em ({tid}, {label}).",
-                    "valid_pairs_count": 0,
+                    "valid_pairs_count": partial_valid_pairs,
                     "excluded_startup_errors_count": len(excluded_startup_errors),
                 }
 
@@ -784,6 +828,7 @@ class AgentProcessResult:
     error_message: str = ""
     post_stop_hang: bool = False
     proxy_summary: dict[str, Any] | None = None
+    stdout_events: tuple[dict[str, Any], ...] = ()
 
 
 def _is_structural_stop_event(line: str) -> bool:
@@ -829,6 +874,9 @@ def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
         proc.wait(timeout=5)
 
 
+_LAST_STDOUT_EVENTS = threading.local()
+
+
 def _run_subprocess_with_tree_kill(
     cmd: list[str],
     *,
@@ -856,6 +904,7 @@ def _run_subprocess_with_tree_kill(
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
     stdout_lines: list[str] = []
+    stdout_events: list[dict[str, Any]] = []
     stderr_lines: list[str] = []
     stop_seen_at: list[float] = []
     stop_lock = threading.Lock()
@@ -865,6 +914,13 @@ def _run_subprocess_with_tree_kill(
         try:
             for line in proc.stdout:
                 stdout_lines.append(line)
+                stdout_events.append(
+                    {
+                        "elapsed_sec": round(time.monotonic() - t0, 3),
+                        "ts": _utc_now_iso(),
+                        "raw": line,
+                    }
+                )
                 if _is_structural_stop_event(line):
                     with stop_lock:
                         if not stop_seen_at:
@@ -914,6 +970,7 @@ def _run_subprocess_with_tree_kill(
     out_str = "".join(stdout_lines)
     err_str = "".join(stderr_lines)
     final_rc = proc.poll()
+    _LAST_STDOUT_EVENTS.events = stdout_events
 
     if timed_out:
         return "timeout", final_rc, out_str, err_str, elapsed, False
@@ -944,7 +1001,16 @@ def _run_opencode_agent(
         DiagnosticOpenRouterProxy,
     )
 
-    for sub in ("data/opencode", "config/opencode", "cache", "state", "tmp", "localappdata"):
+    for sub in (
+        "data/opencode",
+        "config/opencode",
+        "cache",
+        "state",
+        "tmp",
+        "localappdata",
+        "AppData/Local",
+        "AppData/Roaming",
+    ):
         (xdg_dir / sub).mkdir(parents=True, exist_ok=True)
 
     cred_key, cred_val = _resolve_provider_credential(repo_root, model)
@@ -963,7 +1029,9 @@ def _run_opencode_agent(
         {
             "USERPROFILE": str(xdg_dir),
             "HOME": str(xdg_dir),
+            "APPDATA": str(xdg_dir / "AppData" / "Roaming"),
             "LOCALAPPDATA": str(xdg_dir / "localappdata"),
+            "PSModuleAnalysisCachePath": str(xdg_dir / "localappdata" / "ps_module_analysis_cache"),
             "XDG_DATA_HOME": str(xdg_dir / "data"),
             "XDG_CONFIG_HOME": str(xdg_dir / "config"),
             "XDG_CACHE_HOME": str(xdg_dir / "cache"),
@@ -1026,6 +1094,7 @@ def _run_opencode_agent(
             "Execute the task described in the attached file in this workspace.",
         ]
 
+        _LAST_STDOUT_EVENTS.events = ()
         try:
             status, rc, stdout, stderr, elapsed, post_stop_hang = _run_subprocess_with_tree_kill(
                 cmd,
@@ -1044,6 +1113,8 @@ def _run_opencode_agent(
                 error_message=sanitize_text(f"{type(exc).__name__}: {exc}"),
                 proxy_summary=proxy.summary().to_dict() if proxy is not None else None,
             )
+        captured_events = tuple(getattr(_LAST_STDOUT_EVENTS, "events", ()) or ())
+        _LAST_STDOUT_EVENTS.events = ()
 
         err_msg = ""
         if status == "timeout":
@@ -1062,10 +1133,46 @@ def _run_opencode_agent(
             error_message=err_msg,
             post_stop_hang=post_stop_hang,
             proxy_summary=proxy.summary().to_dict() if proxy is not None else None,
+            stdout_events=captured_events,
         )
     finally:
         if proxy is not None:
             proxy.stop()
+
+
+def _run_verify_tool_with_timeout(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_seconds: int,
+    timeout_label: str,
+) -> tuple[int, str, str]:
+    """Executa ferramenta de verificação com timeout e tree-kill garantido."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout_seconds)
+        return int(proc.returncode or 0), out or "", err or ""
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(proc)
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            out, err = proc.communicate(timeout=2)
+        return -1, "", f"{timeout_label}_after_{timeout_seconds}s"
 
 
 def _verify_workspace(
@@ -1074,11 +1181,14 @@ def _verify_workspace(
     workspace_dir: Path,
     verifier_dir: Path,
     task_id: str,
+    pytest_timeout_seconds: int = PYTEST_VERIFY_TIMEOUT_SECONDS,
+    ruff_timeout_seconds: int = RUFF_VERIFY_TIMEOUT_SECONDS,
 ) -> tuple[bool, str, int, int]:
     """Executa ``pytest`` e ``ruff`` com env por allowlist e oráculo isolado fora do workspace."""
     spec = TASK_SPECS[task_id]
     oracle_src = repo_root / "benchmarks" / "h1" / "tasks" / task_id / "test_oracle.py"
-    verifier_dir.mkdir(parents=True, exist_ok=True)
+    for sub in ("appdata", "localappdata"):
+        (verifier_dir / sub).mkdir(parents=True, exist_ok=True)
     isolated_oracle = verifier_dir / "test_oracle.py"
     shutil.copy2(oracle_src, isolated_oracle)
     oracle_sha_before = _sha256_file(isolated_oracle)
@@ -1096,6 +1206,9 @@ def _verify_workspace(
             "TMP": str(verifier_dir),
             "USERPROFILE": str(verifier_dir),
             "HOME": str(verifier_dir),
+            "APPDATA": str(verifier_dir / "appdata"),
+            "LOCALAPPDATA": str(verifier_dir / "localappdata"),
+            "PSModuleAnalysisCachePath": str(verifier_dir / "localappdata" / "ps_module_analysis_cache"),
         }
     )
 
@@ -1113,15 +1226,12 @@ def _verify_workspace(
         *sorted(spec["subsystem_tests"]),
         str(isolated_oracle),
     ]
-    p_res = subprocess.run(
+    p_rc, p_out, p_err = _run_verify_tool_with_timeout(
         pytest_cmd,
-        cwd=str(workspace_dir),
+        cwd=workspace_dir,
         env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        timeout_seconds=pytest_timeout_seconds,
+        timeout_label="pytest_timeout",
     )
 
     oracle_tampered = (
@@ -1139,24 +1249,21 @@ def _verify_workspace(
         str(verifier_dir / ".ruff_cache"),
         *spec["targets"],
     ]
-    r_res = subprocess.run(
+    r_rc, r_out, r_err = _run_verify_tool_with_timeout(
         ruff_cmd,
-        cwd=str(workspace_dir),
+        cwd=workspace_dir,
         env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        timeout_seconds=ruff_timeout_seconds,
+        timeout_label="ruff_timeout",
     )
 
-    ok = (not oracle_tampered) and p_res.returncode == 0 and r_res.returncode == 0
+    ok = (not oracle_tampered) and p_rc == 0 and r_rc == 0
     tamper_note = "oracle_tampered=True\n" if oracle_tampered else ""
     feedback = sanitize_text(
-        f"{tamper_note}pytest_rc={p_res.returncode}\n{p_res.stdout[-1500:]}\n{p_res.stderr[-500:]}\n"
-        f"ruff_rc={r_res.returncode}\n{r_res.stdout[-800:]}"
+        f"{tamper_note}pytest_rc={p_rc}\n{p_out[-1500:]}\n{p_err[-500:]}\n"
+        f"ruff_rc={r_rc}\n{r_out[-800:]}\n{r_err[-300:]}"
     )
-    return ok, feedback, p_res.returncode, r_res.returncode
+    return ok, feedback, p_rc, r_rc
 
 
 def _cleanup_paths(*paths: Path) -> tuple[bool, str]:
@@ -1333,8 +1440,116 @@ def _enforce_inter_run_cooldown(
     elapsed = (now - last_finished).total_seconds()
     if 0.0 <= elapsed < cooldown_seconds:
         sleep_fn(cooldown_seconds - elapsed)
-        return round(float(cooldown_seconds), 3)
+        after = now_fn() if now_fn is not None else datetime.now(UTC)
+        if after.tzinfo is None:
+            after = after.replace(tzinfo=UTC)
+        real_elapsed = (after - last_finished).total_seconds()
+        return round(max(0.0, real_elapsed), 3)
     return round(elapsed, 3)
+
+
+def _save_diagnostic_round_logs(
+    *,
+    run_id: str,
+    round_idx: int,
+    stdout: str,
+    stderr: str,
+    elapsed_sec: float = 0.0,
+    stdout_events: tuple[dict[str, Any], ...] = (),
+) -> bool:
+    """Salva NDJSON e stderr sanitizados em ``%TEMP%/h1-diagnostics/<run_id>``."""
+    diag_dir = Path(tempfile.gettempdir()) / "h1-diagnostics" / run_id
+    try:
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        ndjson_lines: list[str] = []
+        if stdout_events:
+            for ev in stdout_events:
+                raw_line = str(ev.get("raw") or "").strip()
+                if not raw_line:
+                    continue
+                ndjson_lines.append(
+                    json.dumps(
+                        {
+                            "elapsed_sec": ev.get("elapsed_sec", elapsed_sec),
+                            "ts": ev.get("ts") or _utc_now_iso(),
+                            "raw": sanitize_text(raw_line),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+        else:
+            ts = _utc_now_iso()
+            for raw_line in stdout.splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                ndjson_lines.append(
+                    json.dumps(
+                        {
+                            "elapsed_sec": elapsed_sec,
+                            "ts": ts,
+                            "raw": sanitize_text(stripped),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+        (diag_dir / f"round_{round_idx}.ndjson").write_text(
+            ("\n".join(ndjson_lines) + "\n") if ndjson_lines else "",
+            encoding="utf-8",
+        )
+        (diag_dir / f"round_{round_idx}.stderr.txt").write_text(
+            sanitize_text(stderr),
+            encoding="utf-8",
+        )
+        return True
+    except OSError:
+        return False
+
+
+def _check_arm_preconditions(
+    runs_path: Path | None,
+    *,
+    task_id: str,
+    arm: str,
+) -> tuple[RunStatusType | None, str]:
+    """Impede repetição de par já registrado e violação da ordem declarada em ``TASK_SPECS``."""
+    order = TASK_SPECS[task_id]["order"]
+    first_arm = order[0]
+    if runs_path is None or not runs_path.is_file():
+        if arm != first_arm:
+            return "order_violation", f"arm_order_violation:expected_first={first_arm}"
+        return None, "ok"
+    try:
+        payload = json.loads(runs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return "order_violation", "runs_file_unreadable"
+    runs = payload.get("runs", [])
+    if not isinstance(runs, list):
+        return "order_violation", "runs_list_invalid"
+
+    existing_first_valid = False
+    for rec in runs:
+        if not isinstance(rec, dict) or rec.get("task_id") != task_id:
+            continue
+        if rec.get("protocol_version") != PROTOCOL_VERSION:
+            continue
+        rec_arm = rec.get("arm")
+        if rec_arm == arm:
+            is_zero_startup = (
+                rec.get("run_status") == "startup_error"
+                and rec.get("step_count") == 0
+                and rec.get("actual_tokens") is None
+                and rec.get("cost_usd") in (None, 0.0)
+                and rec.get("proxy_cost_usd") in (None, 0.0)
+            )
+            if not is_zero_startup:
+                return "duplicate_run", f"duplicate_pair_exists:({task_id},{arm})"
+        if rec_arm == first_arm and _is_valid_completed_record(rec):
+            existing_first_valid = True
+
+    if arm != first_arm and not existing_first_valid:
+        return "order_violation", f"arm_order_violation:expected_first={first_arm}"
+    return None, "ok"
 
 
 def execute_single_run(
@@ -1366,8 +1581,8 @@ def execute_single_run(
 
     prompt_path = repo_root / "benchmarks" / "h1" / "tasks" / task_id / "prompt.md"
     oracle_path = repo_root / "benchmarks" / "h1" / "tasks" / task_id / "test_oracle.py"
-    prompt_sha256 = _sha256_file(prompt_path)
-    oracle_sha256 = _sha256_file(oracle_path)
+    prompt_sha256 = _sha256_text_lf(prompt_path)
+    oracle_sha256 = _sha256_text_lf(oracle_path)
     effective_order = list(TASK_SPECS[task_id]["order"])
 
     compile_sec = 0.0
@@ -1396,12 +1611,23 @@ def execute_single_run(
     telemetry_reconciliation_errors: list[str] = []
     proxy_summaries: list[dict[str, Any]] = []
     observed_cooldown_sec: float | None = None
+    diagnostic_logs_saved = False
+    pre_spend_blocked = False
 
     prior_total_cost = _sum_existing_runs_cost(runs_path)
 
     record: dict[str, Any] | None = None
     try:
-        if task_id != "T1" and require_t1_pilot:
+        pre_status, pre_reason = _check_arm_preconditions(runs_path, task_id=task_id, arm=arm)
+        if pre_status is not None:
+            run_status = pre_status
+            succeeded = False
+            tokens_source = "UNAVAILABLE"
+            cost_source = "UNAVAILABLE"
+            telemetry_reconciled = False
+            error_detail = pre_reason
+            pre_spend_blocked = True
+        if not pre_spend_blocked and task_id != "T1" and require_t1_pilot:
             pilot_ok, pilot_reason = _check_t1_pilot_gate(
                 runs_path, max_pilot_cost=max_pilot_cost
             )
@@ -1412,7 +1638,8 @@ def execute_single_run(
                 cost_source = "UNAVAILABLE"
                 telemetry_reconciled = False
                 error_detail = f"t1_pilot_gate_blocked:{pilot_reason}"
-        if run_status != "pilot_gate_blocked" and prior_total_cost >= max_total_cost:
+                pre_spend_blocked = True
+        if not pre_spend_blocked and prior_total_cost >= max_total_cost:
             run_status = "budget_cap_reached"
             succeeded = False
             tokens_source = "UNAVAILABLE"
@@ -1421,7 +1648,8 @@ def execute_single_run(
             error_detail = (
                 f"max_total_cost_reached:{round(prior_total_cost, 6)}>={max_total_cost}"
             )
-        elif run_status != "pilot_gate_blocked":
+            pre_spend_blocked = True
+        if not pre_spend_blocked:
             observed_cooldown_sec = _enforce_inter_run_cooldown(
                 runs_path, cooldown_seconds, sleep_fn=_sleep_fn
             )
@@ -1488,6 +1716,15 @@ def execute_single_run(
                     max_spend_usd=remaining_budget,
                 )
                 total_agent_sec += proc.elapsed_sec
+                if _save_diagnostic_round_logs(
+                    run_id=run_id,
+                    round_idx=round_idx,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                    elapsed_sec=proc.elapsed_sec,
+                    stdout_events=proc.stdout_events,
+                ):
+                    diagnostic_logs_saved = True
                 if proc.post_stop_hang:
                     post_stop_hang_any = True
                 if proc.proxy_summary is not None:
@@ -1533,16 +1770,22 @@ def execute_single_run(
                 modified_targets = mod_targets
                 if not scope_ok:
                     scope_valid = False
-                    run_status = "scope_violation"
-                    succeeded = False
-                    error_detail = f"unauthorized_files={','.join(unauth)}"
-                    rework_rounds = round_idx
-                    break
 
                 if proc.status != "completed":
                     run_status = proc.status
                     succeeded = False
-                    error_detail = proc.error_message
+                    scope_note = f"unauthorized_files={','.join(unauth)}" if not scope_ok else ""
+                    if proc.error_message and scope_note:
+                        error_detail = f"{proc.error_message}; {scope_note}"
+                    else:
+                        error_detail = proc.error_message or scope_note
+                    rework_rounds = round_idx
+                    break
+
+                if not scope_ok:
+                    run_status = "scope_violation"
+                    succeeded = False
+                    error_detail = f"unauthorized_files={','.join(unauth)}"
                     rework_rounds = round_idx
                     break
 
@@ -1650,11 +1893,14 @@ def execute_single_run(
             "error_detail": error_detail,
             "cleanup_verified": cleanup_verified,
             "cleanup_error": cleanup_error,
+            "diagnostic_dir_name": run_id,
+            "diagnostic_logs_saved": diagnostic_logs_saved,
             **db_meta,
             "missing_context": [],
             "unnecessary_context": [],
         }
-        _persist_run_record(runs_path, record)
+        if not pre_spend_blocked:
+            _persist_run_record(runs_path, record)
 
     assert record is not None
     return record
@@ -1662,7 +1908,7 @@ def execute_single_run(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Runner isolado e relatório do Experimento H1.")
-    parser.add_argument("--runs-file", default="benchmarks/h1/runs.json")
+    parser.add_argument("--runs-file", default="benchmarks/h1/runs_v1_6.json")
     parser.add_argument("--report", action="store_true")
     parser.add_argument("--print-compiled-context", action="store_true")
     parser.add_argument("--task", choices=sorted(TASK_SPECS.keys()))
