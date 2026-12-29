@@ -2,6 +2,8 @@
 
 ## Escopo
 Altere `src/cockpit/services/planner.py` e `src/cockpit/services/compiler.py`.
+- Proibido criar, modificar ou remover qualquer arquivo fora dos arquivos-alvo listados acima (não criar arquivos de teste novos no workspace).
+- Não execute a suíte completa de testes do repositório (se rodar testes, restrinja apenas aos testes do subsistema listados nos critérios de aceitação).
 
 ## Requisitos
 1. Em `src/cockpit/services/planner.py`, implemente `compute_dag_execution_waves(steps: Sequence[PlannedStepSpec]) -> list[list[str]]`:

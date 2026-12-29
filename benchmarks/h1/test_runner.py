@@ -597,7 +597,7 @@ def test_verify_workspace_isolates_env_and_detects_oracle_tamper(
 
     captured_envs: list[dict[str, str]] = []
 
-    def fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+    def fake_run(cmd: list[str], **kw: Any) -> tuple[int, str, str]:
         captured_envs.append(dict(kw["env"]))
         if "pytest" in cmd:
             oracle_path = Path(cmd[-3]) if "test_oracle.py" in cmd[-3] else Path(cmd[-2])
@@ -606,12 +606,12 @@ def test_verify_workspace_isolates_env_and_detects_oracle_tamper(
                     oracle_path = Path(arg)
                     break
             oracle_path.write_text("# tampered\n", encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+        return 0, "ok", ""
 
     with monkeypatch.context() as mp:
         mp.setenv("OPENROUTER_API_KEY", "sk-or-v1-must-not-leak-to-pytest")
         mp.setenv("MY_CUSTOM_SECRET", "super-secret")
-        mp.setattr(runner.subprocess, "run", fake_run)
+        mp.setattr(runner, "_run_verify_tool_with_timeout", fake_run)
         ok, feedback, _, _ = runner._verify_workspace(
             repo_root=_REPO_ROOT,
             workspace_dir=ws,
@@ -777,7 +777,7 @@ def test_budget_cap_reached_prevents_paid_call(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     runs_path = tmp_path / "runs.json"
-    runs_path.write_text(json.dumps({"runs": [{"cost_usd": 5.0}]}), encoding="utf-8")
+    runs_path.write_text(json.dumps({"runs": [{"cost_usd": 3.0}]}), encoding="utf-8")
     called = False
 
     def should_not_run(**kw: Any) -> AgentProcessResult:
@@ -796,6 +796,7 @@ def test_budget_cap_reached_prevents_paid_call(
     assert called is False
     assert rec["run_status"] == "budget_cap_reached"
     assert rec["task_succeeded"] is False
+    assert json.loads(runs_path.read_text(encoding="utf-8"))["runs"] == [{"cost_usd": 3.0}]
 
 
 # --- Seed f7b71d94 limpo + zero leakage ---
@@ -842,31 +843,46 @@ def test_seed_f7b71d94_compiles_cleanly_without_noise_or_task_leakage(tmp_path: 
 
 def test_enforce_inter_run_cooldown_sleeps_when_elapsed_lt_cooldown(tmp_path: Path) -> None:
     runs_path = tmp_path / "runs.json"
-    now = datetime(2026, 12, 29, 6, 0, 0, tzinfo=UTC)
-    recent = (now - timedelta(seconds=10)).isoformat()
+    clock = [datetime(2026, 12, 29, 6, 0, 0, tzinfo=UTC)]
+    recent = (clock[0] - timedelta(seconds=10)).isoformat()
     runs_path.write_text(
         json.dumps({"runs": [{"run_status": "completed", "finished_at": recent}]}),
         encoding="utf-8",
     )
     sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        clock[0] = clock[0] + timedelta(seconds=sec + 0.25)
+
     obs = runner._enforce_inter_run_cooldown(
-        runs_path, 360, sleep_fn=sleeps.append, now_fn=lambda: now
+        runs_path, 360, sleep_fn=fake_sleep, now_fn=lambda: clock[0]
     )
     assert len(sleeps) == 1
     assert sleeps[0] == pytest.approx(350.0, abs=0.01)
-    assert obs == pytest.approx(360.0, abs=0.01)
+    assert obs == pytest.approx(360.25, abs=0.01)
 
-    old = (now - timedelta(seconds=400)).isoformat()
+    old = (clock[0] - timedelta(seconds=400)).isoformat()
     runs_path.write_text(
         json.dumps({"runs": [{"run_status": "completed", "finished_at": old}]}),
         encoding="utf-8",
     )
     sleeps_old: list[float] = []
     obs_old = runner._enforce_inter_run_cooldown(
-        runs_path, 360, sleep_fn=sleeps_old.append, now_fn=lambda: now
+        runs_path, 360, sleep_fn=sleeps_old.append, now_fn=lambda: clock[0]
     )
     assert sleeps_old == []
     assert obs_old == pytest.approx(400.0, abs=0.01)
+
+    # Sem avanço do relógio durante sleep_fn, retorna o elapsed real (sem desvio de teste)
+    runs_path.write_text(
+        json.dumps({"runs": [{"run_status": "completed", "finished_at": recent}]}),
+        encoding="utf-8",
+    )
+    obs_no_advance = runner._enforce_inter_run_cooldown(
+        runs_path, 360, sleep_fn=lambda _s: None, now_fn=lambda: datetime(2026, 12, 29, 6, 0, 0, tzinfo=UTC)
+    )
+    assert obs_no_advance == pytest.approx(10.0, abs=0.01)
 
 
 def test_diagnostic_proxy_rejects_unexpected_get_method() -> None:
@@ -1001,7 +1017,7 @@ def test_proxy_cost_tracks_spend_under_ndjson_failure_and_blocks_paid_startup_er
                     "cached_tokens": 0,
                     "cache_write_tokens": 0,
                     "reasoning_tokens": 0,
-                    "cost_usd": 5.0,
+                    "cost_usd": 3.0,
                     "cost_reported": True,
                     "parse_errors": [],
                 },
@@ -1012,8 +1028,8 @@ def test_proxy_cost_tracks_spend_under_ndjson_failure_and_blocks_paid_startup_er
         )
     assert rec1["tokens_source"] == "UNAVAILABLE"
     assert rec1["cost_usd"] is None
-    assert rec1["proxy_cost_usd"] == 5.0
-    assert rec1["effective_cost_usd"] == 5.0
+    assert rec1["proxy_cost_usd"] == 3.0
+    assert rec1["effective_cost_usd"] == 3.0
 
     called = False
 
@@ -1025,7 +1041,11 @@ def test_proxy_cost_tracks_spend_under_ndjson_failure_and_blocks_paid_startup_er
     with monkeypatch.context() as mp:
         mp.setattr(runner, "_run_opencode_agent", should_not_run)
         rec2 = execute_single_run(
-            repo_root=repo, task_id="T1", arm="with_cockpit", runs_path=runs_path
+            repo_root=repo,
+            task_id="T2",
+            arm="with_cockpit",
+            runs_path=runs_path,
+            require_t1_pilot=False,
         )
     assert called is False
     assert rec2["run_status"] == "budget_cap_reached"
@@ -1062,7 +1082,7 @@ def test_t1_pilot_gate_blocks_t2_until_valid_t1_pair_within_budget(
     with monkeypatch.context() as mp:
         mp.setattr(runner, "_run_opencode_agent", should_not_run)
         rec_blocked = execute_single_run(
-            repo_root=_REPO_ROOT, task_id="T2", arm="without_cockpit", runs_path=runs_path
+            repo_root=_REPO_ROOT, task_id="T2", arm="with_cockpit", runs_path=runs_path
         )
     assert called is False
     assert rec_blocked["run_status"] == "pilot_gate_blocked"
@@ -1095,10 +1115,15 @@ def _setup_fake_repo_for_unit_tests(tmp_path: Path) -> tuple[Path, Path]:
     (repo / "src" / "cockpit" / "export").mkdir(parents=True)
     (repo / "tests").mkdir(parents=True)
     (repo / "benchmarks" / "h1" / "tasks" / "T1").mkdir(parents=True)
+    (repo / "benchmarks" / "h1" / "tasks" / "T2").mkdir(parents=True)
     (repo / "src" / "cockpit" / "export" / "renderer.py").write_text("x = 1\n", encoding="utf-8")
     (repo / "tests" / "test_renderer.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
     (repo / "benchmarks" / "h1" / "tasks" / "T1" / "prompt.md").write_text("prompt", encoding="utf-8")
     (repo / "benchmarks" / "h1" / "tasks" / "T1" / "test_oracle.py").write_text(
+        "def test_oracle(): assert True\n", encoding="utf-8"
+    )
+    (repo / "benchmarks" / "h1" / "tasks" / "T2" / "prompt.md").write_text("prompt", encoding="utf-8")
+    (repo / "benchmarks" / "h1" / "tasks" / "T2" / "test_oracle.py").write_text(
         "def test_oracle(): assert True\n", encoding="utf-8"
     )
     runs_path = repo / "benchmarks" / "h1" / "runs.json"
@@ -1339,6 +1364,10 @@ def test_with_cockpit_records_seed_integrity_and_cleans_up(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     repo, runs_path = _setup_fake_repo_for_unit_tests(tmp_path)
+    runs_path.write_text(
+        json.dumps({"runs": [_make_pair("T1", tok_sem=100, tok_com=80)[0]]}),
+        encoding="utf-8",
+    )
     with monkeypatch.context() as mp:
         temp_root = _install_unit_stubs(mp, tmp_path)
         mp.setattr(
@@ -1711,6 +1740,27 @@ def validate_egress_target_metadata(
             1,
         )
         gw.write_text(gw_txt, encoding="utf-8")
+
+        ap = ws / "src" / "cockpit" / "services" / "agent_proposal.py"
+        ap_txt = ap.read_text(encoding="utf-8")
+        ap_txt = ap_txt.replace(
+            "    normalize_endpoint,\n",
+            "    normalize_endpoint,\n    validate_egress_target_metadata,\n",
+            1,
+        )
+        ap_txt = ap_txt.replace(
+            "                    policy_dec = evaluate_egress_policy(\n",
+            "                    meta_ok, meta_reason = validate_egress_target_metadata(target, active_policy.mode)\n"
+            "                    if not meta_ok:\n"
+            "                        raise EgressBlockedError(\n"
+            '                            meta_reason or "invalid_target_metadata",\n'
+            '                            f"Egresso bloqueado pela política: {meta_reason}",\n'
+            "                            None,\n"
+            "                        )\n\n"
+            "                    policy_dec = evaluate_egress_policy(\n",
+            1,
+        )
+        ap.write_text(ap_txt, encoding="utf-8")
     elif task_id == "T4":
         sr = ws / "src" / "cockpit" / "ingestion" / "skill_resources.py"
         sr_txt = sr.read_text(encoding="utf-8")
@@ -1769,6 +1819,30 @@ def summarize_discovered_resources(resources: Sequence[DiscoveredSkillResource])
             "        return summarize_discovered_resources(resources)\n"
         )
         sg.write_text(sg_txt, encoding="utf-8")
+
+        app_py = ws / "src" / "cockpit" / "api" / "app.py"
+        app_txt = app_py.read_text(encoding="utf-8")
+        app_txt = app_txt.replace(
+            "        return SkillResourceCatalogResponse(\n"
+            "            project_id=project_id,\n"
+            "            skill_id=skill_id,\n"
+            "            skill_name=skill.name,\n"
+            "            observed_commit_sha=observed_commit,\n"
+            "            resources=items,\n"
+            "        ).model_dump()\n",
+            "        return {\n"
+            "            **SkillResourceCatalogResponse(\n"
+            "                project_id=project_id,\n"
+            "                skill_id=skill_id,\n"
+            "                skill_name=skill.name,\n"
+            "                observed_commit_sha=observed_commit,\n"
+            "                resources=items,\n"
+            "            ).model_dump(),\n"
+            '            "summary": res_gov.build_resource_summary(discovered),\n'
+            "        }\n",
+            1,
+        )
+        app_py.write_text(app_txt, encoding="utf-8")
     elif task_id == "T5":
         pl = ws / "src" / "cockpit" / "services" / "planner.py"
         pl_txt = pl.read_text(encoding="utf-8")
@@ -1876,3 +1950,356 @@ def test_double_control_baseline_fails_and_reference_passes_on_f7b71d94(
     assert ok_ref is True, feedback_ref
     assert pytest_rc_ref == 0
     assert ruff_rc_ref == 0
+
+
+# --- h1-v1.6: Cache PS, logs diagnósticos, precedência, timeouts e travas pré-gasto ---
+
+
+def test_v16_env_isolates_appdata_localappdata_and_ps_module_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ws = tmp_path / "ws"
+    xdg = tmp_path / "xdg"
+    ver = tmp_path / "ver"
+    ws.mkdir()
+    captured_agent_env: dict[str, str] = {}
+
+    def fake_run_tree(
+        cmd: list[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        timeout_seconds: int,
+        post_stop_grace_seconds: float = 10.0,
+    ) -> tuple[str, int | None, str, str, float, bool]:
+        captured_agent_env.update(env)
+        return "completed", 0, "", "", 0.1, False
+
+    with monkeypatch.context() as mp:
+        mp.setenv("OPENROUTER_API_KEY", "sk-or-v1-dummy-test")
+        mp.setattr(runner, "_run_subprocess_with_tree_kill", fake_run_tree)
+        runner._run_opencode_agent(
+            repo_root=_REPO_ROOT,
+            workspace_dir=ws,
+            xdg_dir=xdg,
+            prompt_text="hi",
+            model=FROZEN_MODEL,
+            timeout_seconds=30,
+        )
+
+    assert (xdg / "AppData" / "Local").is_dir()
+    assert (xdg / "AppData" / "Roaming").is_dir()
+    assert captured_agent_env["APPDATA"] == str(xdg / "AppData" / "Roaming")
+    assert captured_agent_env["LOCALAPPDATA"] == str(xdg / "localappdata")
+    assert captured_agent_env["PSModuleAnalysisCachePath"] == str(
+        xdg / "localappdata" / "ps_module_analysis_cache"
+    )
+    assert not Path(captured_agent_env["PSModuleAnalysisCachePath"]).is_relative_to(ws)
+
+    (ws / "src").mkdir()
+    (ws / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths=['tests']\n", encoding="utf-8")
+    captured_ver_envs: list[dict[str, str]] = []
+
+    def fake_verify_tool(cmd: list[str], **kw: Any) -> tuple[int, str, str]:
+        captured_ver_envs.append(dict(kw["env"]))
+        return 0, "ok", ""
+
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "_run_verify_tool_with_timeout", fake_verify_tool)
+        ok, _, _, _ = runner._verify_workspace(
+            repo_root=_REPO_ROOT, workspace_dir=ws, verifier_dir=ver, task_id="T1"
+        )
+    assert ok is True
+    assert (ver / "appdata").is_dir()
+    assert (ver / "localappdata").is_dir()
+    for venv in captured_ver_envs:
+        assert venv["APPDATA"] == str(ver / "appdata")
+        assert venv["LOCALAPPDATA"] == str(ver / "localappdata")
+        assert venv["PSModuleAnalysisCachePath"] == str(
+            ver / "localappdata" / "ps_module_analysis_cache"
+        )
+
+
+def test_v16_diagnostic_logs_saved_sanitized_outside_workspace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo, runs_path = _setup_fake_repo_for_unit_tests(tmp_path)
+    with monkeypatch.context() as mp:
+        _install_unit_stubs(mp, tmp_path)
+        mp.setattr(
+            runner,
+            "_run_opencode_agent",
+            lambda **kw: AgentProcessResult(
+                status="completed",
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "type": "step_finish",
+                        "sessionID": "ses_1",
+                        "part": {
+                            "id": "p1",
+                            "cost": 0.01,
+                            "tokens": {"input": 10, "output": 2},
+                        },
+                    }
+                ),
+                stderr=r"Warn at C:\Users\alice\secret.txt key=sk-or-v1-secret123456",
+                elapsed_sec=0.2,
+                stdout_events=(
+                    {
+                        "elapsed_sec": 0.12,
+                        "ts": "2026-12-29T00:00:00+00:00",
+                        "raw": json.dumps(
+                            {
+                                "type": "step_finish",
+                                "sessionID": "ses_1",
+                                "part": {
+                                    "id": "p1",
+                                    "cost": 0.01,
+                                    "tokens": {"input": 10, "output": 2},
+                                },
+                                "note": r"C:\Users\alice\repo sk-or-v1-leak999",
+                            }
+                        ),
+                    },
+                ),
+                proxy_summary={
+                    "request_count": 1,
+                    "max_concurrent_requests": 1,
+                    "status_codes": [200],
+                    "prompt_tokens": 10,
+                    "completion_tokens": 2,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "cost_usd": 0.01,
+                    "cost_reported": True,
+                    "parse_errors": [],
+                },
+            ),
+        )
+        mp.setattr(runner, "_verify_workspace", lambda **kw: (True, "ok", 0, 0))
+        rec = execute_single_run(
+            repo_root=repo, task_id="T1", arm="without_cockpit", runs_path=runs_path
+        )
+
+    assert rec["diagnostic_dir_name"] == rec["run_id"]
+    assert rec["diagnostic_logs_saved"] is True
+    diag_dir = tmp_path / "temp_root" / "h1-diagnostics" / rec["run_id"]
+    ndjson_txt = (diag_dir / "round_0.ndjson").read_text(encoding="utf-8")
+    stderr_txt = (diag_dir / "round_0.stderr.txt").read_text(encoding="utf-8")
+    ev = json.loads(ndjson_txt.strip())
+    assert ev["elapsed_sec"] == 0.12
+    assert ev["ts"] == "2026-12-29T00:00:00+00:00"
+    for content in (ndjson_txt, stderr_txt):
+        assert "alice" not in content
+        assert "sk-or-v1-leak999" not in content
+        assert "sk-or-v1-secret123456" not in content
+        assert "<USER_PATH>" in content
+        assert "<REDACTED_KEY>" in content
+
+
+def test_v16_timeout_precedence_not_masked_by_scope_violation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo, runs_path = _setup_fake_repo_for_unit_tests(tmp_path)
+    with monkeypatch.context() as mp:
+        _install_unit_stubs(mp, tmp_path)
+
+        def timeout_with_dirty_ws(**kw: Any) -> AgentProcessResult:
+            (kw["workspace_dir"] / "rogue_cache.bin").write_bytes(b"123")
+            return AgentProcessResult(
+                status="timeout",
+                returncode=-1,
+                stdout="",
+                stderr="",
+                elapsed_sec=900.0,
+                error_message="timeout_after_900s",
+            )
+
+        mp.setattr(runner, "_run_opencode_agent", timeout_with_dirty_ws)
+        rec = execute_single_run(
+            repo_root=repo, task_id="T1", arm="without_cockpit", runs_path=runs_path
+        )
+
+    assert rec["run_status"] == "timeout"
+    assert rec["scope_valid"] is False
+    assert "rogue_cache.bin" in rec["unauthorized_files"]
+    assert "timeout_after_900s" in rec["error_detail"]
+    assert "unauthorized_files=rogue_cache.bin" in rec["error_detail"]
+
+
+def test_v16_verify_workspace_timeouts_fail_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ws = tmp_path / "ws"
+    ver = tmp_path / "ver"
+    (ws / "src").mkdir(parents=True)
+    (ws / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths=['tests']\n", encoding="utf-8")
+
+    # Usa wrapper que executa script que dorme e verifica timeout + tree kill em pytest e ruff
+    real_run_verify = runner._run_verify_tool_with_timeout
+
+    def sleep_on_pytest(cmd: list[str], **kw: Any) -> tuple[int, str, str]:
+        if "pytest" in cmd:
+            return real_run_verify(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                cwd=kw["cwd"],
+                env=kw["env"],
+                timeout_seconds=1,
+                timeout_label="pytest_timeout",
+            )
+        return real_run_verify(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            cwd=kw["cwd"],
+            env=kw["env"],
+            timeout_seconds=1,
+            timeout_label="ruff_timeout",
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "_run_verify_tool_with_timeout", sleep_on_pytest)
+        ok, feedback, p_rc, r_rc = runner._verify_workspace(
+            repo_root=_REPO_ROOT,
+            workspace_dir=ws,
+            verifier_dir=ver,
+            task_id="T1",
+            pytest_timeout_seconds=1,
+            ruff_timeout_seconds=1,
+        )
+
+    assert ok is False
+    assert p_rc == -1
+    assert r_rc == -1
+    assert "pytest_timeout_after_1s" in feedback
+    assert "ruff_timeout_after_1s" in feedback
+
+
+def test_v16_pre_spend_gates_do_not_pollute_runs_file_and_main_returns_1(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runs_path = tmp_path / "runs_v1_6.json"
+    runs_path.write_text(json.dumps({"runs": []}), encoding="utf-8")
+
+    # 1. Ordem errada em T1 (with_cockpit antes de without_cockpit)
+    rec_order = execute_single_run(
+        repo_root=_REPO_ROOT,
+        task_id="T1",
+        arm="with_cockpit",
+        runs_path=runs_path,
+    )
+    assert rec_order["run_status"] == "order_violation"
+    assert json.loads(runs_path.read_text(encoding="utf-8"))["runs"] == []
+
+    # 2. Duplicidade quando T1/without_cockpit já existe válido
+    valid_t1_sem = _make_pair("T1", tok_sem=1000, tok_com=800)[0]
+    runs_path.write_text(json.dumps({"runs": [valid_t1_sem]}), encoding="utf-8")
+    rec_dup = execute_single_run(
+        repo_root=_REPO_ROOT,
+        task_id="T1",
+        arm="without_cockpit",
+        runs_path=runs_path,
+    )
+    assert rec_dup["run_status"] == "duplicate_run"
+    assert len(json.loads(runs_path.read_text(encoding="utf-8"))["runs"]) == 1
+
+    # 3. pilot_gate_blocked em T2 não polui runs_v1_6.json e main() retorna 1
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "execute_single_run", lambda **kw: rec_order)
+        assert runner.main(["--runs-file", str(runs_path), "--task", "T1", "--arm", "with_cockpit"]) == 1
+
+    rec_pilot = execute_single_run(
+        repo_root=_REPO_ROOT,
+        task_id="T2",
+        arm="with_cockpit",
+        runs_path=runs_path,
+    )
+    assert rec_pilot["run_status"] == "pilot_gate_blocked"
+    assert len(json.loads(runs_path.read_text(encoding="utf-8"))["runs"]) == 1
+
+
+def test_v16_partial_valid_pairs_count_and_lf_normalized_hashes(tmp_path: Path) -> None:
+    partial_runs = _make_pair("T1", tok_sem=1000, tok_com=750)
+    rep = evaluate_h1_verdict(partial_runs)
+    assert rep["verdict"] == "INCONCLUSIVO"
+    assert rep["valid_pairs_count"] == 1
+
+    lf_file = tmp_path / "a.txt"
+    crlf_file = tmp_path / "b.txt"
+    lf_file.write_bytes(b"line1\nline2\n")
+    crlf_file.write_bytes(b"line1\r\nline2\r\n")
+    assert runner._sha256_text_lf(lf_file) == runner._sha256_text_lf(crlf_file)
+
+
+def test_v16_negative_controls_t3_and_t4_oracles_fail_on_partial_or_wrong_solutions(
+    tmp_path: Path,
+) -> None:
+    # 1. T3 sem o Requisito 3 em agent_proposal.py deve falhar no oráculo
+    ws_t3_partial = tmp_path / "ws_t3_partial"
+    runner._prepare_clean_workspace(_REPO_ROOT, ws_t3_partial)
+    _apply_reference_solution(ws_t3_partial, "T3")
+    ap_orig = subprocess.check_output(
+        ["git", "show", f"{BASE_SHA}:src/cockpit/services/agent_proposal.py"],
+        cwd=str(_REPO_ROOT),
+        text=True,
+        encoding="utf-8",
+    )
+    ap_path_a = ws_t3_partial / "src" / "cockpit" / "services" / "agent_proposal.py"
+    ap_path_a.write_text(ap_orig, encoding="utf-8")
+    ok_t3_a, _, rc_t3_a, _ = runner._verify_workspace(
+        repo_root=_REPO_ROOT,
+        workspace_dir=ws_t3_partial,
+        verifier_dir=tmp_path / "ver_t3_a",
+        task_id="T3",
+    )
+    assert ok_t3_a is False
+    assert rc_t3_a != 0
+
+    # 2. T3 que invoca adapter.generate_proposal antes de validar metadados deve falhar no oráculo
+    ws_t3_early = tmp_path / "ws_t3_early"
+    runner._prepare_clean_workspace(_REPO_ROOT, ws_t3_early)
+    _apply_reference_solution(ws_t3_early, "T3")
+    ap_path_b = ws_t3_early / "src" / "cockpit" / "services" / "agent_proposal.py"
+    ap_txt_b = ap_path_b.read_text(encoding="utf-8")
+    ap_txt_b = ap_txt_b.replace(
+        "                    meta_ok, meta_reason = validate_egress_target_metadata(target, active_policy.mode)\n",
+        "                    self.adapter.generate_proposal(\n"
+        "                        AgentProposalRequest(\n"
+        "                            project_id=envelope.project_id,\n"
+        "                            compiled_context=ctx_text,\n"
+        "                            objective=envelope.objective,\n"
+        "                            model=eff_model,\n"
+        "                        )\n"
+        "                    )\n"
+        "                    meta_ok, meta_reason = validate_egress_target_metadata(target, active_policy.mode)\n",
+        1,
+    )
+    ap_path_b.write_text(ap_txt_b, encoding="utf-8")
+    ok_t3_b, _, rc_t3_b, _ = runner._verify_workspace(
+        repo_root=_REPO_ROOT,
+        workspace_dir=ws_t3_early,
+        verifier_dir=tmp_path / "ver_t3_b",
+        task_id="T3",
+    )
+    assert ok_t3_b is False
+    assert rc_t3_b != 0
+
+    # 3. T4 sem o Requisito 3 em app.py (sem "summary" na resposta) deve falhar no oráculo
+    ws_t4_partial = tmp_path / "ws_t4_partial"
+    runner._prepare_clean_workspace(_REPO_ROOT, ws_t4_partial)
+    _apply_reference_solution(ws_t4_partial, "T4")
+    app_orig = subprocess.check_output(
+        ["git", "show", f"{BASE_SHA}:src/cockpit/api/app.py"],
+        cwd=str(_REPO_ROOT),
+        text=True,
+        encoding="utf-8",
+    )
+    (ws_t4_partial / "src" / "cockpit" / "api" / "app.py").write_text(app_orig, encoding="utf-8")
+    ok_t4, _, rc_t4, _ = runner._verify_workspace(
+        repo_root=_REPO_ROOT,
+        workspace_dir=ws_t4_partial,
+        verifier_dir=tmp_path / "ver_t4",
+        task_id="T4",
+    )
+    assert ok_t4 is False
+    assert rc_t4 != 0
