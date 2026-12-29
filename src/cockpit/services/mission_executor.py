@@ -20,8 +20,6 @@ from cockpit.domain.enums import (
     EvidenceSourceType,
     GovernanceVerdict,
     MissionEnvelopeStatus,
-    PackageStatus,
-    SnapshotHashStatus,
 )
 from cockpit.domain.models import (
     CommandSpec,
@@ -36,7 +34,6 @@ from cockpit.domain.models import (
     utc_now_iso,
 )
 from cockpit.domain.security import redact_secrets
-from cockpit.export.renderer import verify_snapshot_integrity
 from cockpit.harness.win_appcontainer import (
     AppContainerConfig,
     AppContainerResult,
@@ -55,9 +52,11 @@ from cockpit.services.egress_governance import (
     check_egress_authorization_validity,
 )
 from cockpit.services.mission_envelope import (
+    EnvelopeIntegrityError,
     MandateDecisionValidationError,
     MissionEnvelopeService,
     normalize_workspace_relpath,
+    validate_bound_package_integrity,
     validate_mandate_decisions,
 )
 from cockpit.services.workspace_isolation import (
@@ -198,42 +197,10 @@ def _validate_bound_package_integrity(
     envelope: MissionEnvelope,
 ) -> Package | None:
     """Valida integridade do pacote vinculado ao envelope (fail-closed)."""
-    if envelope.package_id is None or envelope.package_id == "":
-        return None
-    pkg_id = envelope.package_id.strip()
-    if not pkg_id:
-        raise ExecutionIntegrityError("envelope.package_id não pode conter apenas espaços.")
-
-    bound_pkg = repo.get_package_for_project(envelope.project_id, pkg_id)
-    if bound_pkg is None:
-        raise ExecutionIntegrityError(
-            f"Pacote vinculado {pkg_id!r} não encontrado no projeto {envelope.project_id!r}."
-        )
-    if bound_pkg.status != PackageStatus.APPROVED:
-        raise ExecutionIntegrityError(
-            f"Pacote vinculado {pkg_id!r} não está em status APPROVED ({bound_pkg.status.value!r})."
-        )
-    if (
-        not isinstance(bound_pkg.snapshot, dict)
-        or verify_snapshot_integrity(bound_pkg.snapshot) != SnapshotHashStatus.VALID
-    ):
-        raise ExecutionIntegrityError(
-            f"Snapshot do pacote vinculado {pkg_id!r} falhou na verificação de integridade."
-        )
-    if (
-        not isinstance(bound_pkg.content_hash, str)
-        or not bound_pkg.content_hash.strip()
-        or bound_pkg.content_hash != bound_pkg.snapshot.get("content_hash")
-    ):
-        raise ExecutionIntegrityError(
-            f"content_hash do pacote vinculado {pkg_id!r} inválido ou divergente do snapshot."
-        )
-    expected_hash = (envelope.context_hash or "").strip()
-    if not expected_hash or bound_pkg.content_hash != expected_hash:
-        raise ExecutionIntegrityError(
-            f"content_hash do pacote vinculado {pkg_id!r} ausente ou divergente de envelope.context_hash."
-        )
-    return bound_pkg
+    try:
+        return validate_bound_package_integrity(repo, envelope)
+    except EnvelopeIntegrityError as exc:
+        raise ExecutionIntegrityError(str(exc)) from exc
 
 
 def _has_verified_v2_recoverable_pointers(

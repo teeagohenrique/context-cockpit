@@ -23,6 +23,7 @@ from cockpit.domain.security import (
     detect_secrets,
     redact_secrets,
 )
+from cockpit.export.renderer import render_package_markdown
 from cockpit.repositories.store import CockpitRepository, ConcurrentModificationError
 from cockpit.services.agent_gateway import (
     AgentProposalRequest,
@@ -49,6 +50,7 @@ from cockpit.services.mission_envelope import (
     EnvelopeValidationError,
     normalize_workspace_relpath,
     paths_overlap,
+    validate_bound_package_integrity,
 )
 from cockpit.services.observability_correlation import (
     AttemptOutcomeStatus,
@@ -297,12 +299,36 @@ class AgentProposalService:
     def _build_compiled_context(
         self, envelope: MissionEnvelope, compiled_context: str | None
     ) -> str:
+        bound_pkg = validate_bound_package_integrity(self.repo, envelope)
+        if bound_pkg is not None:
+            if envelope.retry_context_sha256 is not None:
+                if compiled_context is not None and compiled_context.strip():
+                    return compiled_context
+                raise EnvelopeIntegrityError(
+                    f"Envelope de retry {envelope.id} exige compiled_context não vazio correspondente a retry_context_sha256."
+                )
+            try:
+                canonical_markdown = render_package_markdown(bound_pkg.snapshot)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise EnvelopeIntegrityError(
+                    f"Snapshot do pacote vinculado {bound_pkg.id!r} falhou na renderização canônica."
+                ) from exc
+            if not canonical_markdown.strip():
+                raise EnvelopeIntegrityError(
+                    f"Markdown renderizado do pacote vinculado {bound_pkg.id!r} está vazio."
+                )
+            if (
+                compiled_context is not None
+                and compiled_context.strip()
+                and compiled_context != canonical_markdown
+            ):
+                raise EnvelopeIntegrityError(
+                    f"compiled_context fornecido diverge da renderização canônica do pacote vinculado {bound_pkg.id!r}."
+                )
+            return canonical_markdown
+
         if compiled_context is not None and compiled_context.strip():
             return compiled_context
-        if envelope.package_id:
-            pkg = self.repo.get_package(envelope.package_id)
-            if pkg is not None and pkg.markdown_render.strip():
-                return pkg.markdown_render
         return (
             f"# Missão {envelope.mission_id}\n"
             f"Objetivo: {envelope.objective}\n"
