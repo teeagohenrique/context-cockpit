@@ -60,22 +60,26 @@ export const STATUS_LABELS: Record<string, string> = {
   invalid_input: "Bloqueado: revise os dados",
 };
 
+function lookupLabel(table: Record<string, string>, key: string): string {
+  return Object.hasOwn(table, key) ? table[key] : key;
+}
+
 export function humanLifecycle(state: string): string {
-  return LIFECYCLE_LABELS[state] ?? state;
+  return lookupLabel(LIFECYCLE_LABELS, state);
 }
 
 export function humanVerification(state: string): string {
-  return VERIFICATION_LABELS[state] ?? state;
+  return lookupLabel(VERIFICATION_LABELS, state);
 }
 
 export function humanReason(code: string): string {
-  return REASON_LABELS[code] ?? code;
+  return lookupLabel(REASON_LABELS, code);
 }
 
 export function humanStatus(status: string): string {
-  return STATUS_LABELS[status] ?? status;
+  return lookupLabel(STATUS_LABELS, status);
 }
 
 export function humanResourceState(state: string): string {
-  return RESOURCE_STATE_LABELS[state] ?? state;
+  return lookupLabel(RESOURCE_STATE_LABELS, state);
 }
