@@ -375,6 +375,17 @@ def verify_snapshot_hash(snapshot: dict[str, Any]) -> bool:
     return verify_snapshot_integrity(snapshot) == SnapshotHashStatus.VALID
 
 
+def _extract_item_display_text(payload: dict[str, Any]) -> str:
+    """Extrai texto exibível de payload com precedência explícita: text > summary > JSON canônico."""
+    raw_text = payload.get("text")
+    if isinstance(raw_text, str) and raw_text.strip():
+        return raw_text.strip()
+    raw_summary = payload.get("summary")
+    if isinstance(raw_summary, str) and raw_summary.strip():
+        return raw_summary.strip()
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
 def render_package_markdown(snapshot: dict[str, Any]) -> str:
     """Projeta o snapshot canônico em Markdown fiel (fatos rígidos em bloco JSON sem paráfrase)."""
     budget = snapshot.get("budget")
@@ -413,14 +424,14 @@ def render_package_markdown(snapshot: dict[str, Any]) -> str:
     if snapshot["constraints"]:
         lines.append("## Restrições (Contexto Negativo)")
         for item in snapshot["constraints"]:
-            text = item["payload"].get("text", json.dumps(item["payload"], ensure_ascii=False))
+            text = _extract_item_display_text(item["payload"])
             lines.append(f"- **{item['title']}** (`{item['id']}`): {text}")
         lines.append("")
 
     if snapshot["acceptance_criteria"]:
         lines.append("## Critérios de Aceite Governados")
         for item in snapshot["acceptance_criteria"]:
-            text = item["payload"].get("text", json.dumps(item["payload"], ensure_ascii=False))
+            text = _extract_item_display_text(item["payload"])
             lines.append(f"- **{item['title']}** (`{item['id']}`): {text}")
         lines.append("")
 
@@ -443,7 +454,7 @@ def render_package_markdown(snapshot: dict[str, Any]) -> str:
     if snapshot["narrative_summary"]:
         lines.append("## Resumo Narrativo")
         for item in snapshot["narrative_summary"]:
-            text = item["payload"].get("text", json.dumps(item["payload"], ensure_ascii=False))
+            text = _extract_item_display_text(item["payload"])
             lines.append(f"### {item['title']} (`{item['id']}`)")
             lines.append(text)
             lines.append("")
