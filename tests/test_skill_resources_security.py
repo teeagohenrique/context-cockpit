@@ -18,7 +18,10 @@ from cockpit.ingestion.skill_resources import (
     ResourceTooLargeError,
     SecretSuspectedError,
     UnsafeFileHandleError,
+    _git_read_blobs_batch,
+    _git_tree_entries,
     _git_tree_entry,
+    _resolve_git_context,
     check_case_collisions,
     discover_skill_resources,
     load_verified_skill_resource,
@@ -355,3 +358,220 @@ def test_git_tree_entry_treats_resource_path_as_literal_path(tmp_path: Path) -> 
             commit_sha,
             "skills/auth/references/checklist*.md",
         )
+
+
+def test_git_subprocess_counts_are_consolidated_without_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, commit_sha = _init_skill_repo(tmp_path)
+    real_run = subprocess.run
+    call_count = 0
+
+    def _counting_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess:
+        nonlocal call_count
+        call_count += 1
+        return real_run(*args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", _counting_run)
+
+        call_count = 0
+        _resolve_git_context(repo, commit_sha)
+        assert call_count == 1
+
+        call_count = 0
+        discover_skill_resources(
+            source_root=repo,
+            skill_path="skills/auth/SKILL.md",
+            commit_sha=commit_sha,
+        )
+        assert call_count == 2
+
+        call_count = 0
+        load_verified_skill_resource(
+            source_root=repo,
+            skill_path="skills/auth/SKILL.md",
+            resource_path="references/checklist.md",
+            commit_sha=commit_sha,
+        )
+        assert call_count == 3
+
+
+@pytest.mark.parametrize("bad_ref", ["--all", "HEAD\n--version", "HEAD foo"])
+def test_malicious_commit_sha_is_rejected_fail_closed(tmp_path: Path, bad_ref: str) -> None:
+    repo, _ = _init_skill_repo(tmp_path)
+    with pytest.raises(GitOriginError, match="commit_sha inválido para verificação N3"):
+        _resolve_git_context(repo, bad_ref)
+
+
+def test_git_read_blobs_batch_preserves_crlf_identical_blobs_and_rejects_missing_oid(
+    tmp_path: Path,
+) -> None:
+    identical_crlf = b"linha 1\r\nlinha 2\r\n"
+    repo, commit_sha = _init_skill_repo(
+        tmp_path,
+        files={"references/dup.md": identical_crlf},
+    )
+    (repo / "skills" / "auth" / "SKILL.md").write_bytes(identical_crlf)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "identical crlf")
+    commit_sha = _git(repo, "rev-parse", "HEAD")
+
+    entries = _git_tree_entries(
+        repo,
+        commit_sha,
+        ["skills/auth/SKILL.md", "skills/auth/references/dup.md"],
+    )
+    skill_oid = entries["skills/auth/SKILL.md"][1]
+    dup_oid = entries["skills/auth/references/dup.md"][1]
+    assert skill_oid == dup_oid
+
+    blobs = _git_read_blobs_batch(repo, [skill_oid, dup_oid])
+    assert blobs == {skill_oid: identical_crlf}
+
+    with pytest.raises(GitOriginError, match="Objeto blob Git indisponível ou corrompido"):
+        _git_read_blobs_batch(repo, ["0" * 40])
+
+
+def test_git_tree_entries_rejects_git_symlink_120000_with_precedence(tmp_path: Path) -> None:
+    repo, _ = _init_skill_repo(tmp_path)
+    blob_oid = _git(repo, "hash-object", "-w", "--stdin")
+    subprocess.run(
+        ["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", "120000", blob_oid, "skills/auth/link.md"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    _git(repo, "commit", "-m", "add symlink")
+    commit_sha = _git(repo, "rev-parse", "HEAD")
+
+    with pytest.raises(UnsafeFileHandleError, match="link.md"):
+        _git_tree_entries(
+            repo,
+            commit_sha,
+            ["skills/auth/SKILL.md", "skills/auth/link.md"],
+        )
+
+    subprocess.run(
+        ["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", "120000", blob_oid, "skills/auth/SKILL.md"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    _git(repo, "commit", "-m", "replace SKILL.md with symlink")
+    commit_sha_skill = _git(repo, "rev-parse", "HEAD")
+
+    with pytest.raises(UnsafeFileHandleError, match="SKILL.md"):
+        _git_tree_entries(
+            repo,
+            commit_sha_skill,
+            ["skills/auth/SKILL.md", "skills/auth/link.md"],
+        )
+
+
+def test_nested_source_root_with_root_distractor_skill_dir_rel_non_dot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "core.autocrlf", "false")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+
+    # Árvore homônima na raiz (distrator)
+    (repo / "skills" / "auth" / "references").mkdir(parents=True)
+    (repo / "skills" / "auth" / "SKILL.md").write_bytes(b"root-skill")
+    (repo / "skills" / "auth" / "references" / "checklist.md").write_bytes(b"root-checklist")
+
+    # Árvore alvo aninhada em repo/projects/app
+    nested_root = repo / "projects" / "app"
+    (nested_root / "skills" / "auth" / "references").mkdir(parents=True)
+    (nested_root / "skills" / "auth" / "SKILL.md").write_bytes(b"nested-skill")
+    (nested_root / "skills" / "auth" / "references" / "checklist.md").write_bytes(
+        b"nested-checklist"
+    )
+
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "nested vs root distractor")
+    commit_sha = _git(repo, "rev-parse", "HEAD")
+
+    expected_nested_tree = _git(repo, "rev-parse", f"{commit_sha}:projects/app/skills/auth")
+    root_distractor_tree = _git(repo, "rev-parse", f"{commit_sha}:skills/auth")
+    assert expected_nested_tree != root_distractor_tree
+
+    real_run = subprocess.run
+    call_count = 0
+
+    def _counting_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess:
+        nonlocal call_count
+        call_count += 1
+        return real_run(*args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", _counting_run)
+
+        call_count = 0
+        discovered = discover_skill_resources(
+            source_root=nested_root,
+            skill_path="skills/auth/SKILL.md",
+            commit_sha=commit_sha,
+        )
+        assert call_count == 2
+        assert [d.resource_path for d in discovered] == ["references/checklist.md"]
+        assert discovered[0].skill_tree_oid == expected_nested_tree
+        assert discovered[0].skill_tree_oid != root_distractor_tree
+
+        call_count = 0
+        loaded = load_verified_skill_resource(
+            source_root=nested_root,
+            skill_path="skills/auth/SKILL.md",
+            resource_path="references/checklist.md",
+            commit_sha=commit_sha,
+        )
+        assert call_count == 3
+        assert loaded.skill_tree_oid == expected_nested_tree
+        assert loaded.skill_tree_oid != root_distractor_tree
+        assert loaded.text == "nested-checklist"
+
+
+def test_nested_source_root_with_root_distractor_skill_dir_rel_dot(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "core.autocrlf", "false")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+
+    # Distrator na raiz do repo
+    (repo / "references").mkdir(parents=True)
+    (repo / "SKILL.md").write_bytes(b"repo-root-skill")
+    (repo / "references" / "guide.md").write_bytes(b"repo-root-guide")
+
+    # Alvo real aninhado em repo/projects/app (skill_dir_rel == ".")
+    nested_root = repo / "projects" / "app"
+    (nested_root / "references").mkdir(parents=True)
+    (nested_root / "SKILL.md").write_bytes(b"nested-root-skill")
+    (nested_root / "references" / "guide.md").write_bytes(b"nested-root-guide")
+
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "nested dot skill_dir_rel")
+    commit_sha = _git(repo, "rev-parse", "HEAD")
+
+    expected_nested_tree = _git(repo, "rev-parse", f"{commit_sha}:projects/app")
+    discovered = discover_skill_resources(
+        source_root=nested_root,
+        skill_path="SKILL.md",
+        commit_sha=commit_sha,
+    )
+    assert [d.resource_path for d in discovered] == ["references/guide.md"]
+    assert discovered[0].skill_tree_oid == expected_nested_tree
+
+    loaded = load_verified_skill_resource(
+        source_root=nested_root,
+        skill_path="SKILL.md",
+        resource_path="references/guide.md",
+        commit_sha=commit_sha,
+    )
+    assert loaded.skill_tree_oid == expected_nested_tree
+    assert loaded.text == "nested-root-guide"

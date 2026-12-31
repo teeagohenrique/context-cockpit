@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -33,6 +34,7 @@ _IGNORED_NAMES: frozenset[str] = frozenset({".git", "__pycache__"})
 _IGNORED_SUFFIXES: tuple[str, ...] = (".pyc",)
 _DRIVE_OR_UNC_RE = re.compile(r"^(?:[A-Za-z]:|\\\\)")
 _REGULAR_GIT_MODES: frozenset[str] = frozenset({"100644", "100755"})
+_GIT_OID_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 
 class SkillResourceError(Exception):
@@ -131,11 +133,29 @@ def check_case_collisions(paths: list[str]) -> None:
         seen[folded] = canonical
 
 
-def _run_git(repo_dir: Path, *args: str, binary: bool = False) -> subprocess.CompletedProcess:
+def _validate_commit_ref(commit_sha: str) -> str:
+    """Valida referência Git de entrada contra valores vazios, controle ou injeção de opção."""
+    if not isinstance(commit_sha, str) or not commit_sha:
+        raise GitOriginError("commit_sha obrigatório para verificação N3.")
+    if (
+        commit_sha.startswith("-")
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in commit_sha)
+    ):
+        raise GitOriginError("commit_sha inválido para verificação N3.")
+    return commit_sha
+
+
+def _run_git(
+    repo_dir: Path,
+    *args: str,
+    binary: bool = False,
+    input_data: bytes | str | None = None,
+) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     env["GIT_LITERAL_PATHSPECS"] = "1"
     return subprocess.run(
         ["git", "-C", str(repo_dir), *args],
+        input=input_data,
         capture_output=True,
         text=not binary,
         encoding=None if binary else "utf-8",
@@ -146,53 +166,182 @@ def _run_git(repo_dir: Path, *args: str, binary: bool = False) -> subprocess.Com
 
 def _resolve_git_context(source_root: Path, commit_sha: str) -> tuple[Path, str]:
     """Valida que source_root pertence a um repositório Git com commit_sha verificável."""
-    if not commit_sha or not commit_sha.strip():
-        raise GitOriginError("commit_sha obrigatório para verificação N3.")
+    clean_ref = _validate_commit_ref(commit_sha)
     try:
         validated_root = validate_trusted_source_root(source_root)
     except (RepoRootValidationError, OSError, ValueError) as exc:
         raise GitOriginError("source_root inexistente ou inválido.") from exc
 
-    top = _run_git(validated_root, "rev-parse", "--show-toplevel")
-    if top.returncode != 0 or not top.stdout.strip():
-        raise GitOriginError("source_root não pertence a um repositório Git verificável.")
-    repo_root = Path(top.stdout.strip()).resolve()
+    res = _run_git(validated_root, "rev-parse", "--show-toplevel", f"{clean_ref}^{{commit}}")
+    if res.returncode != 0:
+        raise GitOriginError(f"Repositório Git ou commit inválido para verificação N3: {clean_ref}")
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if len(lines) != 2 or not _GIT_OID_RE.fullmatch(lines[1]):
+        raise GitOriginError(f"Commit Git não encontrado localmente: {clean_ref}")
+    repo_root = Path(lines[0]).resolve()
+    return repo_root, lines[1]
 
-    verify = _run_git(repo_root, "rev-parse", "--verify", f"{commit_sha}^{{commit}}")
-    if verify.returncode != 0 or not verify.stdout.strip():
-        raise GitOriginError(f"Commit Git não encontrado localmente: {commit_sha}")
-    return repo_root, verify.stdout.strip()
+
+def _resolve_git_context_and_tree(
+    source_root: Path,
+    commit_sha: str,
+    skill_dir_rel: str,
+) -> tuple[Path, Path, str, str, str]:
+    """Resolve repo_root, commit_sha e OID da árvore da skill com o mínimo de subprocessos."""
+    clean_ref = _validate_commit_ref(commit_sha)
+    try:
+        validated_root = validate_trusted_source_root(source_root)
+    except (RepoRootValidationError, OSError, ValueError) as exc:
+        raise GitOriginError("source_root inexistente ou inválido.") from exc
+
+    if skill_dir_rel != ".":
+        res = _run_git(
+            validated_root,
+            "rev-parse",
+            "--show-toplevel",
+            f"{clean_ref}^{{commit}}",
+            f"{clean_ref}^{{commit}}:./{skill_dir_rel}",
+        )
+        if res.returncode != 0:
+            raise GitOriginError(
+                f"Repositório, commit ou árvore Git da skill não encontrada: {skill_dir_rel}"
+            )
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if (
+            len(lines) != 3
+            or not _GIT_OID_RE.fullmatch(lines[1])
+            or not _GIT_OID_RE.fullmatch(lines[2])
+        ):
+            raise GitOriginError(
+                f"Resposta Git inválida ao resolver commit e árvore da skill: {skill_dir_rel}"
+            )
+        repo_root = Path(lines[0]).resolve()
+        root_resolved = source_root.resolve()
+        try:
+            root_rel_to_repo = root_resolved.relative_to(repo_root).as_posix()
+        except ValueError as exc:
+            raise GitOriginError("source_root fora do repositório Git resolvido.") from exc
+        return repo_root, root_resolved, root_rel_to_repo, lines[1], lines[2]
+
+    repo_root, resolved_commit = _resolve_git_context(source_root, clean_ref)
+    root_resolved = source_root.resolve()
+    try:
+        root_rel_to_repo = root_resolved.relative_to(repo_root).as_posix()
+    except ValueError as exc:
+        raise GitOriginError("source_root fora do repositório Git resolvido.") from exc
+    tree_spec = (
+        f"{resolved_commit}:"
+        if root_rel_to_repo == "."
+        else f"{resolved_commit}:{root_rel_to_repo}"
+    )
+    tree_cmd = _run_git(repo_root, "rev-parse", tree_spec)
+    tree_oid = tree_cmd.stdout.strip()
+    if tree_cmd.returncode != 0 or not _GIT_OID_RE.fullmatch(tree_oid):
+        raise GitOriginError(f"Árvore Git da skill não encontrada: {root_rel_to_repo}")
+    return repo_root, root_resolved, root_rel_to_repo, resolved_commit, tree_oid
+
+
+def _git_tree_entries(
+    repo_root: Path,
+    commit_sha: str,
+    repo_rel_paths: Sequence[str],
+) -> dict[str, tuple[str, str]]:
+    """Retorna {repo_rel_path: (mode, blob_oid)} via único ls-tree -z, validando na ordem."""
+    unique_paths = list(dict.fromkeys(repo_rel_paths))
+    if not unique_paths:
+        return {}
+
+    ls = _run_git(repo_root, "ls-tree", "-z", commit_sha, "--", *unique_paths)
+    if ls.returncode != 0 or not ls.stdout:
+        raise GitOriginError(
+            f"Caminho ausente na árvore Git autorizada: {unique_paths[0]}"
+        )
+
+    parsed: dict[str, tuple[str, str, str]] = {}
+    for entry in ls.stdout.split("\x00"):
+        if not entry:
+            continue
+        meta, sep, returned_path = entry.partition("\t")
+        if not sep:
+            raise GitOriginError("Entrada Git inválida em ls-tree.")
+        parts = meta.split()
+        if len(parts) < 3:
+            raise GitOriginError(f"Metadados Git inválidos para: {returned_path}")
+        if returned_path in parsed:
+            raise GitOriginError(f"Entrada Git duplicada para: {returned_path}")
+        parsed[returned_path] = (parts[0], parts[1], parts[2])
+
+    result: dict[str, tuple[str, str]] = {}
+    for req_path in repo_rel_paths:
+        if req_path not in parsed:
+            raise GitOriginError(f"Caminho ausente na árvore Git autorizada: {req_path}")
+        mode, obj_type, oid = parsed[req_path]
+        if obj_type != "blob" or mode not in _REGULAR_GIT_MODES:
+            raise UnsafeFileHandleError(
+                f"Modo Git não regular rejeitado em N3 ({mode}/{obj_type}): {req_path}"
+            )
+        result[req_path] = (mode, oid)
+    return result
 
 
 def _git_tree_entry(repo_root: Path, commit_sha: str, repo_rel_path: str) -> tuple[str, str]:
     """Retorna (mode, blob_oid) para repo_rel_path no commit, exigindo arquivo regular."""
-    ls = _run_git(repo_root, "ls-tree", "-z", commit_sha, "--", repo_rel_path)
-    if ls.returncode != 0 or not ls.stdout:
-        raise GitOriginError(f"Caminho ausente na árvore Git autorizada: {repo_rel_path}")
-    entry = ls.stdout.split("\x00")[0]
-    if not entry:
-        raise GitOriginError(f"Entrada Git inválida para: {repo_rel_path}")
-    meta, _, returned_path = entry.partition("\t")
-    parts = meta.split()
-    if len(parts) < 3:
-        raise GitOriginError(f"Metadados Git inválidos para: {repo_rel_path}")
-    mode, obj_type, oid = parts[0], parts[1], parts[2]
-    if obj_type != "blob" or mode not in _REGULAR_GIT_MODES:
-        raise UnsafeFileHandleError(
-            f"Modo Git não regular rejeitado em N3 ({mode}/{obj_type}): {repo_rel_path}"
-        )
-    if returned_path != repo_rel_path:
-        raise GitOriginError(
-            f"Caminho Git não corresponde exatamente ao solicitado: {repo_rel_path}"
-        )
-    return mode, oid
+    return _git_tree_entries(repo_root, commit_sha, [repo_rel_path])[repo_rel_path]
+
+
+def _git_read_blobs_batch(repo_root: Path, blob_oids: Sequence[str]) -> dict[str, bytes]:
+    """Lê múltiplos objetos blob Git em lote via cat-file --batch (parser binário estrito)."""
+    unique_oids = list(dict.fromkeys(blob_oids))
+    if not unique_oids:
+        return {}
+    for oid in unique_oids:
+        if not _GIT_OID_RE.fullmatch(oid):
+            raise GitOriginError(f"OID Git inválido: {oid}")
+
+    batch_input = ("\n".join(unique_oids) + "\n").encode("ascii")
+    cat = _run_git(repo_root, "cat-file", "--batch", binary=True, input_data=batch_input)
+    if cat.returncode != 0:
+        raise GitOriginError("Falha ao ler objetos blob Git em lote.")
+
+    buf = cat.stdout
+    total = len(buf)
+    pos = 0
+    blobs: dict[str, bytes] = {}
+
+    for expected_oid in unique_oids:
+        nl = buf.find(b"\n", pos)
+        if nl == -1:
+            raise GitOriginError(f"Objeto blob Git indisponível ou truncado: {expected_oid}")
+        try:
+            hdr = buf[pos:nl].decode("ascii", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise GitOriginError(f"Cabeçalho Git inválido para blob: {expected_oid}") from exc
+        pos = nl + 1
+
+        hdr_parts = hdr.split()
+        if len(hdr_parts) != 3 or hdr_parts[0] != expected_oid or hdr_parts[1] != "blob":
+            raise GitOriginError(f"Objeto blob Git indisponível ou corrompido: {expected_oid}")
+        try:
+            size = int(hdr_parts[2])
+        except ValueError as exc:
+            raise GitOriginError(f"Tamanho inválido para blob Git: {expected_oid}") from exc
+        if size < 0 or pos + size >= total:
+            raise GitOriginError(f"Conteúdo truncado para blob Git: {expected_oid}")
+
+        blob_bytes = buf[pos : pos + size]
+        pos += size
+        if buf[pos : pos + 1] != b"\n":
+            raise GitOriginError(f"Delimitador ausente após blob Git: {expected_oid}")
+        pos += 1
+        blobs[expected_oid] = blob_bytes
+
+    if pos != total:
+        raise GitOriginError("Bytes inesperados após leitura em lote de blobs Git.")
+    return blobs
 
 
 def _git_read_blob(repo_root: Path, blob_oid: str) -> bytes:
-    cat = _run_git(repo_root, "cat-file", "blob", blob_oid, binary=True)
-    if cat.returncode != 0:
-        raise GitOriginError(f"Objeto blob Git indisponível ou corrompido: {blob_oid}")
-    return cat.stdout
+    return _git_read_blobs_batch(repo_root, [blob_oid])[blob_oid]
 
 
 def _read_windows_secure(root: Path, rel_segments: list[str], max_bytes: int) -> bytes:
@@ -235,13 +384,8 @@ def load_verified_skill_resource(
         clean_resource_path if skill_dir_rel == "." else f"{skill_dir_rel}/{clean_resource_path}"
     )
 
-    repo_root, resolved_commit = _resolve_git_context(source_root, commit_sha)
-    root_resolved = source_root.resolve()
-    root_rel_to_repo = root_resolved.relative_to(repo_root).as_posix()
-    repo_skill_dir = (
-        skill_dir_rel
-        if root_rel_to_repo == "."
-        else f"{root_rel_to_repo}/{skill_dir_rel}"
+    repo_root, root_resolved, root_rel_to_repo, resolved_commit, skill_tree_oid = (
+        _resolve_git_context_and_tree(source_root, commit_sha, skill_dir_rel)
     )
     repo_skill_md = (
         clean_skill_path
@@ -254,22 +398,24 @@ def load_verified_skill_resource(
         else f"{root_rel_to_repo}/{full_rel_posix}"
     )
 
-    tree_cmd = _run_git(repo_root, "rev-parse", f"{resolved_commit}:{repo_skill_dir}")
-    if tree_cmd.returncode != 0 or not tree_cmd.stdout.strip():
-        raise GitOriginError(f"Árvore Git da skill não encontrada: {repo_skill_dir}")
-    skill_tree_oid = tree_cmd.stdout.strip()
+    entries = _git_tree_entries(
+        repo_root,
+        resolved_commit,
+        [repo_skill_md, repo_resource_path],
+    )
+    _, skill_md_oid = entries[repo_skill_md]
+    _, blob_git_oid = entries[repo_resource_path]
+
+    blobs = _git_read_blobs_batch(repo_root, [skill_md_oid, blob_git_oid])
+    skill_md_blob = blobs[skill_md_oid]
+    blob_bytes = blobs[blob_git_oid]
 
     # Garante que SKILL.md em disco corresponde ao blob Git do commit observado
-    _, skill_md_oid = _git_tree_entry(repo_root, resolved_commit, repo_skill_md)
-    skill_md_blob = _git_read_blob(repo_root, skill_md_oid)
     skill_md_disk = _read_regular_file_secure(
         root_resolved, clean_skill_path.split("/"), MAX_RESOURCE_BYTES
     )
     if skill_md_disk != skill_md_blob:
         raise IntegrityMismatchError("SKILL.md em disco diverge do commit Git verificado.")
-
-    _, blob_git_oid = _git_tree_entry(repo_root, resolved_commit, repo_resource_path)
-    blob_bytes = _git_read_blob(repo_root, blob_git_oid)
 
     raw_bytes = _read_regular_file_secure(
         root_resolved, full_rel_posix.split("/"), MAX_RESOURCE_BYTES
@@ -322,19 +468,14 @@ def discover_skill_resources(
         raise InvalidResourcePathError("skill_path deve apontar para o arquivo SKILL.md.")
     skill_dir_rel = skill_posix.parent.as_posix()
 
-    repo_root, resolved_commit = _resolve_git_context(source_root, commit_sha)
-    root_resolved = source_root.resolve()
-    root_rel_to_repo = root_resolved.relative_to(repo_root).as_posix()
+    repo_root, _root_resolved, root_rel_to_repo, resolved_commit, skill_tree_oid = (
+        _resolve_git_context_and_tree(source_root, commit_sha, skill_dir_rel)
+    )
     repo_skill_dir = (
         skill_dir_rel
         if root_rel_to_repo == "."
         else f"{root_rel_to_repo}/{skill_dir_rel}"
     )
-
-    tree_cmd = _run_git(repo_root, "rev-parse", f"{resolved_commit}:{repo_skill_dir}")
-    if tree_cmd.returncode != 0 or not tree_cmd.stdout.strip():
-        raise GitOriginError(f"Árvore Git da skill não encontrada: {repo_skill_dir}")
-    skill_tree_oid = tree_cmd.stdout.strip()
 
     ls = _run_git(repo_root, "ls-tree", "-r", "-z", "-l", skill_tree_oid)
     if ls.returncode != 0:
