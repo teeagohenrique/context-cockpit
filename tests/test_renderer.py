@@ -286,3 +286,75 @@ def test_budget_estimated_tokens_rejects_non_int_and_markdown_injection() -> Non
         assert verify_snapshot_integrity(tampered) == SnapshotHashStatus.TAMPERED
         with pytest.raises(ValueError, match="budget\\.estimated_tokens inválido"):
             render_package_markdown(tampered)
+
+
+def test_render_package_markdown_text_summary_precedence_and_json_fallback() -> None:
+    project = Project(name="Demo", north_star="Clareza")
+    stage = Stage(
+        project_id=project.id,
+        title="Etapa 1",
+        objective="Validar precedência text > summary > JSON",
+        scope=["export"],
+        done_criteria=["Sem JSON cru quando há summary"],
+    )
+    both_item = ContextItem(
+        project_id=project.id,
+        stage_id=stage.id,
+        item_type=ContextItemType.CONSTRAINT,
+        title="Regra com text e summary",
+        payload={"text": "Texto prioritário", "summary": "Resumo secundário"},
+        lifecycle_state=LifecycleState.APPROVED,
+        verification_state=VerificationState.VERIFIED,
+        mandatory=True,
+    )
+    summary_only_item = ContextItem(
+        project_id=project.id,
+        stage_id=stage.id,
+        item_type=ContextItemType.CONSTRAINT,
+        title="Regra do seed",
+        payload={"summary": "Nunca converter valores ausentes em 0."},
+        lifecycle_state=LifecycleState.APPROVED,
+        verification_state=VerificationState.VERIFIED,
+        mandatory=True,
+    )
+    fallback_item = ContextItem(
+        project_id=project.id,
+        stage_id=stage.id,
+        item_type=ContextItemType.ACCEPTANCE_CRITERION,
+        title="Critério sem text nem summary",
+        payload={"text": "   ", "b": 2, "a": 1},
+        lifecycle_state=LifecycleState.APPROVED,
+        verification_state=VerificationState.VERIFIED,
+        mandatory=False,
+    )
+    narrative_summary_item = ContextItem(
+        project_id=project.id,
+        stage_id=stage.id,
+        item_type=ContextItemType.NARRATIVE_SUMMARY,
+        title="Resumo narrativo",
+        payload={"summary": "Narrativa concisa"},
+        lifecycle_state=LifecycleState.APPROVED,
+        verification_state=VerificationState.VERIFIED,
+        mandatory=False,
+    )
+
+    snapshot, _ = build_canonical_snapshot(
+        project=project,
+        stage=stage,
+        route=RouteType.FOCUS,
+        budget_limit=2400,
+        estimated_tokens=300,
+        estimator=CharDiv4Estimator(),
+        included_items=[both_item, summary_only_item, fallback_item, narrative_summary_item],
+        included_decisions=[],
+        included_skills=[],
+        candidates=[],
+    )
+    md = render_package_markdown(snapshot)
+
+    assert "Texto prioritário" in md
+    assert "Resumo secundário" not in md
+    assert "Nunca converter valores ausentes em 0." in md
+    assert '{"summary":' not in md
+    assert '{"a": 1, "b": 2, "text": "   "}' in md
+    assert "Narrativa concisa" in md
