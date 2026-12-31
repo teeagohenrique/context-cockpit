@@ -3,15 +3,21 @@ from __future__ import annotations
 import inspect
 import io
 import json
+import sys
 import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from benchmarks.h1 import runner_v2_1
-from benchmarks.h1.runner import BASE_SHA, FROZEN_MODEL, AgentProcessResult
-from benchmarks.h1.runner_v2_1 import (
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from benchmarks.h1 import runner_v2_1  # noqa: E402
+from benchmarks.h1.runner import BASE_SHA, FROZEN_MODEL, AgentProcessResult  # noqa: E402
+from benchmarks.h1.runner_v2_1 import (  # noqa: E402
     EXIT_BUDGET_CAP,
     EXIT_INVALID_RUN,
     EXIT_OK,
