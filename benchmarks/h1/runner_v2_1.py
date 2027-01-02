@@ -36,7 +36,6 @@ from benchmarks.h1.runner import (
     RUFF_VERIFY_TIMEOUT_SECONDS,
     TASK_SPECS,
     _cleanup_paths,
-    _enforce_inter_run_cooldown,
     _prepare_clean_workspace,
     _reconcile_round_proxy,
     _resolve_provider_credential,
@@ -238,7 +237,9 @@ def validate_reserve_compatibility(
 
 def validate_runs_output_path(runs_path: Path) -> Path:
     """Recusa fail-closed qualquer tentativa de gravar nos arquivos v1.5/v1.6/v2.0/legado."""
-    if runs_path.name in FORBIDDEN_RUNS_FILENAMES:
+    normalized_name = runs_path.name.rstrip(" .").casefold()
+    forbidden_folded = {name.casefold() for name in FORBIDDEN_RUNS_FILENAMES}
+    if normalized_name in forbidden_folded:
         raise ValueError(
             f"Caminho de saída proibido para h1-v2.1a: {runs_path.name!r}. "
             "Use benchmarks/h1/runs_v2_1a.json."
@@ -1253,6 +1254,65 @@ def run_dry_run(phase: int) -> int:
     return EXIT_OK
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt
+
+
+def _enforce_v2_1_inter_run_cooldown(
+    runs_path: Path | None,
+    cooldown_seconds: int,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], datetime] | None = None,
+) -> float | None:
+    """Garante pausa inter-execução considerando ``finished_at`` e ``started_at``."""
+    if runs_path is None or not runs_path.is_file() or cooldown_seconds <= 0:
+        return None
+    try:
+        payload = json.loads(runs_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    runs = payload.get("runs", [])
+    if not isinstance(runs, list):
+        return None
+
+    timestamps: list[datetime] = []
+    for rec in runs:
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("run_status") in ("startup_error", "budget_cap_reached", "pilot_gate_blocked"):
+            continue
+        for field in ("finished_at", "started_at"):
+            dt = _parse_iso_utc(rec.get(field))
+            if dt is not None:
+                timestamps.append(dt)
+    if not timestamps:
+        return None
+
+    last_ts = max(timestamps)
+    now = now_fn() if now_fn is not None else datetime.now(UTC)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
+
+    elapsed = (now - last_ts).total_seconds()
+    if 0.0 <= elapsed < cooldown_seconds:
+        sleep_fn(cooldown_seconds - elapsed)
+        after = now_fn() if now_fn is not None else datetime.now(UTC)
+        if after.tzinfo is None:
+            after = after.replace(tzinfo=UTC)
+        real_elapsed = (after - last_ts).total_seconds()
+        return round(max(0.0, real_elapsed), 3)
+    return round(elapsed, 3)
+
+
 def _slot_dirs(run_id: str) -> tuple[Path, Path, Path]:
     tmp = Path(tempfile.gettempdir())
     return (
@@ -1288,6 +1348,14 @@ def run_live_campaign(
         or float(cost_cap) <= 0.0
     ):
         raise ValueError("--cost-cap deve ser número finito > 0 no modo --live.")
+    if (
+        isinstance(cooldown_sec, bool)
+        or not isinstance(cooldown_sec, int)
+        or cooldown_sec < INTER_RUN_COOLDOWN_SECONDS
+    ):
+        raise ValueError(
+            f"--cooldown-seconds deve ser inteiro >= {INTER_RUN_COOLDOWN_SECONDS} no modo --live."
+        )
 
     payload = _load_runs_payload(runs_path)
     runs: list[dict[str, Any]] = list(payload.get("runs", []))
@@ -1349,12 +1417,17 @@ def run_live_campaign(
             return EXIT_BUDGET_CAP
         remaining_spend = max(0.0, float(cost_cap) - accumulated)
 
-        observed_cooldown = _enforce_inter_run_cooldown(runs_path, cooldown_sec, sleep_fn=sleep_fn)
+        observed_cooldown = _enforce_v2_1_inter_run_cooldown(
+            runs_path, cooldown_sec, sleep_fn=sleep_fn
+        )
 
         run_id = f"run_v21a_{uuid.uuid4().hex[:12]}"
         worktree_dir, xdg_dir, verifier_dir = _slot_dirs(run_id)
         started_at = datetime.now(UTC).isoformat()
         mission_t0 = _now_monotonic()
+        agent_res: Any = None
+        slot_idx: int | None = None
+        final_saved = False
 
         try:
             xdg_dir.mkdir(parents=True, exist_ok=True)
@@ -1375,6 +1448,36 @@ def run_live_campaign(
             if not slot.ok:
                 print(f"{slot.code}: {slot.detail}")
                 return EXIT_PREFLIGHT
+
+            started_rec: dict[str, Any] = {
+                "run_id": run_id,
+                "protocol_version": PROTOCOL_VERSION,
+                "base_sha": BASE_SHA,
+                "phase": phase,
+                "subphase": 1 if rep == 1 else 2,
+                "task_id": task_id,
+                "rep": rep,
+                "arm": arm,
+                "model": FROZEN_MODEL,
+                "run_status": "started",
+                "started_at": started_at,
+                "finished_at": None,
+                "observed_cooldown_sec": observed_cooldown,
+                "prompt_chars": composed.prompt_chars,
+                "prompt_sha256": composed.prompt_sha256,
+                "preflight_required_usd": slot.required_usd,
+                "preflight_limit_remaining_usd": slot.limit_remaining,
+                "cost_usd": None,
+                "telemetry_reconciled": False,
+                "task_succeeded": False,
+                "unreconciled_proxy_cost_usd": None,
+                "unreconciled_ndjson_partial_tokens": None,
+                "unreconciled_ndjson_partial_cost_usd": None,
+            }
+            slot_idx = len(runs)
+            runs.append(started_rec)
+            payload["runs"] = runs
+            _save_runs_payload(runs_path, payload)
 
             agent_res = _run_opencode_agent(
                 repo_root=repo_root,
@@ -1485,9 +1588,10 @@ def run_live_campaign(
                 "unreconciled_ndjson_partial_cost_usd": unrec_cost,
             }
 
-            runs.append(rec)
+            runs[slot_idx] = rec
             payload["runs"] = runs
             _save_runs_payload(runs_path, payload)
+            final_saved = True
 
             post = _sum_accumulated_cost(runs)
             print(
@@ -1499,6 +1603,29 @@ def run_live_campaign(
                 return EXIT_BUDGET_CAP
             if not _is_valid_completed_run(rec, expected_hashes=prompt_hashes):
                 return EXIT_INVALID_RUN
+        except BaseException as exc:
+            if slot_idx is not None and not final_saved:
+                err_rec = dict(runs[slot_idx])
+                err_rec["run_status"] = "error"
+                err_rec["error_type"] = type(exc).__name__
+                err_rec["finished_at"] = datetime.now(UTC).isoformat()
+                err_rec["mission_elapsed_sec"] = round(_now_monotonic() - mission_t0, 3)
+                if agent_res is not None:
+                    try:
+                        u_proxy, u_tok, u_cost = _extract_unreconciled_diagnostics(
+                            agent_res.stdout,
+                            agent_res.proxy_summary,
+                            reconciled=False,
+                        )
+                        err_rec["unreconciled_proxy_cost_usd"] = u_proxy
+                        err_rec["unreconciled_ndjson_partial_tokens"] = u_tok
+                        err_rec["unreconciled_ndjson_partial_cost_usd"] = u_cost
+                    except Exception:
+                        pass
+                runs[slot_idx] = err_rec
+                payload["runs"] = runs
+                _save_runs_payload(runs_path, payload)
+            raise
         finally:
             _cleanup_paths(worktree_dir, xdg_dir, verifier_dir)
     return EXIT_OK
@@ -1547,8 +1674,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--live exige --cost-cap finito > 0 (trava fail-closed).")
         if not args.confirm_live:
             parser.error("--live exige --confirm-live (confirmação explícita).")
-        if args.cooldown_seconds < 0:
-            parser.error("--cooldown-seconds não pode ser negativo.")
+        if args.cooldown_seconds < INTER_RUN_COOLDOWN_SECONDS:
+            parser.error(
+                f"--cooldown-seconds não pode ser menor que {INTER_RUN_COOLDOWN_SECONDS}."
+            )
         return run_live_campaign(
             phase=args.phase,
             cost_cap=args.cost_cap,
