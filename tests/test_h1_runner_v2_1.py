@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import builtins
 import inspect
 import io
 import json
@@ -16,7 +17,13 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from benchmarks.h1 import runner_v2_1  # noqa: E402
-from benchmarks.h1.runner import BASE_SHA, FROZEN_MODEL, AgentProcessResult  # noqa: E402
+from benchmarks.h1.runner import (  # noqa: E402
+    BASE_SHA,
+    FROZEN_MODEL,
+    INTER_RUN_COOLDOWN_SECONDS,
+    AgentProcessResult,
+    _enforce_inter_run_cooldown,
+)
 from benchmarks.h1.runner_v2_1 import (  # noqa: E402
     EXIT_BUDGET_CAP,
     EXIT_INVALID_RUN,
@@ -591,7 +598,7 @@ def test_preflight_blocks_before_agent_and_after_accumulated_spend(
             cost_cap=1.0,
             runs_path=runs_path,
             repo_root=tmp_path,
-            cooldown_sec=0,
+            cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
             confirm_live=True,
         )
         assert rc == EXIT_PREFLIGHT
@@ -645,8 +652,8 @@ def test_preflight_blocks_before_agent_and_after_accumulated_spend(
         )
         mp.setattr(
             runner_v2_1,
-            "_enforce_inter_run_cooldown",
-            _bind_wrapper(runner_v2_1._enforce_inter_run_cooldown, lambda *a, **k: 0.0),
+            "_enforce_v2_1_inter_run_cooldown",
+            _bind_wrapper(_enforce_inter_run_cooldown, lambda *a, **k: 0.0),
         )
         mp.setattr(
             runner_v2_1,
@@ -701,7 +708,7 @@ def test_preflight_blocks_before_agent_and_after_accumulated_spend(
             cost_cap=1.0,
             runs_path=runs_path,
             repo_root=tmp_path,
-            cooldown_sec=0,
+            cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
             confirm_live=True,
         )
         assert rc2 == EXIT_PREFLIGHT
@@ -941,7 +948,7 @@ def test_unreconciled_402_spend_and_cost_cap_stop(
             cost_cap=0.25,
             runs_path=runs_path,
             repo_root=tmp_path,
-            cooldown_sec=0,
+            cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
             confirm_live=True,
         )
     assert rc == EXIT_BUDGET_CAP
@@ -967,7 +974,7 @@ def test_unreconciled_402_spend_and_cost_cap_stop(
             cost_cap=1.0,
             runs_path=dup_path,
             repo_root=tmp_path,
-            cooldown_sec=0,
+            cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
             confirm_live=True,
         )
         == EXIT_INVALID_RUN
@@ -1065,7 +1072,7 @@ def test_phase_2_kill_gate_blocks_without_network_and_releases_on_go_subphase_2(
                 cost_cap=3.0,
                 runs_path=p,
                 repo_root=tmp_path,
-                cooldown_sec=0,
+                cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
                 confirm_live=True,
             )
         assert rc == EXIT_PHASE_2_GATE
@@ -1107,7 +1114,7 @@ def test_phase_2_kill_gate_blocks_without_network_and_releases_on_go_subphase_2(
             cost_cap=3.0,
             runs_path=go_path,
             repo_root=tmp_path,
-            cooldown_sec=0,
+            cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
             confirm_live=True,
         )
     assert rc_unlim_blocked == EXIT_PREFLIGHT
@@ -1128,8 +1135,8 @@ def test_phase_2_kill_gate_blocks_without_network_and_releases_on_go_subphase_2(
         )
         mp.setattr(
             runner_v2_1,
-            "_enforce_inter_run_cooldown",
-            _bind_wrapper(runner_v2_1._enforce_inter_run_cooldown, lambda *a, **k: 0.0),
+            "_enforce_v2_1_inter_run_cooldown",
+            _bind_wrapper(_enforce_inter_run_cooldown, lambda *a, **k: 0.0),
         )
         mp.setattr(
             runner_v2_1,
@@ -1145,7 +1152,7 @@ def test_phase_2_kill_gate_blocks_without_network_and_releases_on_go_subphase_2(
                 cost_cap=3.0,
                 runs_path=go_path,
                 repo_root=tmp_path,
-                cooldown_sec=0,
+                cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
                 confirm_live=True,
                 allow_unlimited_key=True,
             )
@@ -1222,3 +1229,430 @@ def test_fail_closed_prompt_hash_and_classify_read_invalid_types() -> None:
     assert _classify_read(None, 50, 50) == "full"
     assert _classify_read(1, 49, 50) == "partial"
     assert _classify_read(1, 50, None) == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# 10. Hardening Defeito Zero (--output, write-ahead, error, cooldown mínimo)
+# ---------------------------------------------------------------------------
+
+
+def test_forbidden_output_paths_windows_normalization(tmp_path: Path) -> None:
+    for name in (
+        "RUNS_V2_0.json",
+        "Runs_v1_5.JSON",
+        "RUNS_V1_6.json",
+        "RUNS.JSON",
+        "runs_v2_0.json.",
+        "runs_v2_0.json ",
+    ):
+        with pytest.raises(ValueError, match="Caminho de saída proibido"):
+            validate_runs_output_path(tmp_path / name)
+
+
+def _setup_live_slot_mocks(
+    mp: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    agent_fn: Any,
+    verify_fn: Any = None,
+    headroom_fn: Any = None,
+) -> None:
+    mp.setattr(
+        runner_v2_1,
+        "_resolve_provider_credential",
+        _bind_wrapper(
+            runner_v2_1._resolve_provider_credential,
+            lambda *a, **k: ("OPENROUTER_API_KEY", "sk-or-v1-x"),
+        ),
+    )
+    mp.setattr(
+        runner_v2_1,
+        "query_openrouter_key_headroom",
+        _bind_wrapper(
+            query_openrouter_key_headroom,
+            headroom_fn
+            or (lambda *a, **k: KeyHeadroom(ok=True, reason="ok", limit=5.0, limit_remaining=3.0)),
+        ),
+    )
+    mp.setattr(
+        runner_v2_1,
+        "_enforce_v2_1_inter_run_cooldown",
+        _bind_wrapper(_enforce_inter_run_cooldown, lambda *a, **k: 0.0),
+    )
+    mp.setattr(
+        runner_v2_1,
+        "_prepare_clean_workspace",
+        _bind_wrapper(
+            runner_v2_1._prepare_clean_workspace,
+            lambda repo, dest: dest.mkdir(parents=True, exist_ok=True),
+        ),
+    )
+    mp.setattr(
+        runner_v2_1,
+        "load_base_prompt",
+        _bind_wrapper(runner_v2_1.load_base_prompt, lambda tid: "prompt"),
+    )
+    mp.setattr(
+        runner_v2_1,
+        "_snapshot_workspace_files",
+        _bind_wrapper(runner_v2_1._snapshot_workspace_files, lambda wt: {}),
+    )
+    mp.setattr(
+        runner_v2_1,
+        "_run_opencode_agent",
+        _bind_wrapper(runner_v2_1._run_opencode_agent, agent_fn),
+    )
+    mp.setattr(
+        runner_v2_1,
+        "_archive_ndjson_outside_repo",
+        _bind_wrapper(runner_v2_1._archive_ndjson_outside_repo, lambda *a, **k: tmp_path),
+    )
+    mp.setattr(
+        runner_v2_1,
+        "_reconcile_round_proxy",
+        _bind_wrapper(runner_v2_1._reconcile_round_proxy, lambda *a, **k: (True, [])),
+    )
+    mp.setattr(
+        runner_v2_1,
+        "check_workspace_scope",
+        _bind_wrapper(runner_v2_1.check_workspace_scope, lambda **k: (True, [], [], "abc")),
+    )
+    mp.setattr(
+        runner_v2_1,
+        "_verify_workspace_timed",
+        _bind_wrapper(
+            _verify_workspace_timed,
+            verify_fn or (lambda **k: VerifyOutcome(True, "ok", 0, 0, 1.0, 0.2, False)),
+        ),
+    )
+
+
+def test_write_ahead_started_and_inplace_completed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs_path = tmp_path / "runs_v2_1a.json"
+    observed_mid_flight: list[dict[str, Any]] = []
+
+    def _agent_check_started(*args: Any, **kwargs: Any) -> AgentProcessResult:
+        payload = json.loads(runs_path.read_text(encoding="utf-8"))
+        observed_mid_flight.extend(payload["runs"])
+        return AgentProcessResult(
+            status="completed",
+            returncode=0,
+            stdout=_make_ndjson(),
+            stderr="",
+            elapsed_sec=1.0,
+            proxy_summary={"cost_usd": 0.08},
+        )
+
+    headrooms = iter(
+        [
+            KeyHeadroom(ok=True, reason="ok", limit=5.0, limit_remaining=3.0),
+            KeyHeadroom(ok=True, reason="ok", limit=5.0, limit_remaining=3.0),
+            KeyHeadroom(ok=True, reason="ok", limit=5.0, limit_remaining=1.0),
+        ]
+    )
+    with monkeypatch.context() as mp:
+        _setup_live_slot_mocks(
+            mp,
+            tmp_path,
+            agent_fn=_agent_check_started,
+            headroom_fn=lambda *a, **k: next(headrooms),
+        )
+        rc = run_live_campaign(
+            phase=1,
+            cost_cap=1.0,
+            runs_path=runs_path,
+            repo_root=tmp_path,
+            cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
+            confirm_live=True,
+        )
+    assert rc == EXIT_PREFLIGHT
+    assert len(observed_mid_flight) == 1
+    started_rec = observed_mid_flight[0]
+    assert started_rec["run_status"] == "started"
+    assert started_rec["cost_usd"] is None
+    assert started_rec["telemetry_reconciled"] is False
+    assert started_rec["finished_at"] is None
+
+    final_payload = json.loads(runs_path.read_text(encoding="utf-8"))
+    assert len(final_payload["runs"]) == 1
+    assert final_payload["runs"][0]["run_status"] == "completed"
+
+
+def test_agent_exception_and_keyboard_interrupt_persist_error_and_block_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for exc_cls, exc_msg in (
+        (RuntimeError, "SECRET_TOKEN_SHOULD_NOT_LEAK"),
+        (KeyboardInterrupt, "CTRL_C_SECRET_DETAIL"),
+    ):
+        runs_path = tmp_path / f"runs_{exc_cls.__name__}.json"
+        agent_calls = 0
+
+        def _raise_agent(
+            *args: Any,
+            _exc_cls: type[BaseException] = exc_cls,
+            _exc_msg: str = exc_msg,
+            **kwargs: Any,
+        ) -> AgentProcessResult:
+            nonlocal agent_calls
+            agent_calls += 1
+            raise _exc_cls(_exc_msg)
+
+        with monkeypatch.context() as mp:
+            _setup_live_slot_mocks(mp, tmp_path, agent_fn=_raise_agent)
+            with pytest.raises(exc_cls):
+                run_live_campaign(
+                    phase=1,
+                    cost_cap=1.0,
+                    runs_path=runs_path,
+                    repo_root=tmp_path,
+                    cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
+                    confirm_live=True,
+                )
+
+        assert agent_calls == 1
+        raw_text = runs_path.read_text(encoding="utf-8")
+        assert exc_msg not in raw_text
+        payload = json.loads(raw_text)
+        assert len(payload["runs"]) == 1
+        rec = payload["runs"][0]
+        assert rec["run_status"] == "error"
+        assert rec["error_type"] == exc_cls.__name__
+
+        # Retomada deve falhar fail-closed sem chamar o agente novamente
+        resume_calls = 0
+
+        def _fail_if_called(*args: Any, **kwargs: Any) -> AgentProcessResult:
+            nonlocal resume_calls
+            resume_calls += 1
+            raise AssertionError("Não deveria chamar o agente na retomada após erro.")
+
+        with monkeypatch.context() as mp:
+            _setup_live_slot_mocks(mp, tmp_path, agent_fn=_fail_if_called)
+            rc = run_live_campaign(
+                phase=1,
+                cost_cap=1.0,
+                runs_path=runs_path,
+                repo_root=tmp_path,
+                cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
+                confirm_live=True,
+            )
+        assert rc == EXIT_INVALID_RUN
+        assert resume_calls == 0
+
+
+def test_post_agent_verify_exception_preserves_unreconciled_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs_path = tmp_path / "runs_verify_err.json"
+    ndjson_partial = _make_ndjson(steps=((100, 50, 200, 20, 10, 0.11),))
+
+    def _agent_partial(*args: Any, **kwargs: Any) -> AgentProcessResult:
+        return AgentProcessResult(
+            status="completed",
+            returncode=0,
+            stdout=ndjson_partial,
+            stderr="",
+            elapsed_sec=1.5,
+            proxy_summary={"cost_usd": 0.1814},
+        )
+
+    def _verify_boom(**kwargs: Any) -> VerifyOutcome:
+        raise RuntimeError("verify_crash_secret_msg")
+
+    with monkeypatch.context() as mp:
+        _setup_live_slot_mocks(mp, tmp_path, agent_fn=_agent_partial, verify_fn=_verify_boom)
+        with pytest.raises(RuntimeError, match="verify_crash_secret_msg"):
+            run_live_campaign(
+                phase=1,
+                cost_cap=1.0,
+                runs_path=runs_path,
+                repo_root=tmp_path,
+                cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
+                confirm_live=True,
+            )
+
+    raw_text = runs_path.read_text(encoding="utf-8")
+    assert "verify_crash_secret_msg" not in raw_text
+    payload = json.loads(raw_text)
+    assert len(payload["runs"]) == 1
+    rec = payload["runs"][0]
+    assert rec["run_status"] == "error"
+    assert rec["error_type"] == "RuntimeError"
+    assert rec["unreconciled_proxy_cost_usd"] == 0.1814
+    assert rec["unreconciled_ndjson_partial_cost_usd"] == 0.11
+    assert _sum_accumulated_cost(payload["runs"]) == pytest.approx(0.1814, rel=0, abs=1e-12)
+
+    resume_calls = 0
+
+    def _fail_if_called(*args: Any, **kwargs: Any) -> AgentProcessResult:
+        nonlocal resume_calls
+        resume_calls += 1
+        raise AssertionError("Não deveria chamar o agente na retomada após erro.")
+
+    with monkeypatch.context() as mp:
+        _setup_live_slot_mocks(
+            mp,
+            tmp_path,
+            agent_fn=_fail_if_called,
+        )
+        rc = run_live_campaign(
+            phase=1,
+            cost_cap=1.0,
+            runs_path=runs_path,
+            repo_root=tmp_path,
+            cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
+            confirm_live=True,
+        )
+    assert rc == EXIT_INVALID_RUN
+    assert resume_calls == 0
+
+
+def test_post_save_keyboard_interrupt_preserves_completed_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs_path = tmp_path / "runs_post_save_ctrl_c.json"
+    real_print = builtins.print
+
+    def _agent_ok(*args: Any, **kwargs: Any) -> AgentProcessResult:
+        return AgentProcessResult(
+            status="completed",
+            returncode=0,
+            stdout=_make_ndjson(),
+            stderr="",
+            elapsed_sec=1.0,
+            proxy_summary={"cost_usd": 0.08},
+        )
+
+    def _print_interrupt_on_budget(*args: Any, **kwargs: Any) -> None:
+        if any("POST_RUN_BUDGET" in str(a) for a in args):
+            raise KeyboardInterrupt("CTRL_C_AFTER_SAVE")
+        real_print(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        _setup_live_slot_mocks(mp, tmp_path, agent_fn=_agent_ok)
+        mp.setattr(builtins, "print", _print_interrupt_on_budget)
+        with pytest.raises(KeyboardInterrupt, match="CTRL_C_AFTER_SAVE"):
+            run_live_campaign(
+                phase=1,
+                cost_cap=1.0,
+                runs_path=runs_path,
+                repo_root=tmp_path,
+                cooldown_sec=INTER_RUN_COOLDOWN_SECONDS,
+                confirm_live=True,
+            )
+
+    payload = json.loads(runs_path.read_text(encoding="utf-8"))
+    assert len(payload["runs"]) == 1
+    rec = payload["runs"][0]
+    assert rec["run_status"] == "completed"
+    assert rec["cost_usd"] == 0.08
+    assert rec["telemetry_reconciled"] is True
+    assert "error_type" not in rec
+
+
+def test_started_and_error_compatible_with_cooldown_and_report(tmp_path: Path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)
+    started_ts = (now - timedelta(seconds=10)).isoformat()
+    error_ts = (now - timedelta(seconds=20)).isoformat()
+
+    started_rec = dict(_make_valid_run("T3", 1, "instruction_only"))
+    started_rec["run_status"] = "started"
+    started_rec["started_at"] = started_ts
+    started_rec["finished_at"] = None
+    started_rec["cost_usd"] = None
+    started_rec["telemetry_reconciled"] = False
+
+    error_rec = dict(_make_valid_run("T3", 1, "control"))
+    error_rec["run_status"] = "error"
+    error_rec["error_type"] = "RuntimeError"
+    error_rec["started_at"] = error_ts
+    error_rec["finished_at"] = error_ts
+    error_rec["cost_usd"] = None
+    error_rec["telemetry_reconciled"] = False
+
+    runs_started = tmp_path / "runs_started_recent.json"
+    runs_started.write_text(
+        json.dumps(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "base_sha": BASE_SHA,
+                "runs": [error_rec, started_rec],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    slept_started: list[float] = []
+    res_started = runner_v2_1._enforce_v2_1_inter_run_cooldown(
+        runs_started,
+        INTER_RUN_COOLDOWN_SECONDS,
+        sleep_fn=slept_started.append,
+        now_fn=lambda: now,
+    )
+    assert len(slept_started) == 1
+    assert 300.0 <= slept_started[0] <= 360.0
+    assert slept_started[0] == pytest.approx(350.0, abs=0.01)
+    assert isinstance(res_started, float)
+    assert res_started == pytest.approx(10.0, abs=0.01)
+
+    runs_error = tmp_path / "runs_error_recent.json"
+    runs_error.write_text(
+        json.dumps(
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "base_sha": BASE_SHA,
+                "runs": [error_rec],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    slept_error: list[float] = []
+    res_error = runner_v2_1._enforce_v2_1_inter_run_cooldown(
+        runs_error,
+        INTER_RUN_COOLDOWN_SECONDS,
+        sleep_fn=slept_error.append,
+        now_fn=lambda: now,
+    )
+    assert len(slept_error) == 1
+    assert 300.0 <= slept_error[0] <= 360.0
+    assert slept_error[0] == pytest.approx(340.0, abs=0.01)
+    assert isinstance(res_error, float)
+    assert res_error == pytest.approx(20.0, abs=0.01)
+
+    rep = evaluate_v2_1_report([error_rec, started_rec], phase=1)
+    assert rep["verdict"] == "INCOMPLETE"
+
+
+def test_live_rejects_cooldown_below_minimum(tmp_path: Path) -> None:
+    runs_path = tmp_path / "runs_v2_1a.json"
+    for bad_cooldown in (0, 359, -1, False, True):
+        with pytest.raises(ValueError, match="cooldown"):
+            run_live_campaign(
+                phase=1,
+                cost_cap=1.0,
+                runs_path=runs_path,
+                repo_root=tmp_path,
+                cooldown_sec=bad_cooldown,  # type: ignore[arg-type]
+                confirm_live=True,
+            )
+
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "--live",
+                "--phase",
+                "1",
+                "--cost-cap",
+                "1.0",
+                "--confirm-live",
+                "--cooldown-seconds",
+                "0",
+            ]
+        )
+    assert exc.value.code == 2

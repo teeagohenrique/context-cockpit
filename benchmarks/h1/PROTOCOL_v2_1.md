@@ -230,3 +230,12 @@ contra regressões extremas, não prova estatística de variância.
 - Códigos de saída: `0` sucesso, `1` slot inválido/duplicado/run inválido, `2` teto de custo,
   `3` pré-voo reprovado, `4` Subfase 2 bloqueada pelo kill-gate da Subfase 1.
 - Nenhum retry automático. Nenhum run é repetido sem decisão humana explícita.
+
+## 8. Emendas de robustez do runner (sem alteração metodológica)
+
+As travas operacionais abaixo reforçam a segurança de execução de `benchmarks/h1/runner_v2_1.py` mantendo inalterados todos os prompts (`SHORT_INSTRUCTION`, `load_base_prompt`, `compose_arm_prompt`), `TASK_SPECS`, `BASE_SHA`, `FROZEN_MODEL`, fórmulas de métricas e critérios de decisão da Seção 6:
+
+1. **Normalização de `--output` para nomes proibidos no Windows:** `validate_runs_output_path` normaliza `runs_path.name.rstrip(" .").casefold()` contra `FORBIDDEN_RUNS_FILENAMES` em `casefold()`, bloqueando variações de maiúsculas/minúsculas ou sufixos finais de ponto/espaço.
+2. **Persistência write-ahead (`started` / `error`):** imediatamente após o pré-voo do slot aprovar e antes de invocar `_run_opencode_agent`, o runner grava atomicamente o slot com `run_status="started"`, `cost_usd=None`, `telemetry_reconciled=False` e `finished_at=None`, atualizando esse mesmo índice in-place para `completed` ao concluir ou para `error` (com `error_type=type(exc).__name__`, sem mensagem de exceção, e preservação de eventuais custos parciais `unreconciled_*`) em caso de `BaseException`.
+3. **Cooldown mínimo em `--live`:** `run_live_campaign` e a CLI `--live` rejeitam fail-closed qualquer `cooldown_sec` booleano, não inteiro ou menor que `INTER_RUN_COOLDOWN_SECONDS` (`360s`).
+4. **Cooldown considerando `started_at`:** `_enforce_v2_1_inter_run_cooldown` considera o instante mais recente entre `finished_at` e `started_at`, impedindo que um run interrompido em `started` anule a pausa inter-execução; `benchmarks/h1/runner.py` permanece inalterado.
